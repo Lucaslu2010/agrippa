@@ -1,0 +1,200 @@
+# Agrippa
+
+The name is inspired by **Marcus Vipsanius Agrippa**.
+
+**The future goal: start work on one device, let it continue on an always-on computer, and pick it up from another device with the conversation, files, and results intact.**
+
+Coding-agent work is often tied to the laptop, terminal, and session where it began. Closing that laptop or moving to a phone makes the work difficult to supervise or continue. Agrippa aims to solve this with a persistent AI secretary: clients provide a view of the work, while execution and recoverable state can live elsewhere.
+
+It also addresses a smaller, everyday problem: exploring a subproblem can fill the main conversation with tangents. Agrippa's **side tasks** provide a separate conversation for that work and merge back a concise result when requested.
+
+**Current status:** the implemented desktop experience is a macOS app with a bundled agent runtime and conversation-linked side tasks. The repository also contains experimental Rust components for the distributed architecture. The full multi-device experience remains a development target.
+
+## Planned structure
+
+The [distributed architecture plan](guardian/GUARDIAN_DISTRIBUTED_ARCHITECTURE_PLAN.md) describes these responsibilities:
+
+```text
+Mac / Windows / phone / tablet clients
+                  ↕
+       Persistent Guardian network
+  conversations · tasks · events · artifacts
+                  ↕
+       Always-on execution agents
+         projects and workspaces
+```
+
+- **Clients / hubs:** present conversations, submit instructions, inspect results, and control tasks.
+- **Execution agents:** run project work on the computer holding its workspace, independently of the originating client.
+- **GAP relay:** route and retain encrypted messages so disconnected clients can recover missing events.
+- **Persistent task and workspace state:** preserve execution attempts, changes, artifacts, and synchronization cursors.
+- **Local side agents:** explore a bounded subproblem alongside a conversation and return a compact handoff.
+- **Model routing:** follow the user's ranked remote-model hierarchy, with visible fallback behavior.
+
+The intended experience includes closing the initiating MacBook, continuing execution elsewhere, reopening the conversation on a phone, and later synchronizing the changed workspace back to the MacBook. A local agent means a local execution process; the plan uses remote model providers for inference.
+
+## What works in the current implementation
+
+### macOS desktop app
+
+- Persistent local conversations with rename, pin, archive, duplicate, and delete actions.
+- Streaming replies and model/tool activity status from the bundled harness.
+- Provider configuration, model discovery, and a user-ordered execution-model hierarchy.
+- A separate reviewer-model hierarchy for automatic approval review, with human approval controls when review cannot resolve a request.
+- Conversation-linked side tasks with separate transcripts and an **End & merge** handoff.
+
+The desktop app launches its own authenticated loopback gateway and bundled runtime. Its current chat/side-task workflow does **not** require deploying the distributed relay.
+
+### Distributed components in the source tree
+
+The Rust workspace contains `guardian-hub`, `guardian-agent`, `gap-bus`, and a `guardian-client` CLI. Its code includes encrypted relay/backlog handling, durable task records, conversation synchronization operations, workspace/artifact transfer primitives, and model routing.
+
+These components are a development foundation. Their presence does not mean the current Mac app exposes the complete distributed plan or that every target platform has a finished client.
+
+| Area | Current implementation | Planned destination |
+| --- | --- | --- |
+| Main conversation | Local macOS UI and bundled harness | One durable conversation accessible across clients |
+| Side tasks | Isolated contextual branches with explicit summary handoff | Available on each capable client alongside distributed work |
+| Execution | Local desktop harness; separate Rust worker/orchestrator code | Persistent execution on always-on devices |
+| Files and artifacts | Rust transfer and conflict-protection primitives | Integrated workspace recovery and synchronization across devices |
+| Mobile | Protocol/design work | Phone/tablet clients that reconnect and continue existing work |
+| Model routing | Ranked execution and approval-review routes | Consistent routing and observability throughout the network |
+
+## Side tasks
+
+A side task is a focused branch of the conversation currently selected in Agrippa. For example, while discussing a feature, you can start a side task to inspect a dependency, compare two approaches, or investigate a bug.
+
+### Workflow
+
+1. Open the parent conversation and use its **Side task** control.
+2. Enter a focused instruction. Agrippa creates a separate harness session with a bounded snapshot of the parent's conversation and your instruction.
+3. Read its output in the side panel. After a reply finishes, send follow-up messages there to refine the investigation.
+4. Keep the main conversation available while the branch has its own transcript.
+5. Choose **End & merge** when the branch is ready to report back.
+
+```text
+Main conversation ────────────────────────────────→ continues
+        │                                  ↑
+        └→ bounded context → Side task → concise handoff
+                              ↕
+                       separate follow-ups
+```
+
+### What gets merged
+
+Agrippa asks the same side-task session to produce a handoff containing its outcome, important evidence or changes, unresolved risks, and a recommended next step. It inserts that result into the **recorded parent conversation**, where it becomes context for the next main-agent submission. The detailed side transcript remains separate.
+
+If **End & merge** is clicked during a running turn, the task enters an ending state and waits for that reply to finish before requesting the summary. A failed or empty handoff remains retryable. This action is a summarization handoff, rather than an immediate process-cancellation guarantee.
+
+### Context boundaries
+
+- A task belongs to its original, non-archived parent conversation.
+- Switching conversations does not reassign the task's parent.
+- Side sessions disable implicit persistent-memory loading and session search, using the supplied context snapshot for inherited conversation context.
+- Intermediate side-task messages stay out of the main transcript until the handoff.
+- Archiving a parent makes its tasks unavailable until restored; deleting it removes its side-task records.
+
+This isolates conversation history. It does not create a separate filesystem sandbox or worktree: coordinate concurrent file edits when agents share a workspace.
+
+## Harness foundation
+
+Agrippa's agent harness is based on **[Hermes Agent by Nous Research](https://github.com/NousResearch/hermes-agent)**.
+
+The vendored, version-pinned source lives in `guardian/hermes-agent/`. Hermes provides the agent loop, tools, session mechanics, streaming, and approval protocol. Agrippa supplies its product UI, persisted desktop state, provider credentials, model ordering, and side-task lifecycle.
+
+The Mac app bundles its own harness snapshot and Python environment. It launches `GuardianHarness/guardian-harness` and uses a Agrippa-specific runtime home; a separately installed Hermes Desktop or CLI is not required. See [the harness integration notes](guardian/HERMES_HARNESS_NOTES.md).
+
+## Platform support
+
+| Platform | Current deployment path |
+| --- | --- |
+| macOS | Native AppKit/WebKit desktop app, built locally with Xcode command-line tools. The build script targets the host's Apple Silicon or Intel architecture. No explicit minimum macOS release is declared by that script. |
+| Windows | Experimental Rust relay, agent, and hub components built with a native Rust toolchain. No finished native Windows Agrippa client is established by the macOS app build. |
+| Linux | Experimental headless Rust relay and agent. The user-facing `guardian-hub` is excluded on Linux. |
+| iOS / Android | Planned Agrippa client platforms; no native mobile deployment is provided here. |
+
+## Deploy the macOS app
+
+The project is named Agrippa. Existing source directories, executable names, app bundles, and environment variables still use the legacy `guardian` naming shown in the deployment commands below.
+
+Run from this repository's `guardian/` directory:
+
+```sh
+cd guardian
+xcode-select --install
+```
+
+The bundled harness requires **Python 3.11–3.13**. Create the environment at the exact path expected by the build script; this example uses Python 3.13:
+
+```sh
+python3.13 -m venv .venvs/hermes-harness
+.venvs/hermes-harness/bin/python -m pip install --upgrade pip
+.venvs/hermes-harness/bin/python -m pip install './hermes-agent[web]'
+./scripts/build-macos-app.sh
+open build/Guardian.app
+```
+
+The script builds the native shell, copies the harness and Python environment into the app, and creates a ZIP with a checksum. It rebuilds its selected output app directory.
+
+**Packaging limitation:** the copied virtual environment can retain a link to its base Python installation. Build on each target Mac with its Python installation available; the current script does not establish a standalone Python distribution suitable for arbitrary Macs.
+
+### First launch
+
+1. Open **Settings → Providers** and add an API endpoint/account.
+2. Refresh its models and add an execution model to the hierarchy.
+3. Order fallback models as desired.
+4. Configure the separate approval-reviewer hierarchy if using automatic review.
+5. Send a message in a conversation, then start a side task from that conversation.
+
+Inference requires access to the configured provider. The desktop chat workflow uses its bundled harness rather than requiring a separate Claude/Codex CLI installation.
+
+## Deploy the experimental distributed services
+
+This is a separate development path from the desktop workflow. Install Rust using the repository's toolchain configuration and build on each host from `guardian/`.
+
+**macOS or Windows:**
+
+```sh
+cargo build --release
+```
+
+**Linux:**
+
+```sh
+cargo build --release -p gap -p guardian-agent
+```
+
+Configure the same `GUARDIAN_KEY` and the desired `GUARDIAN_BUS` relay URL on participating endpoints. For example, in a POSIX shell:
+
+```sh
+export GUARDIAN_KEY='replace-with-your-shared-passphrase'
+export GUARDIAN_BUS='ws://YOUR_RELAY_HOST:9500'
+```
+
+On Windows PowerShell, set the equivalents with `$env:GUARDIAN_KEY` and `$env:GUARDIAN_BUS`.
+
+Run the roles on their respective machines:
+
+| Role | Command |
+| --- | --- |
+| Relay server | `./target/release/gap-bus 0.0.0.0:9500` |
+| Project worker | `./target/release/guardian-agent` |
+| macOS/Windows coordinator | `./target/release/guardian-hub "your task"` |
+
+Windows executables are under `target\release\` with `.exe` suffixes. Allow the configured relay TCP port through the server firewall. Worker machines need the relevant `claude` or `codex` executable and its configured account; the relay does not. The worker discovers project directories from local Claude/Codex session records.
+
+See the [service reference](guardian/README.md) for provider configuration, workspace destinations, task inspection, and protocol operations. Treat multi-device deployment as experimental and validate its recovery behavior for your setup.
+
+## Development checks
+
+From `guardian/`, with Rust, Node.js, and the macOS developer tools installed:
+
+```sh
+./scripts/check.sh
+```
+
+The gate covers Rust formatting, Clippy, workspace tests, UI checks when Node is available, and Swift type checking on macOS. Python harness tests are separate from this gate.
+
+## Acknowledgments
+
+Documentation and publication preparation assisted by OpenAI Codex.

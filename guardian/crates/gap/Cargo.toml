@@ -1,0 +1,27 @@
+[package]
+name = "gap"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+aes-gcm.workspace = true
+pbkdf2.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+base64.workspace = true
+rand.workspace = true
+uuid.workspace = true
+
+[[bin]]
+name = "gap-bus"
+path = "src/bin/gap-bus.rs"
+
+[[bin]]
+name = "guardian-client"
+path = "src/bin/guardian-client.rs"

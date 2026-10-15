@@ -1,0 +1,7 @@
+# Copy to ~/.guardian/hub.toml and edit as needed.
+
+[[providers]]
+id = "gateway"
+base_url = "https://your-gateway.example/v1"
+api_key_env = "YOUR_TOKEN_ENV"
+models = ["fast-model", "strong-model"]

@@ -1,0 +1,13 @@
+#!/bin/sh
+# Guardian's private harness launcher. This is copied into the app bundle with
+# its source snapshot and Python environment; it never searches PATH, ~/.hermes,
+# or another Hermes installation.
+set -eu
+
+BASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+export PYTHONPATH="$BASE/source${PYTHONPATH:+:$PYTHONPATH}"
+export HERMES_HOME="${GUARDIAN_HARNESS_HOME:?Guardian harness home is required}"
+export GUARDIAN_HARNESS=1
+# Guardian-specific account handoff is a first-class module in the vendored
+# harness source.  Keep this wrapper limited to locating bundle resources.
+exec "$BASE/venv/bin/python" -m guardian_harness.bootstrap "$@"
