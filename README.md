@@ -1,5 +1,7 @@
 # Agrippa
 
+[![License: CC BY-NC 4.0](https://img.shields.io/badge/License-CC_BY--NC_4.0-lightgrey.svg)](https://creativecommons.org/licenses/by-nc/4.0/)
+
 The name is inspired by **Marcus Vipsanius Agrippa**.
 
 **The future goal: start work on one device, let it continue on an always-on computer, and pick it up from another device with the conversation, files, and results intact.**
@@ -194,6 +196,30 @@ From `guardian/`, with Rust, Node.js, and the macOS developer tools installed:
 ```
 
 The gate covers Rust formatting, Clippy, workspace tests, UI checks when Node is available, and Swift type checking on macOS. Python harness tests are separate from this gate.
+
+## License
+
+Copyright © 2026 Lucaslu2010, for original contributions.
+
+Except for third-party material and files with a separate license notice, the
+original project source code and documentation are licensed under
+[Creative Commons Attribution-NonCommercial 4.0 International
+(CC BY-NC 4.0)](https://creativecommons.org/licenses/by-nc/4.0/).
+See [LICENSE](LICENSE) for the full legal text.
+
+You may share and adapt the covered material for noncommercial purposes, provided
+you give appropriate credit, link to the license, and indicate changes. Commercial
+uses requiring permission under copyright are not granted by this license; seek
+separate permission from the relevant rights holder. The full license, including
+its exceptions and limitations, governs.
+
+Third-party code, assets, and dependencies retain their own licenses. This notice
+does not replace those licenses or restrict rights they independently grant.
+
+The modified Hermes Agent snapshot in `guardian/hermes-agent/` is excluded from
+the root CC BY-NC grant and retains its existing licenses, including the
+[Hermes MIT license](guardian/hermes-agent/LICENSE). See
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Acknowledgments
 
