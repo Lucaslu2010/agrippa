@@ -4,6 +4,26 @@ A 秘书 that coordinates coding agents across your devices. You tell it what yo
 want; it decides which machine and project to act on, drives the agent there,
 judges whether the result is done, and either reports back or keeps going.
 
+## Agrippa accounts and device transport
+
+Agrippa adds an independent username/password account center, account-isolated
+device discovery, real WebRTC P2P requests and encrypted WSS relay fallback.
+The macOS app includes **Agrippa account & devices** and a bundled
+`agrippa-device` companion. The deployed center is
+[agrippa.wh1spered.com](https://agrippa.wh1spered.com).
+
+See [deployment, trust boundaries and acceptance tests](deploy/agrippa/README.md)
+and the [2026-12-06 deployment validation](deploy/agrippa/VALIDATION.md).
+The shared-proxy authentication quota vulnerability (AGP-01) has a separate
+[fix and production validation record](deploy/agrippa/RATE_LIMIT_VALIDATION.md).
+The remaining GAP/Hub/native/dependency fixes and their packaging/deployment
+coverage are tracked in the [security fix validation](deploy/SECURITY_FIX_VALIDATION_2026-12-06.md).
+This first path supports safe ping/echo connectivity tests, not arbitrary remote
+execution. It does **not** replace the existing local Harness/Hermes runtime or
+connect legacy GAP task execution to the new account layer. The role matrix and
+shared-key relay instructions below describe the legacy GAP stack, not Agrippa
+authentication or its account isolation.
+
 ## Roles
 
 Three binaries. Which you run depends on what the machine is for.
@@ -15,16 +35,24 @@ Three binaries. Which you run depends on what the machine is for.
 | Windows | ✓ | ✓ | ✓ |
 | Linux | — | ✓ | ✓ |
 
-The **server** is nothing special — any machine with a public IP. It relays
-frames and verifies a registration HMAC using the shared key, but has no
-conversation decryption path, so it cannot read what it forwards. Run several;
-clients race them on connect and take the fastest one that answers, then
-re-select automatically if it dies.
+The **server** relays frames but has no payload-decryption key. GAP v2 requires a
+fresh connection challenge, a version/identity/capability-bound proof, and `ready`
+before a connection is usable. Public clients require WSS with certificate
+verification; race/reconnect selects a fully authenticated ready connection.
+The relay receives only `GUARDIAN_BUS_AUTH_KEY`, never the payload passphrase
+`GUARDIAN_KEY`. Group members still share trust; this is not Agrippa account-level
+isolation or device-specific settings administration.
 
-Direct frames are stored as encrypted store-and-forward records until the
-recipient acknowledges them. Set `GUARDIAN_BUS_STATE` to choose the relay
-backlog file; it defaults to `guardian-gap-backlog.json` beside the process.
-The relay persists only routing metadata and the already-encrypted frame body.
+Direct frames remain encrypted until recipient ACK. Relay v2 uses bounded SQLite
+stores, not whole-file JSON rewrites. `GUARDIAN_BUS_STATE` selects a dedicated
+private SQLite path (default `~/.guardian/relay/bus-v2.sqlite3`). Separate archive
+cursors are transport resume positions, not authenticated event order. Legacy
+JSON is refused unless explicitly quarantined; v1/v2 cannot be mixed. See the
+[GAP v2 maintenance and rollback guide](deploy/GAP_V2_MIGRATION.md).
+
+Rust Hub credentials and provider administration are now **local-only**. Public
+GAP replies contain explicit metadata, not secret envelopes or private settings.
+See [local settings, migration and endpoint policy](deploy/HUB_LOCAL_SETTINGS.md).
 
 ## Build
 
@@ -88,17 +116,28 @@ toolchain for `ring`.
 
 ## Run
 
-```sh
-export GUARDIAN_KEY='your shared passphrase'      # same on every device
-export GUARDIAN_BUS='ws://a.example:9500,ws://b.example:9500'   # servers, any order
+```bash
+# Load GUARDIAN_KEY on clients from private secret configuration.
+# Provision only its domain-separated GUARDIAN_BUS_AUTH_KEY on the relay.
+# Never put secret values in plaintext command arguments/history.
+export GUARDIAN_BUS='wss://a.example/gap,wss://b.example/gap'
 
-gap-bus 0.0.0.0:9500     # on each server
 guardian-agent           # on each machine holding projects
 guardian-hub "get the screensaver tests passing"
 guardian-hub             # no argument: asks out loud, listens for the answer
 # Persistent client/API service (no one-shot secretary goal):
 GUARDIAN_HUB_SERVICE=1 guardian-hub
 ```
+
+On a relay with only its independent auth key configured:
+
+```bash
+gap-bus 127.0.0.1:9500
+```
+
+Put an operator-configured TLS reverse proxy in front; do not expose plaintext
+9500. Only explicitly opted-in literal loopback development connections can use
+WS (`GUARDIAN_ALLOW_INSECURE_LOOPBACK=true`), never a public plaintext exception.
 
 ## Check
 
@@ -111,11 +150,15 @@ Run the reproducible project gate from the repository root:
 It checks Rust formatting, strict Clippy, the complete workspace test suite,
 and the macOS Swift shell when running on macOS.
 
-The relay requires the shared `GUARDIAN_KEY` and authenticates each
-registration with an HMAC. It still cannot decrypt or inspect sealed
-conversation bodies.
+The public relay requires the independent `GUARDIAN_BUS_AUTH_KEY` and verifies
+one-use, short-lived challenge-response proofs. It does not need `GUARDIAN_KEY`
+and cannot decrypt sealed conversation bodies. Challenge-response does not
+replace TLS or make a weak group passphrase resistant to offline guessing.
 
-Hub model providers live in `~/.guardian/hub.toml`:
+Hub model providers are bootstrapped once from `~/.guardian/hub.toml`; thereafter
+the local profile controls active providers, endpoints and key references.
+Deleting or pausing a profile entry is honored after restart, and an intentionally
+empty profile is not repopulated from TOML. See the local settings guide.
 
 The source tree includes [config.example.toml](/Users/lucaslu/Documents/harnessdev/guardian/config.example.toml)
 as a safe starting point. The macOS app bundles the same template for a
@@ -195,17 +238,18 @@ ListTasks / InspectTask / TaskCancel / TaskContinue
 InspectDiagnostics
 ListArtifacts / InspectArtifact
 ListDevices / InspectDevice
-ListModels / RefreshModels / EnableModel / DisableModel / ReorderModel
+ListModels / EnableModel / DisableModel / ReorderModel
+GetSettingsProfile / SyncSettingsProfile / ListProviders (metadata only)
 WorkspaceManifest / WorkspaceRequest / WorkspaceApplied
 SyncWorkspace (source_device, target_device, project, workspace_id, optional base_hashes)
 ArtifactRequest / ArtifactChunk
 SideTaskStart / SideTaskMessage / InspectSideTask / ListSideTasks / SideTaskStop
 ```
 
-Clients persist their last conversation sequence and resubscribe with that
-cursor after reconnecting. The relay replays retained opaque events; it does
-not need conversation plaintext or a payload-decryption path; its shared-key
-use is limited to verifying registration proofs.
+Clients persist relay-scoped archive cursors separately from authenticated
+sender sequences. A cursor is only a replay hint, never task identity or event
+authority. The relay replays opaque v2 frames without rewriting authenticated
+headers and without a payload-decryption path.
 
 `guardian-client` is a small reference CLI for these operations. It reads
 `GUARDIAN_KEY` and `GUARDIAN_BUS`, then accepts an operation plus JSON body,
@@ -215,7 +259,7 @@ for example:
 guardian-client list-tasks '{}'
 guardian-client list-models '{}'
 guardian-client sync-conversation '{"conversation_id":"...","cursor":12}'
-guardian-client refresh-models '{}'
+guardian-hub settings refresh  # offline local administration; stop Rust Hub first
 guardian-client enable-model '{"provider_id":"gateway","model_id":"strong-model"}'
 guardian-client send-message '{"conversation_id":"...","content":"Continue"}'
 guardian-client get-artifact '{"device_id":"agent-...","artifact_id":"...","offset":0}'

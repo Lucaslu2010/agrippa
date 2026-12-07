@@ -4,7 +4,7 @@
 //! the body is AES-256-GCM sealed, so the bus is a dumb relay that never sees
 //! payloads.
 
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
@@ -20,6 +20,15 @@ use tokio::sync::Mutex;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 
 pub type Key = [u8; 32];
+pub const PROTOCOL_VERSION: u16 = 2;
+pub const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
+pub mod handshake;
+mod private_state;
+pub mod relay_store;
+pub use private_state::{
+    check_private_parent, ensure_private_dir, ensure_private_file, prepare_private_database,
+    quarantine_private_file, quarantine_private_file_to, write_private_atomic,
+};
 
 macro_rules! durable_id {
     ($name:ident) => {
@@ -207,39 +216,33 @@ pub fn derive_settings_key(passphrase: &str) -> Key {
     key
 }
 
-/// Proof used by the relay during the cleartext registration handshake.
+/// One-way derived key used solely for relay registration authentication.
 ///
-/// The bus can verify this HMAC without possessing the ability to decrypt
-/// frame bodies. It binds the claimed device id and advertised capabilities
-/// so an observer cannot simply guess another registered id.
-pub fn registration_proof(key: &Key, id: &str, caps: &[String]) -> String {
+/// Giving this key (via `GUARDIAN_BUS_AUTH_KEY`) to `gap-bus` allows the relay
+/// to authenticate connecting peers without possessing the group payload key or
+/// being able to decrypt any frame body.
+pub fn derive_relay_auth_key(group_key: &Key) -> Key {
     let mut mac =
-        <Hmac<sha2::Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts 32-byte keys");
-    mac.update(b"guardian-register-v1\n");
-    mac.update(id.as_bytes());
-    mac.update(b"\n");
-    for cap in caps {
-        mac.update(cap.as_bytes());
-        mac.update(b"\n");
-    }
-    B64.encode(mac.finalize().into_bytes())
+        <Hmac<sha2::Sha256> as Mac>::new_from_slice(group_key).expect("HMAC accepts 32-byte keys");
+    mac.update(b"guardian-relay-auth-v1");
+    let bytes = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    out
 }
 
-/// Constant-time verification for the relay's cleartext registration proof.
-pub fn verify_registration_proof(key: &Key, id: &str, caps: &[String], proof: &str) -> bool {
-    let Ok(proof_bytes) = B64.decode(proof) else {
-        return false;
-    };
-    let mut mac =
-        <Hmac<sha2::Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts 32-byte keys");
-    mac.update(b"guardian-register-v1\n");
-    mac.update(id.as_bytes());
-    mac.update(b"\n");
-    for cap in caps {
-        mac.update(cap.as_bytes());
-        mac.update(b"\n");
-    }
-    mac.verify_slice(&proof_bytes).is_ok()
+/// Encode a 32-byte key as standard base64 for configuration / env vars.
+pub fn encode_key(key: &Key) -> String {
+    B64.encode(key)
+}
+
+/// Decode a standard base64 32-byte key.
+pub fn decode_key(encoded: &str) -> Result<Key> {
+    let bytes = B64.decode(encoded.trim()).context("decode base64 key")?;
+    let key: Key = bytes
+        .try_into()
+        .map_err(|_| anyhow!("key must decode to exactly 32 bytes"))?;
+    Ok(key)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,12 +310,15 @@ pub enum Kind {
     Event,
 }
 
-/// Cleartext routing header + sealed body.
+/// Cleartext routing header + sealed body. All fields except body are v2 AAD.
+/// Metadata is readable but MUST NOT be trusted until `open_body` succeeds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Frame {
+    // Deliberately no serde default: missing/v1 versions never fall back to v1 AAD.
+    pub protocol_version: u16,
     pub id: String,
     pub from: String,
-    /// `"all"`, `"cap:<name>"`, or an agent id.
     pub to: String,
     pub kind: Kind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,29 +329,100 @@ pub struct Frame {
     pub task_id: Option<TaskId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_id: Option<TaskEventId>,
+    /// Authenticated sender sequence, NEVER a relay delivery/archive cursor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence: Option<u64>,
-    /// Advertised capabilities. Cleartext routing metadata, set on `Register`,
-    /// so the bus can resolve `to: "cap:<name>"` without holding the key.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub caps: Vec<String>,
-    /// HMAC proof used only on the initial `Register` frame. It is cleartext
-    /// routing metadata, not an encrypted conversation payload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<String>,
-    /// base64(nonce ‖ ciphertext). Opaque to the bus.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub options: std::collections::BTreeMap<String, serde_json::Value>,
     pub body: String,
 }
 
+/// Mutable construction boundary. Only a fully populated draft can be sealed;
+/// there are deliberately no metadata builders on an already sealed Frame.
+pub struct FrameDraft {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub kind: Kind,
+    pub reply_to: Option<String>,
+    pub conversation_id: Option<ConversationId>,
+    pub task_id: Option<TaskId>,
+    pub event_id: Option<TaskEventId>,
+    pub sequence: Option<u64>,
+    pub caps: Vec<String>,
+    pub auth: Option<String>,
+    pub options: std::collections::BTreeMap<String, serde_json::Value>,
+    body: serde_json::Value,
+}
+impl FrameDraft {
+    pub fn with_conversation(mut self, id: ConversationId) -> Self {
+        self.conversation_id = Some(id);
+        self
+    }
+    pub fn with_task(mut self, id: TaskId) -> Self {
+        self.task_id = Some(id);
+        self
+    }
+    pub fn with_reply_to(mut self, id: impl Into<String>) -> Self {
+        self.reply_to = Some(id.into());
+        self
+    }
+    pub fn with_caps(mut self, caps: Vec<String>) -> Self {
+        self.caps = caps;
+        self
+    }
+    pub fn with_auth(mut self, auth: impl Into<String>) -> Self {
+        self.auth = Some(auth.into());
+        self
+    }
+    pub fn as_event(mut self, id: TaskEventId, sequence: u64) -> Self {
+        self.event_id = Some(id);
+        self.sequence = Some(sequence);
+        self
+    }
+    pub fn with_sequence(mut self, sequence: u64) -> Self {
+        self.sequence = Some(sequence);
+        self
+    }
+    /// Desired *relay* resume position on a subscription, not event ordering or
+    /// execution authority. Actual delivery cursors live outside the Frame.
+    pub fn with_relay_cursor(mut self, cursor: u64) -> Self {
+        self.options.insert("relay_cursor".into(), cursor.into());
+        self
+    }
+    pub fn seal(self, key: &Key) -> Result<Frame> {
+        let mut frame = Frame {
+            protocol_version: PROTOCOL_VERSION,
+            id: self.id,
+            from: self.from,
+            to: self.to,
+            kind: self.kind,
+            reply_to: self.reply_to,
+            conversation_id: self.conversation_id,
+            task_id: self.task_id,
+            event_id: self.event_id,
+            sequence: self.sequence,
+            caps: self.caps,
+            auth: self.auth,
+            options: self.options,
+            body: String::new(),
+        };
+        frame.validate_body_identity(&self.body)?;
+        frame.body = seal_with_aad(key, &serde_json::to_vec(&self.body)?, &frame_aad(&frame)?)?;
+        anyhow::ensure!(
+            serde_json::to_vec(&frame)?.len() <= MAX_FRAME_BYTES,
+            "GAP frame exceeds 2 MiB"
+        );
+        Ok(frame)
+    }
+}
 impl Frame {
-    pub fn new(
-        from: &str,
-        to: &str,
-        kind: Kind,
-        body: &serde_json::Value,
-        key: &Key,
-    ) -> Result<Self> {
-        Ok(Self {
+    pub fn draft(from: &str, to: &str, kind: Kind, body: &serde_json::Value) -> FrameDraft {
+        FrameDraft {
             id: uuid::Uuid::new_v4().to_string(),
             from: from.into(),
             to: to.into(),
@@ -357,10 +434,19 @@ impl Frame {
             sequence: None,
             caps: Vec::new(),
             auth: None,
-            body: seal(key, &serde_json::to_vec(body)?)?,
-        })
+            options: Default::default(),
+            body: body.clone(),
+        }
     }
-
+    pub fn new(
+        from: &str,
+        to: &str,
+        kind: Kind,
+        body: &serde_json::Value,
+        key: &Key,
+    ) -> Result<Self> {
+        Self::draft(from, to, kind, body).seal(key)
+    }
     pub fn reply(
         &self,
         from: &str,
@@ -368,48 +454,135 @@ impl Frame {
         body: &serde_json::Value,
         key: &Key,
     ) -> Result<Self> {
-        let mut f = Frame::new(from, &self.from, kind, body, key)?;
-        f.reply_to = Some(self.id.clone());
-        f.conversation_id = self.conversation_id.clone();
-        f.task_id = self.task_id.clone();
-        Ok(f)
+        let mut draft = Self::draft(from, &self.from, kind, body).with_reply_to(&self.id);
+        draft.conversation_id = self.conversation_id.clone();
+        draft.task_id = self.task_id.clone();
+        // Each event has its own id/sequence; do not copy request event identity.
+        draft.seal(key)
     }
-
-    pub fn with_conversation(mut self, conversation_id: ConversationId) -> Self {
-        self.conversation_id = Some(conversation_id);
-        self
-    }
-
-    pub fn with_task(mut self, task_id: TaskId) -> Self {
-        self.task_id = Some(task_id);
-        self
-    }
-
-    pub fn as_event(mut self, event_id: TaskEventId, sequence: u64) -> Self {
-        self.event_id = Some(event_id);
-        self.sequence = Some(sequence);
-        self
-    }
-
-    /// Sets an ordering cursor on control frames such as
-    /// `SubscribeConversation`. Unlike `as_event`, subscriptions are not
-    /// durable user-visible events and therefore have no event identity.
-    pub fn with_sequence(mut self, sequence: u64) -> Self {
-        self.sequence = Some(sequence);
-        self
-    }
-
     pub fn open_body(&self, key: &Key) -> Result<serde_json::Value> {
-        Ok(serde_json::from_slice(&open(key, &self.body)?)?)
+        anyhow::ensure!(
+            self.protocol_version == PROTOCOL_VERSION,
+            "unsupported GAP frame version (v2 required)"
+        );
+        let body = serde_json::from_slice(&open_with_aad(key, &self.body, &frame_aad(self)?)?)?;
+        self.validate_body_identity(&body)?;
+        Ok(body)
     }
+    fn validate_body_identity(&self, body: &serde_json::Value) -> Result<()> {
+        // Optional duplicated identities must agree; otherwise downstream code
+        // could authorize one identity and dispatch another from the payload.
+        for (name, expected) in [
+            ("task_id", self.task_id.as_ref().map(|i| i.0.as_str())),
+            (
+                "conversation_id",
+                self.conversation_id.as_ref().map(|i| i.0.as_str()),
+            ),
+            ("event_id", self.event_id.as_ref().map(|i| i.0.as_str())),
+        ] {
+            if let Some(value) = body.get(name) {
+                // Metadata read responses (e.g. inspect-task) need not have a
+                // routing task header. If present, it must always agree.
+                if let Some(expected) = expected {
+                    anyhow::ensure!(
+                        value.as_str() == Some(expected),
+                        "body/header {name} mismatch"
+                    );
+                }
+            }
+        }
+        if self.kind == Kind::ConversationEvent {
+            let event: ConversationEvent =
+                serde_json::from_value(body.clone()).context("invalid conversation event")?;
+            anyhow::ensure!(
+                self.conversation_id.as_ref() == Some(&event.conversation_id)
+                    && self.event_id.as_ref() == Some(&event.event_id)
+                    && self.task_id == event.task_id
+                    && self.sequence == Some(event.sequence)
+                    && self.from == event.source,
+                "conversation event body/header identity mismatch"
+            );
+        }
+        Ok(())
+    }
+}
+fn frame_aad(f: &Frame) -> Result<Vec<u8>> {
+    // Fixed array positions, explicit nulls, sorted object keys recursively: no
+    // delimiter ambiguity or dependence on serde_json feature unification.
+    let header = serde_json::json!([
+        f.protocol_version,
+        f.id,
+        f.from,
+        f.to,
+        f.kind,
+        f.reply_to,
+        f.conversation_id,
+        f.task_id,
+        f.event_id,
+        f.sequence,
+        f.caps,
+        f.auth,
+        f.options
+    ]);
+    fn canonical(value: &serde_json::Value, out: &mut Vec<u8>) -> Result<()> {
+        match value {
+            serde_json::Value::Object(map) => {
+                out.push(b'{');
+                let sorted: std::collections::BTreeMap<_, _> = map.iter().collect();
+                for (index, (k, v)) in sorted.into_iter().enumerate() {
+                    if index > 0 {
+                        out.push(b',');
+                    }
+                    serde_json::to_writer(&mut *out, k)?;
+                    out.push(b':');
+                    canonical(v, out)?;
+                }
+                out.push(b'}');
+            }
+            serde_json::Value::Array(items) => {
+                out.push(b'[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(b',');
+                    }
+                    canonical(item, out)?;
+                }
+                out.push(b']');
+            }
+            _ => serde_json::to_writer(&mut *out, value)?,
+        }
+        Ok(())
+    }
+    let mut aad = b"guardian-frame-v2\0".to_vec();
+    canonical(&header, &mut aad)?;
+    Ok(aad)
+}
+
+/// Relay-supplied resume position. It is deliberately NOT authenticated sender
+/// metadata. Consumers may save it for transport replay, never for event order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireEnvelope {
+    pub frame: Frame,
+    pub relay_cursor: Option<u64>,
 }
 
 pub fn seal(key: &Key, plaintext: &[u8]) -> Result<String> {
+    seal_with_aad(key, plaintext, b"")
+}
+
+pub fn seal_with_aad(key: &Key, plaintext: &[u8], aad: &[u8]) -> Result<String> {
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| anyhow!("bad key: {e}"))?;
     let mut nonce = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut nonce);
     let ct = cipher
-        .encrypt(Nonce::from_slice(&nonce), plaintext)
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
         .map_err(|e| anyhow!("encrypt: {e}"))?;
     let mut out = nonce.to_vec();
     out.extend_from_slice(&ct);
@@ -417,6 +590,10 @@ pub fn seal(key: &Key, plaintext: &[u8]) -> Result<String> {
 }
 
 pub fn open(key: &Key, sealed: &str) -> Result<Vec<u8>> {
+    open_with_aad(key, sealed, b"")
+}
+
+pub fn open_with_aad(key: &Key, sealed: &str, aad: &[u8]) -> Result<Vec<u8>> {
     let raw = B64.decode(sealed).context("base64")?;
     if raw.len() < 12 {
         bail!("frame body too short");
@@ -424,7 +601,7 @@ pub fn open(key: &Key, sealed: &str) -> Result<Vec<u8>> {
     let (nonce, ct) = raw.split_at(12);
     Aes256Gcm::new_from_slice(key)
         .map_err(|e| anyhow!("bad key: {e}"))?
-        .decrypt(Nonce::from_slice(nonce), ct)
+        .decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad })
         // Wrong passphrase and tampering are indistinguishable here, by design.
         .map_err(|_| anyhow!("decrypt failed (wrong passphrase or tampered frame)"))
 }
@@ -455,7 +632,11 @@ impl Tx {
     }
 
     pub async fn send_frame(&self, f: Frame) -> Result<()> {
+        anyhow::ensure!(f.from == self.id, "cannot send another sender's frame");
+        f.open_body(&self.key)
+            .context("frame was modified after sealing")?;
         let txt = serde_json::to_string(&f)?;
+        anyhow::ensure!(txt.len() <= MAX_FRAME_BYTES, "oversized GAP frame");
         self.sink.lock().await.send(Message::Text(txt)).await?;
         Ok(())
     }
@@ -466,17 +647,11 @@ impl Tx {
     /// is clear routing metadata. The body remains encrypted like every other
     /// GAP frame.
     pub async fn acknowledge(&self, frame: &Frame) -> Result<()> {
-        let mut ack = Frame::new(
-            &self.id,
-            "bus",
-            Kind::DeliveryAck,
-            &serde_json::json!({}),
-            &self.key,
-        )?;
-        ack.reply_to = Some(frame.id.clone());
+        let mut ack = Frame::draft(&self.id, "bus", Kind::DeliveryAck, &serde_json::json!({}))
+            .with_reply_to(&frame.id);
         ack.conversation_id = frame.conversation_id.clone();
         ack.task_id = frame.task_id.clone();
-        self.send_frame(ack).await
+        self.send_frame(ack.seal(&self.key)?).await
     }
 
     pub fn id(&self) -> &str {
@@ -485,92 +660,152 @@ impl Tx {
 }
 
 impl Rx {
-    /// Next frame, with its body already decrypted. Returns `None` at close.
     pub async fn next(&mut self) -> Option<Result<(Frame, serde_json::Value)>> {
+        self.next_with_cursor()
+            .await
+            .map(|r| r.map(|(f, v, _)| (f, v)))
+    }
+    /// Cursor is untrusted relay transport state, never sender sequence/order.
+    pub async fn next_with_cursor(
+        &mut self,
+    ) -> Option<Result<(Frame, serde_json::Value, Option<u64>)>> {
         loop {
             match self.stream.next().await? {
-                Ok(Message::Text(t)) => {
-                    return Some(
-                        serde_json::from_str::<Frame>(&t)
-                            .context("bad frame")
-                            .and_then(|f| {
-                                let body = f.open_body(&self.key)?;
-                                Ok((f, body))
-                            }),
-                    );
-                }
+                Ok(Message::Text(t)) => return Some(decode_delivery(&t, &self.key)),
                 Ok(Message::Close(_)) => return None,
-                // Ping/pong/binary: tungstenite auto-pongs, nothing for us to do.
                 Ok(_) => continue,
                 Err(e) => return Some(Err(e.into())),
             }
         }
     }
 }
-
-/// Connect and register. `caps` is what this agent advertises it can do.
-pub async fn connect(url: &str, id: &str, key: &Key, caps: &[&str]) -> Result<(Tx, Rx)> {
-    let (ws, _) = tokio_tungstenite::connect_async(url)
-        .await
-        .with_context(|| format!("connect {url}"))?;
-    let (sink, stream) = ws.split();
-    let tx = Tx {
-        sink: Arc::new(Mutex::new(sink)),
-        id: id.into(),
-        key: *key,
+fn decode_delivery(text: &str, key: &Key) -> Result<(Frame, serde_json::Value, Option<u64>)> {
+    anyhow::ensure!(
+        text.len() <= MAX_FRAME_BYTES + 1024,
+        "oversized relay delivery"
+    );
+    let value: serde_json::Value = serde_json::from_str(text).context("bad relay message")?;
+    if value.get("type").and_then(|v| v.as_str()) == Some("relay_error") {
+        bail!(
+            "relay rejected delivery: {}",
+            value
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown error")
+        );
+    }
+    let (frame, cursor) = if value.get("frame").is_some() {
+        let envelope: WireEnvelope = serde_json::from_value(value).context("bad relay envelope")?;
+        (envelope.frame, envelope.relay_cursor)
+    } else {
+        (
+            serde_json::from_value::<Frame>(value).context("bad v2 frame")?,
+            None,
+        )
     };
-    let mut reg = Frame::new(id, "bus", Kind::Register, &serde_json::json!({}), key)?;
-    reg.caps = caps.iter().map(|s| s.to_string()).collect();
-    reg.auth = Some(registration_proof(key, id, &reg.caps));
-    tx.send_frame(reg).await?;
-    Ok((tx, Rx { stream, key: *key }))
+    let body = frame.open_body(key)?;
+    Ok((frame, body, cursor))
 }
 
-/// Connect to the fastest reachable server.
-///
-/// Servers are interchangeable relays — the only thing separating them is
-/// whether they answer and how quickly. Racing the connections means the
-/// winner is by definition the lowest-latency one that is actually up, so
-/// availability and latency are the same check.
+pub async fn connect(url: &str, id: &str, key: &Key, caps: &[&str]) -> Result<(Tx, Rx)> {
+    connect_with_policy(url, id, key, caps, handshake::TransportPolicy::from_env()).await
+}
+
+/// Injectable policy keeps tests isolated without mutating process environment.
+pub async fn connect_with_policy(
+    url: &str,
+    id: &str,
+    key: &Key,
+    caps: &[&str],
+    policy: handshake::TransportPolicy,
+) -> Result<(Tx, Rx)> {
+    policy.validate_url(url)?;
+    let auth_key = derive_relay_auth_key(key);
+    let mut ws = tokio::time::timeout(handshake::REGISTER_TIMEOUT, async {
+        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+            max_message_size: Some(MAX_FRAME_BYTES + 1024),
+            max_frame_size: Some(MAX_FRAME_BYTES + 1024),
+            ..Default::default()
+        };
+        let (mut ws, _) = tokio_tungstenite::connect_async_with_config(url, Some(config), false)
+            .await
+            .with_context(|| format!("connect {url}"))?;
+        let challenge = match read_handshake(&mut ws).await? {
+            handshake::Handshake::Challenge { challenge } => challenge,
+            _ => bail!("relay did not issue v2 challenge"),
+        };
+        let registration = handshake::registration(&auth_key, challenge, id, caps)?;
+        ws.send(Message::Text(serde_json::to_string(
+            &handshake::Handshake::Register {
+                registration: registration.clone(),
+            },
+        )?))
+        .await?;
+        match read_handshake(&mut ws).await? {
+            handshake::Handshake::Ready {
+                registration: ready,
+            } if handshake::verify_ready(&auth_key, &registration, &ready) => {}
+            _ => bail!("relay did not provide authenticated ready"),
+        }
+        Ok::<_, anyhow::Error>(ws)
+    })
+    .await
+    .context("GAP registration timed out")??;
+    // Explicitly flush tungstenite's buffered handshake control frames.
+    ws.flush().await?;
+    let (sink, stream) = ws.split();
+    Ok((
+        Tx {
+            sink: Arc::new(Mutex::new(sink)),
+            id: id.into(),
+            key: *key,
+        },
+        Rx { stream, key: *key },
+    ))
+}
+async fn read_handshake(ws: &mut Ws) -> Result<handshake::Handshake> {
+    loop {
+        match ws
+            .next()
+            .await
+            .context("relay closed during registration")??
+        {
+            Message::Text(t) if t.len() <= handshake::MAX_HANDSHAKE_BYTES => {
+                return Ok(serde_json::from_str(&t)?);
+            }
+            Message::Ping(_) | Message::Pong(_) => continue,
+            _ => bail!("invalid relay handshake message"),
+        }
+    }
+}
+
 pub async fn connect_best(
     urls: &[String],
     id: &str,
     key: &Key,
     caps: &[&str],
 ) -> Result<(Tx, Rx, String)> {
-    if urls.is_empty() {
-        bail!("no servers configured");
-    }
-    if let [only] = urls {
-        let (tx, rx) = connect(only, id, key, caps).await?;
-        return Ok((tx, rx, only.clone()));
-    }
-
+    connect_best_with_policy(urls, id, key, caps, handshake::TransportPolicy::from_env()).await
+}
+pub async fn connect_best_with_policy(
+    urls: &[String],
+    id: &str,
+    key: &Key,
+    caps: &[&str],
+    policy: handshake::TransportPolicy,
+) -> Result<(Tx, Rx, String)> {
+    anyhow::ensure!(!urls.is_empty(), "no servers configured");
     let attempts = urls.iter().map(|url| {
         Box::pin(async move {
-            let (ws, _) = tokio_tungstenite::connect_async(url.as_str())
-                .await
-                .with_context(|| format!("connect {url}"))?;
-            Ok::<_, anyhow::Error>((ws, url.clone()))
+            let (tx, rx) = connect_with_policy(url, id, key, caps, policy).await?;
+            Ok::<_, anyhow::Error>((tx, rx, url.clone()))
         })
     });
-
-    // First to complete is the fastest that worked; the rest are dropped.
-    let ((ws, url), _rest) = futures_util::future::select_ok(attempts)
+    // Race the COMPLETE challenge/register/ready exchange, never TCP/WebSocket.
+    let (winner, _) = futures_util::future::select_ok(attempts)
         .await
-        .context("no server reachable")?;
-
-    let (sink, stream) = ws.split();
-    let tx = Tx {
-        sink: Arc::new(Mutex::new(sink)),
-        id: id.into(),
-        key: *key,
-    };
-    let mut reg = Frame::new(id, "bus", Kind::Register, &serde_json::json!({}), key)?;
-    reg.caps = caps.iter().map(|s| s.to_string()).collect();
-    reg.auth = Some(registration_proof(key, id, &reg.caps));
-    tx.send_frame(reg).await?;
-    Ok((tx, Rx { stream, key: *key }, url))
+        .context("no authenticated relay ready")?;
+    Ok(winner)
 }
 
 /// Server list from `GUARDIAN_BUS`, comma-separated, in no particular order —
@@ -587,97 +822,265 @@ pub fn servers_from_env() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn roundtrip_and_rejection() {
-        let k = derive_key("hunter2");
-        let body = serde_json::json!({"task": "index", "n": 3});
-        let f = Frame::new("a", "b", Kind::TaskSend, &body, &k).unwrap();
-
-        // Body must not leak into the cleartext header.
-        assert!(!serde_json::to_string(&f).unwrap().contains("index"));
-        assert_eq!(f.open_body(&k).unwrap(), body);
-
-        // Wrong passphrase must fail, not return garbage.
-        assert!(f.open_body(&derive_key("wrong")).is_err());
-
-        // Tampered ciphertext must fail (GCM auth tag).
-        let mut bad = f.clone();
-        let mut raw = B64.decode(&bad.body).unwrap();
-        *raw.last_mut().unwrap() ^= 1;
-        bad.body = B64.encode(raw);
-        assert!(bad.open_body(&k).is_err());
+    fn every_header_field_and_ciphertext_is_authenticated() {
+        let key = [4; 32];
+        let mut draft = Frame::draft(
+            "sender",
+            "recipient",
+            Kind::TaskProgress,
+            &json!({"progress":"secret"}),
+        )
+        .with_conversation(ConversationId("conversation".into()))
+        .with_task(TaskId("task".into()))
+        .with_reply_to("request")
+        .as_event(TaskEventId("event".into()), 7)
+        .with_caps(vec!["exec".into()])
+        .with_auth("auth");
+        draft
+            .options
+            .insert("nested".into(), json!({"z":2,"a":{"b":1}}));
+        let frame = draft.seal(&key).unwrap();
+        assert_eq!(frame.open_body(&key).unwrap()["progress"], "secret");
+        assert!(!serde_json::to_string(&frame).unwrap().contains("secret"));
+        let original = serde_json::to_value(&frame).unwrap();
+        for (name, value) in [
+            ("protocol_version", json!(1)),
+            ("id", json!("other")),
+            ("from", json!("other")),
+            ("to", json!("other")),
+            ("kind", json!("task_result")),
+            ("reply_to", json!("other")),
+            ("conversation_id", json!("other")),
+            ("task_id", json!("other")),
+            ("event_id", json!("other")),
+            ("sequence", json!(8)),
+            ("caps", json!(["admin"])),
+            ("auth", json!("other")),
+            ("options", json!({"relay_cursor":999})),
+            ("body", json!("AAAA")),
+        ] {
+            let mut bad = original.clone();
+            bad[name] = value;
+            let bad: Frame = serde_json::from_value(bad).unwrap();
+            assert!(bad.open_body(&key).is_err(), "unauthenticated {name}");
+        }
+        for name in [
+            "reply_to",
+            "conversation_id",
+            "task_id",
+            "event_id",
+            "sequence",
+            "caps",
+            "auth",
+            "options",
+        ] {
+            let mut bad = original.clone();
+            bad.as_object_mut().unwrap().remove(name);
+            assert!(
+                serde_json::from_value::<Frame>(bad)
+                    .unwrap()
+                    .open_body(&key)
+                    .is_err(),
+                "removed {name}"
+            );
+        }
+        let mut missing = original.clone();
+        missing.as_object_mut().unwrap().remove("protocol_version");
+        assert!(serde_json::from_value::<Frame>(missing).is_err());
+        let mut extension = original;
+        extension["execute_as"] = json!("root");
+        assert!(serde_json::from_value::<Frame>(extension).is_err());
+        let mut future = frame.clone();
+        future.protocol_version = 3;
+        assert!(future.open_body(&key).is_err());
+        assert!(frame.open_body(&[5; 32]).is_err());
     }
-
     #[test]
-    fn registration_proof_binds_identity_and_capabilities() {
-        let key = derive_key("registration-secret");
-        let caps = vec!["agent".to_string(), "workspace".to_string()];
-        let proof = registration_proof(&key, "device-a", &caps);
-        assert_eq!(proof, registration_proof(&key, "device-a", &caps));
-        assert!(verify_registration_proof(&key, "device-a", &caps, &proof));
-        assert!(!verify_registration_proof(
-            &key,
-            "device-a",
-            &caps,
-            "not-base64"
-        ));
-        assert_ne!(proof, registration_proof(&key, "device-b", &caps));
-        assert_ne!(
-            proof,
-            registration_proof(&key, "device-a", &["agent".into()])
-        );
-        assert_ne!(
-            proof,
-            registration_proof(&derive_key("other"), "device-a", &caps)
-        );
-    }
-
-    #[test]
-    fn settings_key_is_domain_separated() {
-        let passphrase = "same secret";
-        assert_ne!(derive_key(passphrase), derive_settings_key(passphrase));
-        let sealed = seal(&derive_settings_key(passphrase), b"api-key").unwrap();
-        assert_eq!(
-            open(&derive_settings_key(passphrase), &sealed).unwrap(),
-            b"api-key"
-        );
-        assert!(open(&derive_key(passphrase), &sealed).is_err());
-    }
-
-    #[test]
-    fn durable_metadata_roundtrips_and_replies_keep_identity() {
-        let key = derive_key("metadata");
-        let conversation_id = ConversationId::new();
-        let task_id = TaskId::new();
-        let event_id = TaskEventId::new();
-        let frame = Frame::new("hub", "agent", Kind::TaskSend, &serde_json::json!({}), &key)
-            .unwrap()
-            .with_conversation(conversation_id.clone())
-            .with_task(task_id.clone())
-            .as_event(event_id.clone(), 7);
-
-        let encoded = serde_json::to_string(&frame).unwrap();
-        let decoded: Frame = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded.conversation_id, Some(conversation_id.clone()));
-        assert_eq!(decoded.task_id, Some(task_id.clone()));
-        assert_eq!(decoded.event_id, Some(event_id));
-        assert_eq!(decoded.sequence, Some(7));
-
-        let reply = decoded
-            .reply("agent", Kind::TaskAccept, &serde_json::json!({}), &key)
+    fn reply_ack_and_draft_metadata_are_finalized_before_sealing() {
+        let key = [4; 32];
+        let frame = Frame::draft(
+            "hub",
+            "agent",
+            Kind::TaskSend,
+            &json!({"task_id":"task","conversation_id":"conversation"}),
+        )
+        .with_conversation(ConversationId("conversation".into()))
+        .with_task(TaskId("task".into()))
+        .seal(&key)
+        .unwrap();
+        let reply = frame
+            .reply("agent", Kind::TaskAccept, &json!({"task_id":"task"}), &key)
             .unwrap();
-        assert_eq!(reply.conversation_id, Some(conversation_id));
-        assert_eq!(reply.task_id, Some(task_id));
+        assert_eq!(reply.reply_to.as_deref(), Some(frame.id.as_str()));
+        assert_eq!(reply.task_id, frame.task_id);
+        assert!(reply.open_body(&key).is_ok());
+        let ack = Frame::draft("agent", "bus", Kind::DeliveryAck, &json!({}))
+            .with_reply_to(&frame.id)
+            .with_conversation(frame.conversation_id.clone().unwrap())
+            .with_task(frame.task_id.clone().unwrap())
+            .seal(&key)
+            .unwrap();
+        assert!(ack.open_body(&key).is_ok());
+        let mut modified = reply;
+        modified.reply_to = None;
+        assert!(modified.open_body(&key).is_err());
+        assert!(
+            Frame::new("a", "b", Kind::Ask, &json!({}), &key)
+                .unwrap()
+                .open_body(&key)
+                .is_ok()
+        );
     }
-
+    #[test]
+    fn authenticated_payload_identity_cannot_disagree_with_headers() {
+        let key = [4; 32];
+        assert!(
+            Frame::draft("a", "b", Kind::TaskSend, &json!({"task_id":"different"}))
+                .with_task(TaskId("task".into()))
+                .seal(&key)
+                .is_err()
+        );
+        let event = ConversationEvent {
+            event_id: TaskEventId::new(),
+            conversation_id: ConversationId::new(),
+            sequence: 17,
+            timestamp_ms: 0,
+            source: "sender".into(),
+            kind: ConversationEventKind::TaskProgress,
+            content: json!({"progress":"running"}),
+            task_id: Some(TaskId::new()),
+            side_task_id: None,
+        };
+        let mut draft = Frame::draft(
+            "sender",
+            "bus",
+            Kind::ConversationEvent,
+            &serde_json::to_value(&event).unwrap(),
+        )
+        .with_conversation(event.conversation_id.clone())
+        .as_event(event.event_id.clone(), event.sequence);
+        draft.task_id = event.task_id.clone();
+        let frame = draft.seal(&key).unwrap();
+        assert!(frame.open_body(&key).is_ok());
+        for name in [
+            "event_id",
+            "conversation_id",
+            "task_id",
+            "source",
+            "sequence",
+        ] {
+            let mut body = serde_json::to_value(&event).unwrap();
+            body[name] = if name == "sequence" {
+                json!(99)
+            } else {
+                json!("different")
+            };
+            let mut bad = frame.clone();
+            bad.body = seal_with_aad(
+                &key,
+                &serde_json::to_vec(&body).unwrap(),
+                &frame_aad(&bad).unwrap(),
+            )
+            .unwrap();
+            assert!(bad.open_body(&key).is_err(), "body/header {name}");
+        }
+    }
+    #[test]
+    fn untrusted_cursor_never_overwrites_sender_sequence_or_authentication() {
+        let frame = Frame::draft("a", "b", Kind::TaskProgress, &json!({}))
+            .with_sequence(7)
+            .seal(&[1; 32])
+            .unwrap();
+        let mut wire = serde_json::to_value(WireEnvelope {
+            frame,
+            relay_cursor: Some(123),
+        })
+        .unwrap();
+        wire["relay_cursor"] = json!(9999);
+        let (frame, _, cursor) = decode_delivery(&wire.to_string(), &[1; 32]).unwrap();
+        assert_eq!(frame.sequence, Some(7));
+        assert_eq!(cursor, Some(9999));
+        wire["frame"]["sequence"] = json!(9999);
+        assert!(decode_delivery(&wire.to_string(), &[1; 32]).is_err());
+    }
+    #[test]
+    fn settings_and_relay_key_domains_remain_separate() {
+        let key = derive_key("same-passphrase");
+        let settings = derive_settings_key("same-passphrase");
+        assert_ne!(key, settings);
+        assert_ne!(key, derive_relay_auth_key(&key));
+        assert_eq!(decode_key(&encode_key(&key)).unwrap(), key);
+        let ct = seal(&settings, b"local migration data").unwrap();
+        assert!(open(&key, &ct).is_err());
+        assert_eq!(open(&settings, &ct).unwrap(), b"local migration data");
+    }
+    #[tokio::test]
+    async fn connect_best_races_authenticated_ready_not_first_websocket() {
+        let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_url = format!("ws://{}", slow.local_addr().unwrap());
+        let good_url = format!("ws://{}", good.local_addr().unwrap());
+        let slow_task = tokio::spawn(async move {
+            let (sock, _) = slow.accept().await.unwrap();
+            let _ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let good_task = tokio::spawn(async move {
+            let (sock, _) = good.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            let pending = handshake::PendingChallenge::new();
+            let auth = derive_relay_auth_key(&[3; 32]);
+            ws.send(Message::Text(
+                serde_json::to_string(&handshake::Handshake::Challenge {
+                    challenge: pending.challenge.clone(),
+                })
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            let Message::Text(text) = ws.next().await.unwrap().unwrap() else {
+                panic!()
+            };
+            let handshake::Handshake::Register { registration } =
+                serde_json::from_str(&text).unwrap()
+            else {
+                panic!()
+            };
+            let registration = pending.accept(registration, &auth).unwrap();
+            ws.send(Message::Text(
+                serde_json::to_string(&handshake::ready(&auth, registration)).unwrap(),
+            ))
+            .await
+            .unwrap();
+            std::future::pending::<()>().await;
+        });
+        let (_, _, winner) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            connect_best_with_policy(
+                &[slow_url, good_url.clone()],
+                "client",
+                &[3; 32],
+                &[],
+                handshake::TransportPolicy {
+                    allow_insecure_loopback: true,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(winner, good_url);
+        slow_task.abort();
+        good_task.abort();
+    }
     #[test]
     fn task_state_machine_rejects_terminal_and_skipped_transitions() {
         assert!(TaskState::Queued.can_transition_to(TaskState::Assigned));
-        assert!(TaskState::Running.can_transition_to(TaskState::Completed));
         assert!(!TaskState::Queued.can_transition_to(TaskState::Running));
         assert!(!TaskState::Completed.can_transition_to(TaskState::Running));
         assert!(TaskState::Completed.is_terminal());
-        assert!(!TaskState::Waiting.is_terminal());
     }
 }

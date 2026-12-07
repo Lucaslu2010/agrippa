@@ -1,637 +1,1029 @@
-//! The GAP bus: a WebSocket relay. It routes on the cleartext header and never
-//! holds the key, so it cannot read any payload it forwards.
-
-use anyhow::{Context, Result};
+//! GAP v2 relay. Routing is visible; payload keys never belong on a public bus.
+use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
-use gap::{Frame, Key, Kind, derive_key, verify_registration_proof};
-use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use gap::handshake::{Handshake, PendingChallenge, REGISTER_TIMEOUT};
+use gap::relay_store::{RelayStore, Replay};
+use gap::{Frame, Key, Kind, MAX_FRAME_BYTES, PROTOCOL_VERSION, WireEnvelope};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, mpsc};
-use tokio_tungstenite::tungstenite::Message;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
+const QUEUE_RECORDS: usize = 32;
+const PEER_PENDING_BYTES: usize = 8 * 1024 * 1024;
+const GLOBAL_PENDING_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CONNECTIONS: usize = 64;
+const MAX_PER_IP: usize = 8;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+type Registry = Arc<Mutex<HashMap<String, Peer>>>;
 #[derive(Clone)]
 struct Peer {
-    out: mpsc::UnboundedSender<Message>,
+    out: Outbox,
     caps: Vec<String>,
     conversations: HashSet<String>,
 }
+struct Queued {
+    message: Message,
+    _peer_bytes: OwnedSemaphorePermit,
+    _global_bytes: OwnedSemaphorePermit,
+    _slot: OwnedSemaphorePermit,
+}
+#[derive(Default)]
+struct Seen {
+    ids: HashSet<String>,
+    order: VecDeque<String>,
+}
+struct Deferred {
+    id: String,
+    cursor: Option<u64>,
+    queued: Queued,
+}
+struct LiveGate {
+    paused: bool,
+    pending: Vec<Deferred>,
+    ids: HashSet<String>,
+}
+#[derive(Clone)]
+struct Outbox {
+    sender: mpsc::Sender<Queued>,
+    slots: Arc<Semaphore>,
+    peer_bytes: Arc<Semaphore>,
+    global_bytes: Arc<Semaphore>,
+    disconnect: watch::Sender<bool>,
+    seen: Arc<Mutex<Seen>>,
+    gate: Arc<Mutex<LiveGate>>,
+}
+impl Outbox {
+    fn new(global_bytes: Arc<Semaphore>) -> (Self, mpsc::Receiver<Queued>, watch::Receiver<bool>) {
+        let (sender, receiver) = mpsc::channel(QUEUE_RECORDS);
+        let (disconnect, stop) = watch::channel(false);
+        (
+            Self {
+                sender,
+                slots: Arc::new(Semaphore::new(QUEUE_RECORDS)),
+                peer_bytes: Arc::new(Semaphore::new(PEER_PENDING_BYTES)),
+                global_bytes,
+                disconnect,
+                seen: Default::default(),
+                gate: Arc::new(Mutex::new(LiveGate {
+                    paused: true,
+                    pending: Vec::new(),
+                    ids: HashSet::new(),
+                })),
+            },
+            receiver,
+            stop,
+        )
+    }
+    fn unique(&self, id: &str) -> bool {
+        let mut seen = self.seen.lock().unwrap();
+        if !seen.ids.insert(id.to_string()) {
+            return false;
+        }
+        seen.order.push_back(id.to_string());
+        if seen.order.len() > 10_000
+            && let Some(old) = seen.order.pop_front()
+        {
+            seen.ids.remove(&old);
+        }
+        true
+    }
+    fn stop(&self) {
+        let _ = self.disconnect.send(true);
+    }
+    fn pause_live(&self) {
+        self.gate.lock().unwrap().paused = true;
+    }
+    fn make_queued(&self, message: Message) -> Result<Queued> {
+        let bytes = u32::try_from(message.len())?;
+        Ok(Queued {
+            _slot: self
+                .slots
+                .clone()
+                .try_acquire_owned()
+                .context("peer outbound record capacity exhausted")?,
+            _peer_bytes: self
+                .peer_bytes
+                .clone()
+                .try_acquire_many_owned(bytes)
+                .context("peer pending byte capacity exhausted")?,
+            _global_bytes: self
+                .global_bytes
+                .clone()
+                .try_acquire_many_owned(bytes)
+                .context("global pending byte capacity exhausted")?,
+            message,
+        })
+    }
+    fn live(&self, envelope: &WireEnvelope) -> Result<()> {
+        let result = (|| -> Result<()> {
+            let mut gate = self.gate.lock().unwrap();
+            let id = &envelope.frame.id;
+            if gate.paused {
+                if self.seen.lock().unwrap().ids.contains(id) || !gate.ids.insert(id.clone()) {
+                    return Ok(());
+                }
+                let queued = self.make_queued(Message::Text(serde_json::to_string(envelope)?))?;
+                gate.pending.push(Deferred {
+                    id: id.clone(),
+                    cursor: envelope.relay_cursor,
+                    queued,
+                });
+            } else if self.unique(id) {
+                self.sender
+                    .try_send(self.make_queued(Message::Text(serde_json::to_string(envelope)?))?)
+                    .context("peer outbound queue full or closed")?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.stop();
+        }
+        result
+    }
+    fn try_message(&self, message: Message) -> Result<()> {
+        let result = self.make_queued(message).and_then(|queued| {
+            self.sender
+                .try_send(queued)
+                .context("peer outbound queue full or closed")
+        });
+        if result.is_err() {
+            self.stop();
+        }
+        result
+    }
+    fn finish_replay(&self) -> Result<()> {
+        let mut gate = self.gate.lock().unwrap();
+        let mut pending = std::mem::take(&mut gate.pending);
+        gate.ids.clear();
+        pending.sort_by_key(|d| d.cursor.unwrap_or(u64::MAX));
+        for deferred in pending {
+            // Deferred duplicates covered by the snapshot are discarded only
+            // AFTER historical frames have taken their proper queue position.
+            if self.unique(&deferred.id) && self.sender.try_send(deferred.queued).is_err() {
+                self.stop();
+                bail!("replay writer closed");
+            }
+        }
+        gate.paused = false;
+        Ok(())
+    }
+    async fn replay(
+        &self,
+        envelope: &WireEnvelope,
+        peer_page_budget: &mut OwnedSemaphorePermit,
+        page_budget: &mut OwnedSemaphorePermit,
+    ) -> Result<()> {
+        if !self.unique(&envelope.frame.id) {
+            return Ok(());
+        }
+        let message = Message::Text(serde_json::to_string(envelope)?);
+        let result = tokio::time::timeout(WRITE_TIMEOUT, async {
+            let bytes = message.len();
+            let peer = peer_page_budget
+                .split(bytes)
+                .context("replay page exceeded reserved peer budget")?;
+            let global = page_budget
+                .split(bytes)
+                .context("replay page exceeded reserved global budget")?;
+            let slot = self.slots.clone().acquire_owned().await?;
+            self.sender
+                .send(Queued {
+                    message,
+                    _peer_bytes: peer,
+                    _global_bytes: global,
+                    _slot: slot,
+                })
+                .await
+                .context("replay writer closed")?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("slow peer during replay")
+        .and_then(|r| r);
+        if result.is_err() {
+            self.stop();
+        }
+        result
+    }
+}
 
-type Registry = Arc<Mutex<HashMap<String, Peer>>>;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredFrame {
-    recipient: String,
+struct RouteCommand {
     frame: Frame,
+    reply: oneshot::Sender<Result<()>>,
 }
-
-#[derive(Debug)]
-struct Backlog {
-    path: PathBuf,
-    frames: Vec<StoredFrame>,
-    ids: HashSet<String>,
+#[derive(Clone)]
+struct Router {
+    sender: mpsc::Sender<RouteCommand>,
 }
-
-impl Backlog {
-    fn open(path: impl Into<PathBuf>) -> Result<Self> {
-        let path = path.into();
-        let frames: Vec<StoredFrame> = if path.exists() {
-            let bytes = std::fs::read(&path)?;
-            if bytes.is_empty() {
-                Vec::new()
-            } else {
-                serde_json::from_slice(&bytes)?
+impl Router {
+    fn new(registry: Registry, store: RelayStore) -> Self {
+        let (sender, mut receiver) = mpsc::channel::<RouteCommand>(32);
+        tokio::spawn(async move {
+            // Serialize commit + live routing without holding ANY registry lock
+            // across DB/network awaits. Otherwise concurrent sender futures can
+            // forward archive cursor N+1 before N and poison resume highwater.
+            while let Some(command) = receiver.recv().await {
+                let result = match store.insert(command.frame).await {
+                    Ok(envelope) => {
+                        route(&registry, &envelope.frame.from, &envelope);
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                };
+                let _ = command.reply.send(result);
             }
-        } else {
-            Vec::new()
-        };
-        let ids = frames.iter().map(|entry| entry.frame.id.clone()).collect();
-        Ok(Self { path, frames, ids })
+        });
+        Self { sender }
     }
-
-    fn insert(&mut self, recipient: String, frame: Frame) -> Result<bool> {
-        if !self.ids.insert(frame.id.clone()) {
-            return Ok(false);
-        }
-        self.frames.push(StoredFrame { recipient, frame });
-        self.flush()?;
-        Ok(true)
-    }
-
-    fn remove(&mut self, recipient: &str, frame_id: &str) -> Result<bool> {
-        let before = self.frames.len();
-        self.frames
-            .retain(|entry| !(entry.recipient == recipient && entry.frame.id == frame_id));
-        if self.frames.len() == before {
-            return Ok(false);
-        }
-        self.ids.remove(frame_id);
-        self.flush()?;
-        Ok(true)
-    }
-
-    fn for_recipient(&self, recipient: &str) -> Vec<Frame> {
-        self.frames
-            .iter()
-            .filter(|entry| entry.recipient == recipient)
-            .map(|entry| entry.frame.clone())
-            .collect()
-    }
-
-    fn flush(&self) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let temporary = temporary_path(&self.path);
-        std::fs::write(&temporary, serde_json::to_vec_pretty(&self.frames)?)?;
-        std::fs::rename(temporary, &self.path)?;
-        Ok(())
+    async fn submit(&self, frame: Frame) -> Result<()> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(RouteCommand { frame, reply })
+            .await
+            .context("relay router stopped")?;
+        response.await.context("relay router interrupted")?
     }
 }
 
-type DurableBacklog = Arc<Mutex<Backlog>>;
-
-/// Conversation events are retained separately from the delivery queue. An
-/// acknowledgement only means one client received a frame; it must never
-/// erase history needed by a client that subscribes later.
-#[derive(Debug)]
-struct ConversationArchive {
-    path: PathBuf,
-    frames: Vec<Frame>,
-    ids: HashSet<String>,
+#[derive(Default)]
+struct Admissions {
+    total: usize,
+    per_ip: HashMap<IpAddr, usize>,
 }
-
-impl ConversationArchive {
-    fn open(path: impl Into<PathBuf>) -> Result<Self> {
-        let path = path.into();
-        let frames: Vec<Frame> = if path.exists() {
-            let bytes = std::fs::read(&path)?;
-            if bytes.is_empty() {
-                Vec::new()
-            } else {
-                serde_json::from_slice(&bytes)?
-            }
-        } else {
-            Vec::new()
+struct Admission {
+    state: Arc<Mutex<Admissions>>,
+    ip: IpAddr,
+}
+impl Admission {
+    fn acquire(state: &Arc<Mutex<Admissions>>, ip: IpAddr) -> Option<Self> {
+        let ip = match ip {
+            IpAddr::V6(ip) => ip
+                .to_ipv4_mapped()
+                .map(IpAddr::V4)
+                .unwrap_or(IpAddr::V6(ip)),
+            ip => ip,
         };
-        let ids = frames.iter().map(|frame| frame.id.clone()).collect();
-        Ok(Self { path, frames, ids })
-    }
-
-    fn insert(&mut self, frame: Frame) -> Result<bool> {
-        if !self.ids.insert(frame.id.clone()) {
-            return Ok(false);
+        let mut counts = state.lock().unwrap();
+        if counts.total >= MAX_CONNECTIONS
+            || counts.per_ip.get(&ip).copied().unwrap_or(0) >= MAX_PER_IP
+        {
+            return None;
         }
-        self.frames.push(frame);
-        // Bound retained conversational telemetry. Clients store their own
-        // complete view; this is the relay's reconnect window, not an
-        // unbounded archive service.
-        const MAX_EVENTS: usize = 10_000;
-        if self.frames.len() > MAX_EVENTS {
-            let excess = self.frames.len() - MAX_EVENTS;
-            for expired in self.frames.drain(..excess) {
-                self.ids.remove(&expired.id);
+        counts.total += 1;
+        *counts.per_ip.entry(ip).or_default() += 1;
+        Some(Self {
+            state: state.clone(),
+            ip,
+        })
+    }
+}
+impl Drop for Admission {
+    fn drop(&mut self) {
+        let mut counts = self.state.lock().unwrap();
+        counts.total -= 1;
+        if let Some(n) = counts.per_ip.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                counts.per_ip.remove(&self.ip);
             }
         }
-        self.flush()?;
-        Ok(true)
-    }
-
-    fn assign_sequence(&self, frame: &mut Frame) {
-        if frame.sequence.is_some() {
-            return;
-        }
-        let Some(conversation_id) = frame.conversation_id.as_ref() else {
-            return;
-        };
-        let next = self
-            .frames
-            .iter()
-            .filter_map(|stored| {
-                (stored.conversation_id.as_ref() == Some(conversation_id))
-                    .then_some(stored.sequence.unwrap_or(0))
-            })
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
-        frame.sequence = Some(next);
-    }
-
-    fn after(&self, conversation_id: &str, sequence: u64) -> Vec<Frame> {
-        self.frames
-            .iter()
-            .filter(|frame| {
-                frame.conversation_id.as_ref().map(|id| id.0.as_str()) == Some(conversation_id)
-                    && frame.sequence.unwrap_or(0) > sequence
-            })
-            .cloned()
-            .collect()
-    }
-
-    fn flush(&self) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let temporary = temporary_path(&self.path);
-        std::fs::write(&temporary, serde_json::to_vec_pretty(&self.frames)?)?;
-        std::fs::rename(temporary, &self.path)?;
-        Ok(())
     }
 }
 
-type DurableArchive = Arc<Mutex<ConversationArchive>>;
+fn auth_key(
+    bind: SocketAddr,
+    explicit: Option<&str>,
+    development: bool,
+    payload_passphrase: Option<&str>,
+) -> Result<Key> {
+    if let Some(raw) = explicit {
+        return gap::decode_key(raw).context("invalid GUARDIAN_BUS_AUTH_KEY");
+    }
+    ensure!(
+        development
+            && (bind.ip() == IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                || bind.ip() == IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+        "GUARDIAN_BUS_AUTH_KEY is required; GUARDIAN_KEY fallback is only permitted by explicit loopback development opt-in"
+    );
+    let passphrase = payload_passphrase
+        .context("loopback development needs GUARDIAN_BUS_AUTH_KEY or GUARDIAN_KEY")?;
+    eprintln!(
+        "warning: explicit loopback development uses GUARDIAN_KEY; public relays must only have GUARDIAN_BUS_AUTH_KEY"
+    );
+    Ok(gap::derive_relay_auth_key(&gap::derive_key(passphrase)))
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let bind = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "0.0.0.0:9500".into());
-    let listener = TcpListener::bind(&bind).await?;
-    println!("gap-bus listening on {bind}");
-
-    let registry: Registry = Default::default();
-    let backlog_path = std::env::var("GUARDIAN_BUS_STATE")
+    let mut bind = None;
+    let mut quarantine = false;
+    for arg in std::env::args().skip(1) {
+        if arg == "--quarantine-legacy-state" {
+            quarantine = true;
+        } else if bind.is_none() {
+            bind = Some(
+                arg.parse::<SocketAddr>()
+                    .context("bind must be a literal IP:port")?,
+            );
+        } else {
+            bail!("usage: gap-bus [IP:port] [--quarantine-legacy-state]");
+        }
+    }
+    let bind = bind.unwrap_or_else(|| "127.0.0.1:9500".parse().unwrap());
+    let development = std::env::var("GUARDIAN_ALLOW_INSECURE_LOOPBACK").as_deref() == Ok("true");
+    let explicit = std::env::var("GUARDIAN_BUS_AUTH_KEY").ok();
+    // Do not even read the payload passphrase on a public or independently keyed relay.
+    let passphrase = if explicit.is_none() && development && bind.ip().is_loopback() {
+        std::env::var("GUARDIAN_KEY").ok()
+    } else {
+        None
+    };
+    let key = auth_key(
+        bind,
+        explicit.as_deref(),
+        development,
+        passphrase.as_deref(),
+    )?;
+    let configured = std::env::var_os("GUARDIAN_BUS_STATE").map(PathBuf::from);
+    let legacy = std::env::var_os("GUARDIAN_BUS_LEGACY_STATE")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("guardian-gap-backlog.json"));
-    let backlog = Arc::new(Mutex::new(Backlog::open(&backlog_path)?));
-    let archive_path = backlog_path.with_file_name(format!(
-        "{}.conversations",
-        backlog_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("guardian-gap-backlog.json")
-    ));
-    let archive = Arc::new(Mutex::new(ConversationArchive::open(&archive_path)?));
-    let auth_key = std::env::var("GUARDIAN_KEY")
-        .map(|passphrase| derive_key(&passphrase))
-        .context("GUARDIAN_KEY must be set")?;
-    println!("gap-bus durable backlog: {}", backlog_path.display());
-    println!("gap-bus conversation archive: {}", archive_path.display());
-    while let Ok((sock, addr)) = listener.accept().await {
-        let registry = registry.clone();
-        let backlog = backlog.clone();
-        let archive = archive.clone();
+        .or(configured
+            .as_ref()
+            .map(|p| legacy_candidate(p))
+            .transpose()?
+            .flatten())
+        .unwrap_or_else(|| PathBuf::from("guardian-gap-backlog.json"));
+    let state = configured.unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into()))
+            .join(".guardian/relay/bus-v2.sqlite3")
+    });
+    handle_legacy(&legacy, &state, quarantine)?;
+    gap::check_private_parent(&state)?;
+    let store = RelayStore::open(state.clone()).await?;
+    let listener = TcpListener::bind(bind).await?;
+    println!(
+        "gap-bus v2 listening on {}; private SQLite {}",
+        listener.local_addr()?,
+        state.display()
+    );
+    let registry: Registry = Default::default();
+    let router = Router::new(registry.clone(), store.clone());
+    let admissions = Arc::new(Mutex::new(Admissions::default()));
+    let pending = Arc::new(Semaphore::new(GLOBAL_PENDING_BYTES));
+    loop {
+        let (socket, address) = listener.accept().await?;
+        let Some(admission) = Admission::acquire(&admissions, address.ip()) else {
+            drop(socket);
+            continue;
+        };
+        let (registry, store, pending, router) = (
+            registry.clone(),
+            store.clone(),
+            pending.clone(),
+            router.clone(),
+        );
         tokio::spawn(async move {
-            if let Err(e) = serve(sock, registry, backlog, archive, auth_key).await {
-                eprintln!("{addr}: {e}");
+            // Admission lasts through the actual connection task and writer
+            // shutdown, not merely through a caller's wait/cancel future.
+            let _admission = admission;
+            if let Err(e) = serve(socket, registry, store, key, pending, router).await {
+                eprintln!("{address}: {e:#}");
             }
         });
+    }
+}
+
+fn legacy_candidate(path: &Path) -> Result<Option<PathBuf>> {
+    use std::io::Read;
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        metadata.is_file() && !metadata.file_type().is_symlink(),
+        "relay state must be a regular file, not a symlink"
+    );
+    if metadata.len() == 0 {
+        return Ok(None);
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut prefix = Vec::with_capacity(16);
+    options.open(path)?.take(16).read_to_end(&mut prefix)?;
+    Ok((prefix != b"SQLite format 3\0").then(|| path.to_path_buf()))
+}
+
+fn handle_legacy(legacy: &Path, state: &Path, quarantine: bool) -> Result<()> {
+    let mut name = legacy
+        .file_name()
+        .context("legacy path needs filename")?
+        .to_os_string();
+    name.push(".conversations");
+    let paths = [legacy.to_path_buf(), legacy.with_file_name(name)];
+    for path in paths {
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                ensure!(
+                    metadata.is_file() && !metadata.file_type().is_symlink(),
+                    "legacy state is not a regular file: {}",
+                    path.display()
+                );
+                ensure!(
+                    quarantine,
+                    "legacy GAP JSON state found at {}. Stop old writers, back up both JSON stores, then use --quarantine-legacy-state to preserve private exclusive backups and start empty v2 state. No old frame is automatically imported/executed.",
+                    path.display()
+                );
+                let backup = gap::quarantine_private_file_to(
+                    &path,
+                    state.parent().unwrap_or(Path::new(".")),
+                )?;
+                eprintln!(
+                    "preserved legacy state {} as {}; no old frames imported",
+                    path.display(),
+                    backup.display()
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(())
 }
 
 async fn serve(
-    sock: TcpStream,
+    socket: TcpStream,
     registry: Registry,
-    backlog: DurableBacklog,
-    archive: DurableArchive,
-    auth_key: Key,
+    store: RelayStore,
+    key: Key,
+    global: Arc<Semaphore>,
+    router: Router,
 ) -> Result<()> {
-    let ws = tokio_tungstenite::accept_async(sock).await?;
-    let (mut sink, mut stream) = ws.split();
-
-    // First frame must be Register — it's how we learn the id to route to.
-    let first = match stream.next().await {
-        Some(Ok(Message::Text(t))) => serde_json::from_str::<Frame>(&t)?,
-        _ => return Ok(()),
+    let config = WebSocketConfig {
+        max_message_size: Some(MAX_FRAME_BYTES),
+        max_frame_size: Some(MAX_FRAME_BYTES),
+        ..Default::default()
     };
-    if first.kind != Kind::Register {
-        return Ok(());
-    }
-    let id = first.from.clone();
-    let caps = first.caps.clone();
-    if !registration_is_valid(&first, &auth_key) {
-        eprintln!("reject unauthenticated registration from {id}");
-        return Ok(());
-    }
-    let (out, mut rx) = mpsc::unbounded_channel();
-    let mut peers = registry.lock().await;
-    if peers.contains_key(&id) {
-        eprintln!("reject duplicate active registration from {id}");
-        return Ok(());
-    }
-    peers.insert(
-        id.clone(),
-        Peer {
-            out,
-            caps: caps.clone(),
-            conversations: HashSet::new(),
-        },
-    );
-    drop(peers);
-    println!("+ {id} {caps:?}");
-
-    let replay = backlog.lock().await.for_recipient(&id);
-    if !replay.is_empty() {
-        println!("  replay {} durable frame(s) to {id}", replay.len());
-        let peer = registry.lock().await.get(&id).cloned();
-        if let Some(peer) = peer {
-            for frame in replay {
-                if let Ok(raw) = serde_json::to_string(&frame) {
-                    let _ = peer.out.send(Message::Text(raw));
+    // Same 10s deadline covers WebSocket upgrade and the one-use registration.
+    let (mut sink, mut stream, registration) = tokio::time::timeout(REGISTER_TIMEOUT, async {
+        let mut ws = tokio_tungstenite::accept_async_with_config(socket, Some(config)).await?;
+        let pending = PendingChallenge::new();
+        ws.send(Message::Text(serde_json::to_string(
+            &Handshake::Challenge {
+                challenge: pending.challenge.clone(),
+            },
+        )?))
+        .await?;
+        let registration = loop {
+            match ws.next().await.context("closed before registration")?? {
+                Message::Text(text) if text.len() <= gap::handshake::MAX_HANDSHAKE_BYTES => {
+                    let Handshake::Register { registration } = serde_json::from_str(&text)? else {
+                        bail!("expected v2 register");
+                    };
+                    break pending.accept(registration, &key)?;
                 }
+                Message::Ping(_) | Message::Pong(_) => continue,
+                _ => bail!("invalid registration message"),
             }
-        }
+        };
+        let (sink, stream) = ws.split();
+        Ok::<_, anyhow::Error>((sink, stream, registration))
+    })
+    .await
+    .context("registration timed out")??;
+    let id = registration.id.clone();
+    let (out, mut queued, mut disconnected) = Outbox::new(global);
+    {
+        let mut peers = registry.lock().unwrap();
+        ensure!(!peers.contains_key(&id), "duplicate active peer id");
+        // Register BEFORE taking highwater so live sends spanning snapshot are
+        // queued. A bounded per-connection ID window removes replay/live overlap.
+        peers.insert(
+            id.clone(),
+            Peer {
+                out: out.clone(),
+                caps: registration.caps.clone(),
+                conversations: Default::default(),
+            },
+        );
     }
-
+    let ready_result = tokio::time::timeout(
+        WRITE_TIMEOUT,
+        sink.send(Message::Text(serde_json::to_string(
+            &gap::handshake::ready(&key, registration),
+        )?)),
+    )
+    .await;
+    if !matches!(ready_result, Ok(Ok(()))) {
+        registry.lock().unwrap().remove(&id);
+        bail!("ready send failed");
+    }
+    let disconnect = out.disconnect.clone();
+    let mut writer_stop = disconnected.clone();
+    // Writer is running BEFORE any backlog query or page enqueue.
     let writer = tokio::spawn(async move {
-        while let Some(m) = rx.recv().await {
-            if sink.send(m).await.is_err() {
+        loop {
+            let item = tokio::select! {
+                biased;
+                _ = writer_stop.changed() => break,
+                item = queued.recv() => match item { Some(item) => item, None => break },
+            };
+            // Byte permits cover queued AND currently sending messages, and are
+            // only released after actual write completion/failure/drop.
+            let Queued {
+                message,
+                _peer_bytes,
+                _global_bytes,
+                _slot,
+            } = item;
+            if !matches!(
+                tokio::time::timeout(WRITE_TIMEOUT, sink.send(message)).await,
+                Ok(Ok(()))
+            ) {
                 break;
             }
+            drop((_peer_bytes, _global_bytes, _slot));
         }
+        let _ = disconnect.send(true);
     });
-
-    while let Some(Ok(msg)) = stream.next().await {
-        let Message::Text(txt) = msg else { continue };
-        let Ok(mut frame) = serde_json::from_str::<Frame>(&txt) else {
-            continue;
-        };
-        if frame.kind == Kind::DeliveryAck {
-            if let Some(frame_id) = frame.reply_to.as_deref()
-                && let Err(error) = backlog.lock().await.remove(&id, frame_id)
-            {
-                eprintln!("  backlog ack {id}/{frame_id}: {error}");
+    let result = async {
+        let water = store.high_water().await?;
+        replay(&store,&out,Replay::Delivery { recipient: id.clone() },0,water.delivery).await?;
+        out.finish_replay()?;
+        loop {
+            let message = tokio::select! { biased; _ = disconnected.changed() => break, message = stream.next() => message };
+            let Some(message) = message else { break };
+            let text = match message? { Message::Text(text) => text, Message::Close(_) => break, _ => continue };
+            ensure!(text.len() <= MAX_FRAME_BYTES, "oversized frame");
+            let frame: Frame = serde_json::from_str(&text).context("invalid v2 frame")?;
+            ensure!(frame.protocol_version == PROTOCOL_VERSION && frame.from == id && frame.id.len() <= 256 && !frame.id.is_empty(), "invalid version or sender identity");
+            ensure!(frame.kind != Kind::Register, "registration already consumed");
+            if frame.kind == Kind::DeliveryAck {
+                ensure!(frame.to == "bus", "ACK must target bus");
+                let frame_id = frame.reply_to.as_deref().context("ACK needs reply_to")?;
+                store.ack(&id,frame_id).await?;
+                continue;
             }
-            continue;
-        }
-        if matches!(
-            frame.kind,
-            Kind::SubscribeConversation | Kind::SyncConversation
-        ) && frame.to == "bus"
-        {
-            if let Some(conversation_id) = frame.conversation_id.as_ref() {
-                let cursor = frame.sequence.unwrap_or(0);
-                let replay = archive.lock().await.after(&conversation_id.0, cursor);
-                if let Some(peer) = registry.lock().await.get_mut(&id) {
-                    peer.conversations.insert(conversation_id.0.clone());
-                    for replayed in replay {
-                        if let Ok(raw) = serde_json::to_string(&replayed) {
-                            let _ = peer.out.send(Message::Text(raw));
-                        }
-                    }
+            if matches!(frame.kind,Kind::SubscribeConversation|Kind::SyncConversation) && frame.to == "bus" {
+                let conversation = frame.conversation_id.as_ref().context("subscription needs conversation id")?.0.clone();
+                let cursor = frame.options.get("relay_cursor").and_then(|c| c.as_u64()).unwrap_or(0);
+                ensure!(cursor <= i64::MAX as u64, "invalid relay cursor");
+                { let mut peers = registry.lock().unwrap(); if let Some(peer) = peers.get_mut(&id) {
+                    ensure!(peer.conversations.len() < 256 || peer.conversations.contains(&conversation), "subscription limit exceeded");
+                    out.pause_live();
+                    peer.conversations.insert(conversation.clone());
+                } }
+                let water = store.high_water().await?;
+                replay(&store,&out,Replay::Conversation { conversation },cursor,water.archive).await?;
+                out.finish_replay()?;
+                continue;
+            }
+            if frame.kind == Kind::ConversationEvent {
+                ensure!(frame.conversation_id.is_some() && frame.event_id.is_some() && frame.sequence.is_some(), "conversation event needs authenticated metadata");
+            }
+            // COMMIT BOTH logical stores before forwarding. A saturated store
+            // rejects explicitly; no confirm-then-evict or partial delivery.
+            match router.submit(frame).await {
+                Ok(()) => {},
+                Err(error) => {
+                    out.try_message(Message::Text(serde_json::to_string(&serde_json::json!({"type":"relay_error","error":error.to_string()}))?))?;
                 }
             }
-            continue;
         }
-        if frame.kind == Kind::ConversationEvent && frame.to == "bus" {
-            if frame.conversation_id.is_none()
-                || frame.event_id.is_none()
-                || frame.sequence.is_none()
-            {
-                eprintln!("  reject conversation event from {id}: missing durable metadata");
-                continue;
-            }
-            if let Err(error) = archive.lock().await.insert(frame.clone()) {
-                eprintln!("  archive conversation event {}: {error}", frame.id);
-                continue;
-            }
-            route_conversation(&registry, &id, &frame).await;
-            continue;
-        }
-        // Agent task lifecycle frames are also durable conversation history.
-        // The relay only assigns cleartext ordering metadata and stores the
-        // sealed body; it cannot inspect task output.
-        if frame.conversation_id.is_some()
-            && matches!(
-                frame.kind,
-                Kind::TaskSend
-                    | Kind::TaskAccept
-                    | Kind::TaskStatus
-                    | Kind::TaskProgress
-                    | Kind::TaskResult
-                    | Kind::TaskCancel
-                    | Kind::TaskContinue
-            )
-        {
-            let mut archive = archive.lock().await;
-            archive.assign_sequence(&mut frame);
-            if let Err(error) = archive.insert(frame.clone()) {
-                eprintln!("  archive task frame {}: {error}", frame.id);
-            }
-        }
-        let raw = match serde_json::to_string(&frame) {
-            Ok(raw) => raw,
-            Err(_) => continue,
-        };
-        route(&registry, &backlog, &id, &frame, raw).await;
-    }
-
-    registry.lock().await.remove(&id);
+        Ok::<_,anyhow::Error>(())
+    }.await;
+    registry.lock().unwrap().remove(&id);
+    out.stop();
     writer.abort();
-    println!("- {id}");
+    let _ = writer.await;
+    result
+}
+
+async fn replay(
+    store: &RelayStore,
+    out: &Outbox,
+    query: Replay,
+    mut after: u64,
+    through: u64,
+) -> Result<()> {
+    while after < through {
+        // Loaded replay pages are pending bytes too. Reserve before the DB
+        // worker materializes a page, then transfer permits to queued writes.
+        let mut peer_page_budget = tokio::time::timeout(
+            WRITE_TIMEOUT,
+            out.peer_bytes
+                .clone()
+                .acquire_many_owned(gap::relay_store::REPLAY_PAGE_BYTES as u32),
+        )
+        .await
+        .context("peer replay pending capacity exhausted")??;
+        let mut page_budget = tokio::time::timeout(
+            WRITE_TIMEOUT,
+            out.global_bytes
+                .clone()
+                .acquire_many_owned(gap::relay_store::REPLAY_PAGE_BYTES as u32),
+        )
+        .await
+        .context("global replay pending capacity exhausted")??;
+        let page = store.page(query.clone(), after, through).await?;
+        if page.is_empty() {
+            break;
+        }
+        for mut retained in page {
+            after = retained.delivery_cursor;
+            if matches!(query, Replay::Delivery { .. }) {
+                retained.envelope.relay_cursor = None;
+            }
+            out.replay(&retained.envelope, &mut peer_page_budget, &mut page_budget)
+                .await?;
+        }
+    }
     Ok(())
 }
-
-async fn route_conversation(registry: &Registry, from: &str, frame: &Frame) {
-    let Some(conversation_id) = frame.conversation_id.as_ref() else {
-        return;
-    };
-    let raw = match serde_json::to_string(frame) {
-        Ok(raw) => raw,
-        Err(_) => return,
-    };
-    let peers = registry.lock().await;
-    for (peer_id, peer) in peers.iter() {
-        if peer_id != from && peer.conversations.contains(&conversation_id.0) {
-            let _ = peer.out.send(Message::Text(raw.clone()));
+fn route(registry: &Registry, sender: &str, envelope: &WireEnvelope) {
+    let frame = &envelope.frame;
+    let targets: Vec<(Outbox, bool)> = {
+        let peers = registry.lock().unwrap();
+        peers
+            .iter()
+            .filter_map(|(id, peer)| {
+                let direct = frame.to == id.as_str()
+                    || (id.as_str() != sender
+                        && (frame.to == "all"
+                            || frame
+                                .to
+                                .strip_prefix("cap:")
+                                .is_some_and(|cap| peer.caps.iter().any(|c| c == cap))));
+                let subscribed = frame
+                    .conversation_id
+                    .as_ref()
+                    .is_some_and(|c| peer.conversations.contains(&c.0));
+                (direct || (id.as_str() != sender && subscribed && envelope.relay_cursor.is_some()))
+                    .then(|| (peer.out.clone(), subscribed))
+            })
+            .collect()
+    }; // Registry lock never spans queue, DB, or network waits.
+    for (target, subscribed) in targets {
+        if subscribed {
+            let _ = target.live(envelope);
+        } else {
+            // Seeing one direct frame is not proof all preceding conversation
+            // history was consumed. Never poison the subscription resume cursor.
+            let mut delivery = envelope.clone();
+            delivery.relay_cursor = None;
+            let _ = target.live(&delivery);
         }
     }
-}
-
-async fn route(
-    registry: &Registry,
-    backlog: &DurableBacklog,
-    from: &str,
-    frame: &Frame,
-    raw: String,
-) {
-    let peers = registry.lock().await;
-    let msg = Message::Text(raw);
-
-    let targets: Vec<&Peer> = match frame.to.as_str() {
-        "bus" => return,
-        "all" => peers
-            .iter()
-            .filter(|(k, _)| *k != from)
-            .map(|(_, p)| p)
-            .collect(),
-        t => match t.strip_prefix("cap:") {
-            Some(cap) => peers
-                .iter()
-                .filter(|(k, p)| *k != from && p.caps.iter().any(|c| c == cap))
-                .map(|(_, p)| p)
-                .collect(),
-            None => peers.get(t).into_iter().collect(),
-        },
-    };
-
-    if targets.is_empty() {
-        eprintln!("  no route: {from} -> {}", frame.to);
-    }
-    for p in targets {
-        let _ = p.out.send(msg.clone());
-    }
-
-    // Direct frames are durable until the named recipient acknowledges them.
-    // Broadcast and capability routes are intentionally transient because
-    // their recipient set is not stable while devices are offline.
-    if frame.to != "bus"
-        && frame.to != "all"
-        && !frame.to.starts_with("cap:")
-        && frame.kind != Kind::Register
-        && let Err(error) = backlog.lock().await.insert(frame.to.clone(), frame.clone())
-    {
-        eprintln!("  persist {} -> {}: {error}", frame.id, frame.to);
-    }
-}
-
-fn temporary_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.tmp", std::process::id()));
-    path.with_file_name(name)
-}
-
-fn registration_is_valid(frame: &Frame, key: &Key) -> bool {
-    if frame.kind != Kind::Register {
-        return false;
-    }
-    frame
-        .auth
-        .as_deref()
-        .is_some_and(|proof| verify_registration_proof(key, &frame.from, &frame.caps, proof))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "guardian-gap-backlog-{name}-{}-{}.json",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ))
+    fn directory() -> PathBuf {
+        let d = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("gap-bus-test-{}", uuid::Uuid::new_v4()));
+        gap::ensure_private_dir(&d).unwrap();
+        d
     }
-
     #[test]
-    fn backlog_persists_deduplicates_replays_and_acknowledges() {
-        let path = path("roundtrip");
-        let key = gap::derive_key("test");
-        let frame = Frame::new(
-            "hub-a",
-            "agent-a",
-            Kind::TaskSend,
-            &serde_json::json!({"secret": "sealed"}),
-            &key,
-        )
-        .unwrap();
-
-        let mut backlog = Backlog::open(&path).unwrap();
-        assert!(backlog.insert("agent-a".into(), frame.clone()).unwrap());
-        assert!(!backlog.insert("agent-a".into(), frame.clone()).unwrap());
-
-        let mut reopened = Backlog::open(&path).unwrap();
-        let replay = reopened.for_recipient("agent-a");
-        assert_eq!(replay.len(), 1);
-        assert_eq!(replay[0].id, frame.id);
-        assert!(reopened.remove("agent-a", &frame.id).unwrap());
-        assert!(reopened.for_recipient("agent-a").is_empty());
-        assert!(
-            Backlog::open(&path)
-                .unwrap()
-                .for_recipient("agent-a")
-                .is_empty()
-        );
-
-        let _ = std::fs::remove_file(path);
+    fn public_bind_requires_independent_key_and_development_is_explicit_literal_only() {
+        let key = gap::encode_key(&[5; 32]);
+        for bind in ["0.0.0.0:1", "192.0.2.1:1", "[::]:1", "127.0.0.2:1"] {
+            assert!(auth_key(bind.parse().unwrap(), None, true, Some("pass")).is_err());
+            assert_eq!(
+                auth_key(bind.parse().unwrap(), Some(&key), false, None).unwrap(),
+                [5; 32]
+            );
+        }
+        assert!(auth_key("127.0.0.1:1".parse().unwrap(), None, false, Some("pass")).is_err());
+        assert!(auth_key("127.0.0.1:1".parse().unwrap(), None, true, Some("pass")).is_ok());
     }
-
     #[test]
-    fn conversation_archive_survives_acknowledgements_and_replays_by_cursor() {
-        let path = path("conversation");
-        let key = gap::derive_key("test");
-        let conversation_id = gap::ConversationId::new();
-        let mut first = Frame::new(
-            "agent",
-            "hub-old",
-            Kind::TaskResult,
-            &serde_json::json!({"ok": true}),
-            &key,
-        )
-        .unwrap()
-        .with_conversation(conversation_id.clone());
-        let mut archive = ConversationArchive::open(&path).unwrap();
-        archive.assign_sequence(&mut first);
-        assert_eq!(first.sequence, Some(1));
-        assert!(archive.insert(first.clone()).unwrap());
-        drop(archive);
-        let archive = ConversationArchive::open(&path).unwrap();
-        assert_eq!(archive.after(&conversation_id.0, 0)[0].id, first.id);
-        assert!(archive.after(&conversation_id.0, 1).is_empty());
-        let _ = std::fs::remove_file(path);
+    fn admission_total_per_ip_and_actual_lifetime() {
+        let counts = Arc::new(Mutex::new(Admissions::default()));
+        let mut guards = Vec::new();
+        for i in 0..8 {
+            for j in 0..8 {
+                let ip = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, i));
+                guards.push(Admission::acquire(&counts, ip).unwrap());
+                if j == 7 {
+                    assert!(Admission::acquire(&counts, ip).is_none());
+                }
+            }
+        }
+        assert!(Admission::acquire(&counts, "198.51.100.1".parse().unwrap()).is_none());
+        guards.pop();
+        assert!(Admission::acquire(&counts, "198.51.100.1".parse().unwrap()).is_some());
+        drop(guards);
+        assert_eq!(counts.lock().unwrap().total, 0);
     }
-
-    #[test]
-    fn registration_rejects_guessed_ids_and_modified_capabilities() {
-        let key = gap::derive_key("test");
-        let mut frame = Frame::new(
-            "device-a",
-            "bus",
-            Kind::Register,
-            &serde_json::json!({}),
-            &key,
-        )
-        .unwrap();
-        frame.caps = vec!["client".into()];
-        frame.auth = Some(gap::registration_proof(&key, &frame.from, &frame.caps));
-        assert!(registration_is_valid(&frame, &key));
-        frame.from = "device-b".into();
-        assert!(!registration_is_valid(&frame, &key));
-        frame.from = "device-a".into();
-        frame.caps.push("exec".into());
-        assert!(!registration_is_valid(&frame, &key));
-    }
-
     #[tokio::test]
-    async fn authenticated_offline_delivery_replays_after_recipient_reconnects() {
-        let key = gap::derive_key("integration-secret");
-        let backlog_path = path("integration-backlog");
-        let archive_path = path("integration-archive");
+    async fn queue_and_peer_global_byte_budgets_disconnect_without_leaking_permits() {
+        let global = Arc::new(Semaphore::new(GLOBAL_PENDING_BYTES));
+        let (out, mut queued, stop) = Outbox::new(global.clone());
+        for _ in 0..QUEUE_RECORDS {
+            out.try_message(Message::Text("x".into())).unwrap();
+        }
+        assert!(out.try_message(Message::Text("full".into())).is_err());
+        assert!(*stop.borrow());
+        while queued.try_recv().is_ok() {}
+        assert_eq!(global.available_permits(), GLOBAL_PENDING_BYTES);
+        let (out, mut queued, stop) = Outbox::new(global.clone());
+        out.try_message(Message::Text("x".repeat(PEER_PENDING_BYTES)))
+            .unwrap();
+        assert_eq!(
+            global.available_permits(),
+            GLOBAL_PENDING_BYTES - PEER_PENDING_BYTES
+        );
+        assert!(out.try_message(Message::Text("x".into())).is_err());
+        assert!(*stop.borrow());
+        let sending = queued.recv().await.unwrap();
+        assert_eq!(out.peer_bytes.available_permits(), 0);
+        drop(sending);
+        assert_eq!(out.peer_bytes.available_permits(), PEER_PENDING_BYTES);
+        let global = Arc::new(Semaphore::new(3));
+        let (out, _q, stop) = Outbox::new(global);
+        assert!(out.try_message(Message::Text("four".into())).is_err());
+        assert!(*stop.borrow());
+    }
+    #[test]
+    fn legacy_json_is_refused_then_explicitly_quarantined_without_import() {
+        let d = directory();
+        let legacy = d.join("old.json");
+        let archive = d.join("old.json.conversations");
+        let state = d.join("v2.sqlite3");
+        std::fs::write(&legacy, b"[encrypted old frames]").unwrap();
+        std::fs::write(&archive, b"old history").unwrap();
+        assert!(handle_legacy(&legacy, &state, false).is_err());
+        assert!(legacy.exists());
+        handle_legacy(&legacy, &state, true).unwrap();
+        assert!(!legacy.exists());
+        assert!(!archive.exists());
+        assert!(!state.exists());
+        assert_eq!(std::fs::read_dir(d).unwrap().count(), 2);
+    }
+    async fn server() -> (String, RelayStore, Registry, tokio::task::JoinHandle<()>) {
+        let store = RelayStore::open(directory().join("relay.sqlite3"))
+            .await
+            .unwrap();
         let registry: Registry = Default::default();
-        let backlog = Arc::new(Mutex::new(Backlog::open(&backlog_path).unwrap()));
-        let archive = Arc::new(Mutex::new(
-            ConversationArchive::open(&archive_path).unwrap(),
-        ));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server_registry = registry.clone();
-        let server_backlog = backlog.clone();
-        let server_archive = archive.clone();
-        let server = tokio::spawn(async move {
-            for _ in 0..2 {
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (db, peers) = (store.clone(), registry.clone());
+        let router = Router::new(registry.clone(), store.clone());
+        let global = Arc::new(Semaphore::new(GLOBAL_PENDING_BYTES));
+        let key = gap::derive_relay_auth_key(&[3; 32]);
+        let handle = tokio::spawn(async move {
+            loop {
                 let (socket, _) = listener.accept().await.unwrap();
-                serve(
-                    socket,
-                    server_registry.clone(),
-                    server_backlog.clone(),
-                    server_archive.clone(),
-                    key,
-                )
-                .await
-                .unwrap();
+                let (db, peers, router, global) =
+                    (db.clone(), peers.clone(), router.clone(), global.clone());
+                tokio::spawn(async move {
+                    let _ = serve(socket, peers, db, key, global, router).await;
+                });
             }
         });
-        let url = format!("ws://{address}");
-        let conversation_id = gap::ConversationId::new();
-        {
-            let (sender, _receiver) = gap::connect(&url, "sender", &key, &["client"])
-                .await
-                .unwrap();
-            let frame = Frame::new(
+        (url, store, registry, handle)
+    }
+    fn policy() -> gap::handshake::TransportPolicy {
+        gap::handshake::TransportPolicy {
+            allow_insecure_loopback: true,
+        }
+    }
+    #[tokio::test]
+    async fn replay_over_queue_length_live_boundary_ack_and_restart_retention() {
+        let (url, store, _registry, server) = server().await;
+        let conversation = gap::ConversationId("history".into());
+        let mut expected = HashSet::new();
+        for n in 0..80 {
+            let f = Frame::draft(
                 "sender",
                 "receiver",
                 Kind::TaskSend,
-                &serde_json::json!({"prompt": "persist me"}),
-                &key,
+                &serde_json::json!({"n":n}),
             )
+            .with_conversation(conversation.clone())
+            .with_task(gap::TaskId(n.to_string()))
+            .with_sequence(900 + n)
+            .seal(&[3; 32])
             .unwrap();
-            sender
-                .send_frame(frame.with_conversation(conversation_id.clone()))
+            expected.insert(f.id.clone());
+            store.insert(f).await.unwrap();
+        }
+        let (receiver, mut incoming) =
+            gap::connect_with_policy(&url, "receiver", &[3; 32], &[], policy())
                 .await
                 .unwrap();
-            let continuation = Frame::new(
-                "sender",
-                "receiver",
-                Kind::TaskContinue,
-                &serde_json::json!({"prompt": "continue me"}),
-                &key,
-            )
-            .unwrap()
-            .with_conversation(conversation_id.clone());
-            sender.send_frame(continuation).await.unwrap();
-        }
-        let (receiver, mut incoming) = gap::connect(&url, "receiver", &key, &["agent"])
+        let (sender, _rx) = gap::connect_with_policy(&url, "sender", &[3; 32], &[], policy())
             .await
             .unwrap();
-        for (kind, prompt) in [
-            (Kind::TaskSend, "persist me"),
-            (Kind::TaskContinue, "continue me"),
-        ] {
-            let replayed = tokio::time::timeout(std::time::Duration::from_secs(2), incoming.next())
+        let live = Frame::draft(
+            "sender",
+            "receiver",
+            Kind::TaskSend,
+            &serde_json::json!({"n":80}),
+        )
+        .with_conversation(conversation.clone())
+        .with_task(gap::TaskId("80".into()))
+        .with_sequence(980)
+        .seal(&[3; 32])
+        .unwrap();
+        expected.insert(live.id.clone());
+        sender.send_frame(live).await.unwrap();
+        let mut actual = HashSet::new();
+        let mut max_cursor = 0;
+        while actual.len() < expected.len() {
+            let (f, _, cursor) =
+                tokio::time::timeout(Duration::from_secs(5), incoming.next_with_cursor())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+            assert!(f.sequence.unwrap() >= 900);
+            max_cursor = max_cursor.max(cursor.unwrap_or(0));
+            actual.insert(f.id.clone());
+            receiver.acknowledge(&f).await.unwrap();
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(max_cursor, 0); // direct backlog/live is not history coverage
+        // DB command barrier: wait until the last ACK has committed.
+        for _ in 0..100 {
+            if store
+                .page(
+                    Replay::Delivery {
+                        recipient: "receiver".into(),
+                    },
+                    0,
+                    1000,
+                )
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            store
+                .page(
+                    Replay::Delivery {
+                        recipient: "receiver".into()
+                    },
+                    0,
+                    1000
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.high_water().await.unwrap().archive, 81);
+        let (observer, mut history) =
+            gap::connect_with_policy(&url, "observer", &[3; 32], &[], policy())
+                .await
+                .unwrap();
+        observer
+            .send_frame(
+                Frame::draft(
+                    "observer",
+                    "bus",
+                    Kind::SyncConversation,
+                    &serde_json::json!({}),
+                )
+                .with_conversation(conversation)
+                .with_relay_cursor(80)
+                .seal(&[3; 32])
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (frame, _, cursor) =
+            tokio::time::timeout(Duration::from_secs(5), history.next_with_cursor())
                 .await
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            assert_eq!(replayed.0.kind, kind);
-            assert_eq!(replayed.0.from, "sender");
-            assert_eq!(replayed.1["prompt"], prompt);
+        assert_eq!(cursor, Some(81));
+        assert_eq!(frame.sequence, Some(980));
+        server.abort();
+    }
+    #[tokio::test]
+    async fn high_direct_backlog_cursor_cannot_skip_partial_conversation_replay_after_reconnect() {
+        let (url, store, _registry, server) = server().await;
+        let conversation = gap::ConversationId("partial-history".into());
+        for n in 1..=100 {
+            let recipient = if n == 100 { "receiver" } else { "old-hub" };
+            let frame = Frame::draft(
+                "sender",
+                recipient,
+                Kind::TaskResult,
+                &serde_json::json!({"n":n}),
+            )
+            .with_conversation(conversation.clone())
+            .with_task(gap::TaskId(n.to_string()))
+            .with_sequence(1000 + n)
+            .seal(&[3; 32])
+            .unwrap();
+            store.insert(frame).await.unwrap();
         }
-        let sync = Frame::new(
-            "receiver",
-            "bus",
-            Kind::SyncConversation,
-            &serde_json::json!({}),
-            &key,
-        )
-        .unwrap()
-        .with_conversation(conversation_id)
-        .with_sequence(0);
-        receiver.send_frame(sync).await.unwrap();
-        assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(2), incoming.next())
+        let (receiver, mut incoming) =
+            gap::connect_with_policy(&url, "receiver", &[3; 32], &[], policy())
+                .await
+                .unwrap();
+        let (_, body, cursor) =
+            tokio::time::timeout(Duration::from_secs(3), incoming.next_with_cursor())
                 .await
                 .unwrap()
                 .unwrap()
+                .unwrap();
+        assert_eq!(body["n"], 100);
+        assert_eq!(cursor, None);
+        receiver
+            .send_frame(
+                Frame::draft(
+                    "receiver",
+                    "bus",
+                    Kind::SyncConversation,
+                    &serde_json::json!({}),
+                )
+                .with_conversation(conversation.clone())
+                .with_relay_cursor(0)
+                .seal(&[3; 32])
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut saved = 0;
+        for n in 1..=10 {
+            let (frame, body, cursor) =
+                tokio::time::timeout(Duration::from_secs(3), incoming.next_with_cursor())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(body["n"], n);
+            assert_eq!(frame.sequence, Some(1000 + n));
+            saved = cursor.unwrap();
+        }
+        assert_eq!(saved, 10);
+        drop(receiver);
+        drop(incoming);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let (receiver, mut incoming) = loop {
+            match gap::connect_with_policy(&url, "receiver", &[3; 32], &[], policy()).await {
+                Ok(pair) => break pair,
+                Err(_) => {
+                    assert!(tokio::time::Instant::now() < deadline);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+        let (_, body, cursor) =
+            tokio::time::timeout(Duration::from_secs(3), incoming.next_with_cursor())
+                .await
                 .unwrap()
-                .0
-                .kind,
-            Kind::TaskSend
-        );
+                .unwrap()
+                .unwrap();
+        assert_eq!(body["n"], 100);
+        assert_eq!(cursor, None);
+        receiver
+            .send_frame(
+                Frame::draft(
+                    "receiver",
+                    "bus",
+                    Kind::SyncConversation,
+                    &serde_json::json!({}),
+                )
+                .with_conversation(conversation)
+                .with_relay_cursor(saved)
+                .seal(&[3; 32])
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        for n in 11..=99 {
+            let (_, body, cursor) =
+                tokio::time::timeout(Duration::from_secs(3), incoming.next_with_cursor())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(body["n"], n);
+            assert_eq!(cursor, Some(n));
+        }
         server.abort();
-        let _ = std::fs::remove_file(backlog_path);
-        let _ = std::fs::remove_file(archive_path);
     }
 }

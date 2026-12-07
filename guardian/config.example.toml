@@ -3,5 +3,7 @@
 [[providers]]
 id = "gateway"
 base_url = "https://your-gateway.example/v1"
+# HTTP is rejected unless explicitly enabled for a literal loopback IP only.
+# allow_insecure_loopback = true
 api_key_env = "YOUR_TOKEN_ENV"
 models = ["fast-model", "strong-model"]

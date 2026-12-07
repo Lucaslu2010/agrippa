@@ -172,6 +172,11 @@ _LONG_HANDLERS = frozenset({
     "wake.status", "session.active_list", "session.branch", "session.compress", "session.list",
     "session.resume", "session.workspace.move", "shell.exec", "skills.manage", "slash.exec",
     "command.dispatch",  # /goal draft invokes the auxiliary model; never block the RPC reader
+    # Guardian synchronously requests the native Agrippa bridge. The reader must
+    # remain free to resolve those server→client responses during configuration.
+    "guardian.configure", "guardian.disconnect", "guardian.session.create", "guardian.sessions",
+    "guardian.takeover", "guardian.status", "guardian.repair", "guardian.enroll",
+    "guardian.extensions.rescan",
 })
 
 _rpc_pool_workers = max(2, env_int("HERMES_TUI_RPC_POOL_WORKERS", 8))
@@ -2364,7 +2369,8 @@ def _make_agent(
     # Keep implicit durable memory and conversation search out of their agent
     # so a handoff cannot silently pull in an unrelated chat. This policy is
     # attached to the harness session source, not a UI-only prompt convention.
-    guardian_side_task = bool(session and session.get("source") == "guardian_side_task")
+    guardian_side_task = bool(session and session.get("source") in {"guardian_side_task", "guardian_repair"})
+    guardian_repair = bool(session and session.get("source") == "guardian_repair")
     agent = AIAgent(
         model=model, max_iterations=_cfg_max_turns(cfg, 500), provider=runtime.get("provider"),
         base_url=runtime.get("base_url"), api_key=runtime.get("api_key"), api_mode=runtime.get("api_mode"),
@@ -2387,7 +2393,7 @@ def _make_agent(
         session_db=session_db if session_db is not None else _get_db(), ephemeral_system_prompt=system_prompt or None,
         checkpoints_enabled=is_truthy_value(os.environ.get("HERMES_TUI_CHECKPOINTS")),
         pass_session_id=is_truthy_value(os.environ.get("HERMES_TUI_PASS_SESSION_ID")),
-        skip_context_files=ignore_rules, skip_memory=ignore_rules or guardian_side_task,
+        skip_context_files=ignore_rules or guardian_repair, skip_memory=ignore_rules or guardian_side_task,
         fallback_model=_load_fallback_model(),
         **_agent_cbs(sid))
     if context_cwd_is_launch_artifact is None:
@@ -3301,3 +3307,9 @@ for _m in (
     _methods_session_control, _methods_subagents, _methods_vault, _methods_free_tier, _methods_connectors):
     _m.register(sys.modules[__name__])
 del _m
+
+# Guardian owns account replication outside the agent loop; all wire contracts
+# are declared even when this bundled-only feature is not configured.
+from guardian_harness.gateway import install as _install_guardian_gateway
+_install_guardian_gateway(sys.modules[__name__])
+del _install_guardian_gateway

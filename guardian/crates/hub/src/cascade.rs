@@ -68,10 +68,13 @@ fn transient(err: &str) -> bool {
     .any(|p| e.contains(p))
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Provider {
     pub id: String,
     pub base_url: String,
+    /// HTTP is permitted only for a literal loopback address and explicit opt-in.
+    #[serde(default)]
+    pub allow_insecure_loopback: bool,
     /// Tried in order; earlier entries are preferred.
     pub models: Vec<String>,
     #[serde(default)]
@@ -80,6 +83,17 @@ pub struct Provider {
     /// deliberately never serialized back into TOML or diagnostics.
     #[serde(default, skip_deserializing)]
     pub api_key: Option<String>,
+}
+
+impl std::fmt::Debug for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Provider")
+            .field("id", &self.id)
+            .field("base_url", &"[configured endpoint]")
+            .field("models", &self.models)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 #[derive(Default)]
@@ -93,7 +107,7 @@ pub struct Cascade {
     /// Global strict ranking, not provider-grouped order.
     hierarchy: Mutex<Vec<(usize, String)>>,
     health: Vec<Mutex<Health>>,
-    http: reqwest::Client,
+    http: Option<reqwest::Client>,
     fallback_http: Mutex<Option<reqwest::Client>>,
     attempts: Mutex<Vec<ModelAttempt>>,
 }
@@ -154,22 +168,25 @@ fn provider_key(provider: &Provider) -> Option<String> {
 
 impl Cascade {
     pub async fn discover_models(provider: &Provider) -> Result<Vec<String>> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()?;
-        let mut request = client.get(format!(
-            "{}/models",
-            provider.base_url.trim_end_matches('/')
-        ));
+        let url = crate::endpoint::provider_url(
+            &provider.base_url,
+            provider.allow_insecure_loopback,
+            &["models"],
+        )?;
+        let client = crate::endpoint::client(Duration::from_secs(30)).build()?;
+        let mut request = client.get(url);
         if let Some(key) = provider_key(provider) {
             request = request.bearer_auth(key);
         }
-        let response = request.send().await?;
+        let response = request.send().await.map_err(reqwest::Error::without_url)?;
         let status = response.status();
         if !status.is_success() {
             bail!("model discovery http {status}");
         }
-        let body: serde_json::Value = response.json().await?;
+        let body: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|_| anyhow::anyhow!("invalid model discovery response"))?;
         let models = body
             .get("data")
             .and_then(|value| value.as_array())
@@ -230,10 +247,9 @@ impl Cascade {
             providers,
             hierarchy: Mutex::new(hierarchy),
             health,
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(120))
+            http: crate::endpoint::client(Duration::from_secs(120))
                 .build()
-                .unwrap_or_default(),
+                .ok(),
             attempts: Mutex::new(Vec::new()),
             fallback_http: Mutex::new(None),
         }
@@ -264,13 +280,15 @@ impl Cascade {
             return self;
         };
         match reqwest::Proxy::all(proxy_url).and_then(|proxy| {
-            reqwest::Client::builder()
-                .timeout(Duration::from_secs(120))
+            crate::endpoint::client(Duration::from_secs(120))
                 .proxy(proxy)
                 .build()
         }) {
-            Ok(client) => self.http = client,
-            Err(error) => eprintln!("[cascade] invalid Guardian proxy configuration: {error}"),
+            Ok(client) => self.http = Some(client),
+            Err(_) => {
+                self.http = None;
+                eprintln!("[cascade] provider proxy unavailable; refusing direct fallback");
+            }
         }
         self
     }
@@ -280,8 +298,7 @@ impl Cascade {
             return self;
         };
         if let Ok(proxy) = reqwest::Proxy::all(proxy_url)
-            && let Ok(client) = reqwest::Client::builder()
-                .timeout(Duration::from_secs(120))
+            && let Ok(client) = crate::endpoint::client(Duration::from_secs(120))
                 .proxy(proxy)
                 .build()
         {
@@ -379,7 +396,11 @@ impl Cascade {
         system: &str,
         user: &str,
     ) -> Result<(String, Option<u64>)> {
-        let direct = Self::try_one_http(&self.http, p, model, system, user).await;
+        let client = self
+            .http
+            .as_ref()
+            .context("provider HTTP client unavailable")?;
+        let direct = Self::try_one_http(client, p, model, system, user).await;
         if direct.is_ok() {
             return direct;
         }
@@ -397,23 +418,23 @@ impl Cascade {
         system: &str,
         user: &str,
     ) -> Result<(String, Option<u64>)> {
-        let mut req = client
-            .post(format!(
-                "{}/chat/completions",
-                p.base_url.trim_end_matches('/')
-            ))
-            .json(&serde_json::json!({
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-            }));
+        let url = crate::endpoint::provider_url(
+            &p.base_url,
+            p.allow_insecure_loopback,
+            &["chat", "completions"],
+        )?;
+        let mut req = client.post(url).json(&serde_json::json!({
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+        }));
         if let Some(key) = provider_key(p) {
             req = req.bearer_auth(key);
         }
 
-        let resp = req.send().await?;
+        let resp = req.send().await.map_err(reqwest::Error::without_url)?;
         let status = resp.status();
         if !status.is_success() {
             // Surface Retry-After so the caller can wait exactly as told
@@ -422,15 +443,17 @@ impl Cascade {
                 .headers()
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
-                .map(|v| format!(" retry-after={v}"))
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(|v| format!(" retry-after={}", v.min(30)))
                 .unwrap_or_default();
-            let body = resp.text().await.unwrap_or_default();
-            bail!(
-                "http {status}{after}: {}",
-                body.chars().take(200).collect::<String>()
-            );
+            // Provider error bodies can echo Authorization or prompt content.
+            // Keep only status and a validated numeric Retry-After in diagnostics.
+            bail!("http {status}{after}");
         }
-        let parsed: ChatResponse = resp.json().await?;
+        let parsed: ChatResponse = resp
+            .json()
+            .await
+            .map_err(|_| anyhow::anyhow!("invalid provider response"))?;
         let ChatResponse { choices, usage } = parsed;
         let tokens = usage.and_then(|usage| usage.total_tokens);
         let text = choices
@@ -476,6 +499,10 @@ impl Cascade {
 }
 
 #[cfg(test)]
+#[path = "cascade_security_tests.rs"]
+mod security_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -483,6 +510,7 @@ mod tests {
         Provider {
             id: id.into(),
             base_url: "http://127.0.0.1:1".into(),
+            allow_insecure_loopback: true,
             models: vec!["m".into()],
             api_key_env: None,
             api_key: None,

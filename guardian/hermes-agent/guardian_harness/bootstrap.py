@@ -38,6 +38,12 @@ def main() -> None:
     if os.environ.get("GUARDIAN_HARNESS") != "1":
         raise SystemExit("Guardian harness bootstrap must be launched by Guardian.app")
 
+    # The desktop owns routing, not the MCP/plugin configuration managed by the
+    # account synchronizer. Merge its private proposal before config resolution.
+    from guardian_harness.runtime_config import install_routing
+    from hermes_constants import get_hermes_home
+    install_routing(get_hermes_home())
+
     # Validate the model and reviewer hierarchy after the harness has loaded
     # its real merged config, before any provider client or tool can start.
     from guardian_harness.routing import GuardianRoutingError, validate_runtime_config

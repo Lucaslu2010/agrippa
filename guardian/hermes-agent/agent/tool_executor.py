@@ -641,6 +641,19 @@ def _pre_tool_block(agent, ref: _ToolCallRef):
         return None, ref.args
 
 
+def _guardian_guard_execution(agent) -> None:
+    if os.environ.get("GUARDIAN_HARNESS") != "1":
+        return
+    from guardian_harness.lifecycle import guard_execution
+    if getattr(agent, "_incremental_persistence_failed", False):
+        raise RuntimeError("Guardian durable checkpoint failed; tool execution fenced")
+    try:
+        guard_execution(agent)
+    except Exception:
+        agent._incremental_persistence_failed = True
+        raise
+
+
 def _dispatch_authorized_once(
     agent,
     state: _ManagedToolResult,
@@ -666,6 +679,12 @@ def _dispatch_authorized_once(
 
     block_message, block_error_type = scope_block, "tool_scope_block"
     if block_message is None:
+        try:
+            _guardian_guard_execution(agent)
+        except Exception:
+            # The concurrent start-order gate must advance even on rejection.
+            _advance_start_order()
+            raise
         block_error_type = "plugin_block"
         resolve = lambda: _pre_tool_block(agent, ref)  # noqa: E731
         block_message, ref.args = resolve() if authorization_gate is None else authorization_gate.run(resolve)
@@ -693,6 +712,7 @@ def _dispatch_authorized_once(
     from agent.terminal_approval_batch import prepare_current_terminal
     prepare_current_terminal(ref)
     _advance_start_order(lambda: _begin_tool_execution(agent, ref, display_index))
+    _guardian_guard_execution(agent)
     return _run_with_activity_heartbeat(agent, ref.name, lambda: execute(ref.args))
 
 
@@ -711,6 +731,14 @@ def _run_agent_tool_execution_middleware(
     authorization_gate: _ConcurrentToolAuthorizationGate | None = None,
 ) -> _ManagedToolResult:
     """Run Relay rewrites before Hermes policy and dispatch exactly once."""
+    try:
+        _guardian_guard_execution(agent)
+    except Exception:
+        # Middleware and relay extensions run before the authorized dispatch.
+        # Release any concurrent start-order waiters on this early failure.
+        if begin_execution is not None:
+            begin_execution(None)
+        raise
     from agent import relay_tools
     from hermes_cli.middleware import (
         apply_tool_request_middleware,

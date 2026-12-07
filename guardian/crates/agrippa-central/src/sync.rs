@@ -1,0 +1,709 @@
+//! Durable, account-scoped encrypted sync directory. The server treats blobs,
+//! manifests and key envelopes as opaque; clients must authenticate/decrypt and
+//! verify their content hashes before accepting them.
+use crate::{ApiError, ApiResult, App, auth, now_ms, store};
+use agrippa_protocol::{SyncRequest, sync_signing_bytes, verify};
+use axum::{
+    Json,
+    extract::{State, rejection::JsonRejection},
+    http::{HeaderMap, StatusCode},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+const LEASE_MS: u64 = 30_000;
+const WINDOW_MS: u64 = 300_000;
+const BLOB_BYTES: usize = 12 * 1024;
+const BLOB_QUOTA: i64 = 128 * 1024 * 1024;
+const MANIFEST_BYTES: usize = 16 * 1024;
+const MANIFEST_QUOTA: i64 = 16 * 1024 * 1024;
+const ENVELOPE_BYTES: usize = 8 * 1024;
+const MAX_BLOCKS: usize = 256;
+const MAX_SESSIONS: i64 = 32;
+const MAX_EVENTS: i64 = 10_000;
+const MAX_BLOBS: i64 = 20_000;
+const MAX_MANIFESTS: i64 = 10_000;
+const MAX_SHARES: i64 = 4096;
+const MAX_NONCES: i64 = 32768;
+
+pub(crate) fn migrate(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch("CREATE TABLE IF NOT EXISTS sync_nonces (account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, device_id TEXT NOT NULL, nonce TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(account_id,device_id,nonce));
+    CREATE INDEX IF NOT EXISTS sync_nonces_expiry ON sync_nonces(expires);
+    CREATE TABLE IF NOT EXISTS sync_sessions (account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, session_id TEXT NOT NULL, workspace_id TEXT NOT NULL, executor TEXT NOT NULL, runtime_version TEXT NOT NULL, owner_device TEXT, epoch INTEGER NOT NULL DEFAULT 0, lease_expires_at_ms INTEGER NOT NULL DEFAULT 0, revision TEXT, PRIMARY KEY(account_id,session_id));
+    CREATE TABLE IF NOT EXISTS sync_blobs (account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, id TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(account_id,id));
+    CREATE TABLE IF NOT EXISTS sync_manifests (account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, domain TEXT NOT NULL, entity_id TEXT NOT NULL, revision TEXT NOT NULL, manifest TEXT NOT NULL, blocks TEXT NOT NULL, PRIMARY KEY(account_id,domain,entity_id,revision));
+    CREATE TABLE IF NOT EXISTS sync_extension_heads (account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE, revision TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS sync_events (cursor INTEGER NOT NULL, account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, kind TEXT NOT NULL, entity_id TEXT NOT NULL, revision TEXT, PRIMARY KEY(account_id,cursor));
+    CREATE INDEX IF NOT EXISTS sync_events_account ON sync_events(account_id,cursor);
+    CREATE TABLE IF NOT EXISTS sync_keys (device_id TEXT PRIMARY KEY REFERENCES device_claims(id) ON DELETE CASCADE, account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, public_key TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS sync_shares (account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, sender TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE, recipient TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE, key_id TEXT NOT NULL, envelope TEXT NOT NULL, PRIMARY KEY(account_id,sender,recipient,key_id));")?;
+    // Existing databases predate the optional archive signing key. Serialize
+    // schema inspection and alteration so concurrent app starts remain safe.
+    let tx = Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    let has_archive_key: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sync_keys') WHERE name='archive_signing_key')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_archive_key {
+        tx.execute(
+            "ALTER TABLE sync_keys ADD COLUMN archive_signing_key TEXT",
+            [],
+        )?;
+    }
+    tx.commit()
+}
+fn conflict(msg: &'static str) -> ApiError {
+    ApiError(StatusCode::CONFLICT, "sync_conflict", msg)
+}
+fn absent() -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, "unavailable", "Resource unavailable")
+}
+fn forbidden() -> ApiError {
+    ApiError(
+        StatusCode::FORBIDDEN,
+        "invalid_proof",
+        "Invalid device proof",
+    )
+}
+fn parse<T: DeserializeOwned>(v: Value) -> ApiResult<T> {
+    serde_json::from_value(v).map_err(|_| ApiError::bad("Invalid sync payload"))
+}
+fn field(v: &Value, name: &str) -> ApiResult<()> {
+    if v.get(name).is_none() {
+        Err(ApiError::bad("Missing sync field"))
+    } else {
+        Ok(())
+    }
+}
+fn identifier(s: &str) -> ApiResult<()> {
+    if s.is_empty() || s.len() > 128 || s.chars().any(char::is_control) {
+        return Err(ApiError::bad("Invalid identifier"));
+    }
+    Ok(())
+}
+fn hash(s: &str) -> ApiResult<()> {
+    if s.len() != 64
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(ApiError::bad("Invalid hash"));
+    }
+    Ok(())
+}
+fn rev(r: &Option<String>) -> ApiResult<()> {
+    if let Some(r) = r {
+        hash(r)?;
+    }
+    Ok(())
+}
+fn object(v: &Value, limit: usize) -> ApiResult<String> {
+    if !v.is_object() {
+        return Err(ApiError::bad("Expected encrypted JSON object"));
+    }
+    let s = serde_json::to_string(v).map_err(|_| ApiError::bad("Invalid JSON"))?;
+    if s.len() > limit {
+        return Err(ApiError::bad("Encrypted object too large"));
+    }
+    Ok(s)
+}
+fn limit_count(tx: &Transaction<'_>, sql: &str, account: &str, max: i64) -> ApiResult<()> {
+    let n: i64 = tx.query_row(sql, [account], |r| r.get(0))?;
+    if n >= max {
+        return Err(conflict("Account quota reached"));
+    }
+    Ok(())
+}
+fn event(
+    tx: &Transaction<'_>,
+    account: &str,
+    kind: &str,
+    entity: &str,
+    revision: Option<&str>,
+) -> ApiResult<()> {
+    limit_count(
+        tx,
+        "SELECT count(*) FROM sync_events WHERE account_id=?1",
+        account,
+        MAX_EVENTS,
+    )?;
+    tx.execute("INSERT INTO sync_events(account_id,cursor,kind,entity_id,revision) VALUES(?1,(SELECT coalesce(max(cursor),0)+1 FROM sync_events WHERE account_id=?1),?2,?3,?4)",params![account,kind,entity,revision])?;
+    Ok(())
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Create {
+    session_id: String,
+    workspace_id: String,
+    executor: String,
+    runtime_version: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionId {
+    session_id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Claim {
+    session_id: String,
+    expected_revision: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Lease {
+    session_id: String,
+    epoch: u64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Publish {
+    session_id: String,
+    epoch: u64,
+    expected_revision: Option<String>,
+    revision: String,
+    blocks: Vec<String>,
+    manifest: Value,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtPublish {
+    expected_revision: Option<String>,
+    revision: String,
+    blocks: Vec<String>,
+    manifest: Value,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    session_id: String,
+    revision: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtGet {
+    revision: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BlobPut {
+    id: String,
+    data: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BlobGet {
+    id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Poll {
+    cursor: u64,
+    limit: Option<u32>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyRegister {
+    public_key: String,
+    archive_signing_key: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyShare {
+    to: String,
+    key_id: String,
+    envelope: Value,
+}
+
+#[derive(Clone)]
+struct Metadata {
+    session_id: String,
+    workspace_id: String,
+    executor: String,
+    runtime_version: String,
+    owner: Option<String>,
+    epoch: u64,
+    expires: u64,
+    revision: Option<String>,
+}
+impl Metadata {
+    fn json(&self) -> Value {
+        json!({"session_id":self.session_id,"workspace_id":self.workspace_id,"executor":self.executor,"runtime_version":self.runtime_version,"owner_device":self.owner,"epoch":self.epoch,"lease_expires_at_ms":self.expires,"revision":self.revision})
+    }
+}
+fn metadata(tx: &Transaction<'_>, account: &str, id: &str) -> ApiResult<Metadata> {
+    tx.query_row("SELECT session_id,workspace_id,executor,runtime_version,owner_device,epoch,lease_expires_at_ms,revision FROM sync_sessions WHERE account_id=?1 AND session_id=?2",params![account,id],|r|Ok(Metadata{session_id:r.get(0)?,workspace_id:r.get(1)?,executor:r.get(2)?,runtime_version:r.get(3)?,owner:r.get(4)?,epoch:r.get(5)?,expires:r.get(6)?,revision:r.get(7)?})).optional()?.ok_or_else(absent)
+}
+fn owned(m: &Metadata, device: &str, epoch: u64, now: u64) -> ApiResult<()> {
+    if m.owner.as_deref() != Some(device) || m.epoch != epoch || m.expires <= now {
+        return Err(conflict("Lease is absent, expired or fenced"));
+    }
+    Ok(())
+}
+fn blocks(tx: &Transaction<'_>, account: &str, blocks: &[String]) -> ApiResult<String> {
+    if blocks.len() > MAX_BLOCKS {
+        return Err(ApiError::bad("Too many blocks"));
+    }
+    for b in blocks {
+        hash(b)?;
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sync_blobs WHERE account_id=?1 AND id=?2)",
+            params![account, b],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(conflict("Referenced blob unavailable"));
+        }
+    }
+    serde_json::to_string(blocks).map_err(|_| ApiError::internal())
+}
+fn save_manifest(
+    tx: &Transaction<'_>,
+    account: &str,
+    domain: &str,
+    entity: &str,
+    revision: &str,
+    manifest: &Value,
+    block_ids: &[String],
+) -> ApiResult<()> {
+    hash(revision)?;
+    let m = object(manifest, MANIFEST_BYTES)?;
+    let b = blocks(tx, account, block_ids)?;
+    let old:Option<(String,String)>=tx.query_row("SELECT manifest,blocks FROM sync_manifests WHERE account_id=?1 AND domain=?2 AND entity_id=?3 AND revision=?4",params![account,domain,entity,revision],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    if old.is_some() {
+        return Err(conflict("Revision already published"));
+    }
+    limit_count(
+        tx,
+        "SELECT count(*) FROM sync_manifests WHERE account_id=?1",
+        account,
+        MAX_MANIFESTS,
+    )?;
+    let used:i64=tx.query_row("SELECT coalesce(sum(length(CAST(manifest AS BLOB))+length(CAST(blocks AS BLOB))),0) FROM sync_manifests WHERE account_id=?1",[account],|r|r.get(0))?;
+    if used + (m.len() + b.len()) as i64 > MANIFEST_QUOTA {
+        return Err(conflict("Manifest quota reached"));
+    }
+    tx.execute("INSERT INTO sync_manifests(account_id,domain,entity_id,revision,manifest,blocks) VALUES(?1,?2,?3,?4,?5,?6)",params![account,domain,entity,revision,m,b])?;
+    Ok(())
+}
+fn get_manifest(
+    tx: &Transaction<'_>,
+    account: &str,
+    domain: &str,
+    entity: &str,
+    revision: &str,
+) -> ApiResult<Value> {
+    let (m,b):(String,String)=tx.query_row("SELECT manifest,blocks FROM sync_manifests WHERE account_id=?1 AND domain=?2 AND entity_id=?3 AND revision=?4",params![account,domain,entity,revision],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or_else(absent)?;
+    Ok(
+        json!({"revision":revision,"manifest":serde_json::from_str::<Value>(&m).map_err(|_|ApiError::internal())?,"blocks":serde_json::from_str::<Value>(&b).map_err(|_|ApiError::internal())?}),
+    )
+}
+
+pub(crate) async fn handle(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    body: Result<Json<SyncRequest>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let Json(request) = body.map_err(|_| ApiError::bad("Invalid sync request"))?;
+    let s = auth::authenticate(&app, &headers, true).await?;
+    let now = now_ms();
+    if request.timestamp_ms.abs_diff(now) > WINDOW_MS
+        || request.nonce.len() < 16
+        || request.nonce.len() > 128
+        || !request
+            .nonce
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        || request.device_id.len() > 128
+        || request.operation.len() > 64
+        || request.proof.len() > 128
+    {
+        return Err(ApiError::bad("Invalid sync request"));
+    }
+    let result=app.db(move |conn| {
+        let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current=store::session(&tx,&s.digest)?;
+        let account=&current.account.id;
+        let device=store::device(&tx,account,&request.device_id).map_err(|_|forbidden())?;
+        verify(&device.public_key,&sync_signing_bytes(&request),&request.proof).map_err(|_|forbidden())?;
+        let now=now_ms();
+        if request.timestamp_ms.abs_diff(now)>WINDOW_MS {return Err(ApiError::bad("Expired sync request"));}
+        tx.execute("DELETE FROM sync_nonces WHERE expires<?1",[now])?;
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM sync_nonces WHERE account_id=?1 AND device_id=?2 AND nonce=?3)",params![account,request.device_id,request.nonce],|r|r.get::<_,bool>(0))? {return Err(conflict("Request replay"));}
+        limit_count(&tx,"SELECT count(*) FROM sync_nonces WHERE account_id=?1",account,MAX_NONCES)?;
+        tx.execute("INSERT INTO sync_nonces(account_id,device_id,nonce,expires) VALUES(?1,?2,?3,?4)",params![account,request.device_id,request.nonce,request.timestamp_ms.saturating_add(WINDOW_MS)])?;
+        // Roll back operation changes on error while still consuming the signed nonce.
+        tx.execute_batch("SAVEPOINT sync_operation")?;
+        let result=dispatch(&tx,account,&request.device_id,&request.operation,request.payload,now);
+        if result.is_ok() {tx.execute_batch("RELEASE sync_operation")?;} else {tx.execute_batch("ROLLBACK TO sync_operation; RELEASE sync_operation")?;}
+        tx.commit()?;
+        result
+    }).await?;
+    Ok(Json(result))
+}
+
+fn dispatch(
+    tx: &Transaction<'_>,
+    a: &str,
+    d: &str,
+    op: &str,
+    p: Value,
+    now: u64,
+) -> ApiResult<Value> {
+    match op {
+        "session.create" => {
+            let x: Create = parse(p)?;
+            identifier(&x.session_id)?;
+            identifier(&x.workspace_id)?;
+            identifier(&x.executor)?;
+            identifier(&x.runtime_version)?;
+            if let Ok(existing) = metadata(tx, a, &x.session_id) {
+                if existing.workspace_id == x.workspace_id
+                    && existing.executor == x.executor
+                    && existing.runtime_version == x.runtime_version
+                {
+                    return Ok(existing.json());
+                }
+                return Err(conflict("Session already exists"));
+            }
+            limit_count(
+                tx,
+                "SELECT count(*) FROM sync_sessions WHERE account_id=?1",
+                a,
+                MAX_SESSIONS,
+            )?;
+            tx.execute("INSERT INTO sync_sessions(account_id,session_id,workspace_id,executor,runtime_version) VALUES(?1,?2,?3,?4,?5)",params![a,x.session_id,x.workspace_id,x.executor,x.runtime_version])?;
+            event(tx, a, "session.create", &x.session_id, None)?;
+            Ok(metadata(tx, a, &x.session_id)?.json())
+        }
+        "session.list" => {
+            let _: Empty = parse(p)?;
+            let mut st = tx.prepare(
+                "SELECT session_id FROM sync_sessions WHERE account_id=?1 ORDER BY session_id",
+            )?;
+            let ids = st
+                .query_map([a], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let sessions = ids
+                .iter()
+                .map(|id| metadata(tx, a, id).map(|m| m.json()))
+                .collect::<ApiResult<Vec<_>>>()?;
+            Ok(json!({"sessions":sessions}))
+        }
+        "session.get" => {
+            let x: SessionId = parse(p)?;
+            identifier(&x.session_id)?;
+            Ok(metadata(tx, a, &x.session_id)?.json())
+        }
+        "session.claim" => {
+            field(&p, "expected_revision")?;
+            let x: Claim = parse(p)?;
+            identifier(&x.session_id)?;
+            rev(&x.expected_revision)?;
+            let mut m = metadata(tx, a, &x.session_id)?;
+            if m.revision != x.expected_revision {
+                return Err(conflict("Revision changed"));
+            }
+            if m.owner.as_deref() == Some(d) && m.expires > now {
+                return Ok(m.json());
+            }
+            if m.owner.is_some() && m.expires > now {
+                return Err(conflict("Lease held"));
+            }
+            m.epoch = m
+                .epoch
+                .checked_add(1)
+                .filter(|e| *e <= i64::MAX as u64)
+                .ok_or_else(|| conflict("Epoch exhausted"))?;
+            tx.execute("UPDATE sync_sessions SET owner_device=?1,epoch=?2,lease_expires_at_ms=?3 WHERE account_id=?4 AND session_id=?5",params![d,m.epoch,now+LEASE_MS,a,x.session_id])?;
+            event(tx, a, "session.claim", &x.session_id, m.revision.as_deref())?;
+            Ok(metadata(tx, a, &x.session_id)?.json())
+        }
+        "session.renew" | "session.release" => {
+            let x: Lease = parse(p)?;
+            identifier(&x.session_id)?;
+            let m = metadata(tx, a, &x.session_id)?;
+            owned(&m, d, x.epoch, now)?;
+            if op == "session.renew" {
+                tx.execute("UPDATE sync_sessions SET lease_expires_at_ms=?1 WHERE account_id=?2 AND session_id=?3",params![now+LEASE_MS,a,x.session_id])?;
+            } else {
+                tx.execute("UPDATE sync_sessions SET owner_device=NULL,lease_expires_at_ms=0 WHERE account_id=?1 AND session_id=?2",params![a,x.session_id])?;
+                event(
+                    tx,
+                    a,
+                    "session.release",
+                    &x.session_id,
+                    m.revision.as_deref(),
+                )?;
+            }
+            Ok(metadata(tx, a, &x.session_id)?.json())
+        }
+        "session.publish" => {
+            field(&p, "expected_revision")?;
+            let x: Publish = parse(p)?;
+            identifier(&x.session_id)?;
+            rev(&x.expected_revision)?;
+            let m = metadata(tx, a, &x.session_id)?;
+            owned(&m, d, x.epoch, now)?;
+            if m.revision != x.expected_revision {
+                return Err(conflict("Revision changed"));
+            }
+            if m.revision.as_deref() == Some(x.revision.as_str()) {
+                return Err(conflict("Revision must advance"));
+            }
+            save_manifest(
+                tx,
+                a,
+                "session",
+                &x.session_id,
+                &x.revision,
+                &x.manifest,
+                &x.blocks,
+            )?;
+            tx.execute(
+                "UPDATE sync_sessions SET revision=?1 WHERE account_id=?2 AND session_id=?3",
+                params![x.revision, a, x.session_id],
+            )?;
+            event(tx, a, "session.publish", &x.session_id, Some(&x.revision))?;
+            Ok(metadata(tx, a, &x.session_id)?.json())
+        }
+        "snapshot.get" => {
+            let x: Snapshot = parse(p)?;
+            identifier(&x.session_id)?;
+            rev(&x.revision)?;
+            let m = metadata(tx, a, &x.session_id)?;
+            let r = x.revision.or(m.revision).ok_or_else(absent)?;
+            get_manifest(tx, a, "session", &x.session_id, &r)
+        }
+        "blob.put" => {
+            let x: BlobPut = parse(p)?;
+            hash(&x.id)?;
+            if x.data.len() > 4 * BLOB_BYTES.div_ceil(3) {
+                return Err(ApiError::bad("Blob too large"));
+            }
+            let data = STANDARD
+                .decode(&x.data)
+                .map_err(|_| ApiError::bad("Invalid base64"))?;
+            if data.len() > BLOB_BYTES || data.is_empty() || STANDARD.encode(&data) != x.data {
+                return Err(ApiError::bad("Invalid ciphertext"));
+            }
+            let old: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT data FROM sync_blobs WHERE account_id=?1 AND id=?2",
+                    params![a, x.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(old) = old {
+                if old != data {
+                    return Err(conflict("Blob collision"));
+                }
+                return Ok(json!({"id":x.id,"stored":false}));
+            }
+            limit_count(
+                tx,
+                "SELECT count(*) FROM sync_blobs WHERE account_id=?1",
+                a,
+                MAX_BLOBS,
+            )?;
+            let used: i64 = tx.query_row(
+                "SELECT coalesce(sum(length(data)),0) FROM sync_blobs WHERE account_id=?1",
+                [a],
+                |r| r.get(0),
+            )?;
+            if used + data.len() as i64 > BLOB_QUOTA {
+                return Err(conflict("Blob quota reached"));
+            }
+            tx.execute(
+                "INSERT INTO sync_blobs(account_id,id,data) VALUES(?1,?2,?3)",
+                params![a, x.id, data],
+            )?;
+            Ok(json!({"id":x.id,"stored":true}))
+        }
+        "blob.get" => {
+            let x: BlobGet = parse(p)?;
+            hash(&x.id)?;
+            let data: Vec<u8> = tx
+                .query_row(
+                    "SELECT data FROM sync_blobs WHERE account_id=?1 AND id=?2",
+                    params![a, x.id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(absent)?;
+            Ok(json!({"id":x.id,"data":STANDARD.encode(data)}))
+        }
+        "events.poll" => {
+            let x: Poll = parse(p)?;
+            let limit = x.limit.unwrap_or(100);
+            if !(1..=100).contains(&limit) || x.cursor > i64::MAX as u64 {
+                return Err(ApiError::bad("Invalid event cursor or limit"));
+            }
+            let mut st=tx.prepare("SELECT cursor,kind,entity_id,revision FROM sync_events WHERE account_id=?1 AND cursor>?2 ORDER BY cursor LIMIT ?3")?;
+            let events=st.query_map(params![a,x.cursor,limit],|r|Ok(json!({"cursor":r.get::<_,u64>(0)?,"kind":r.get::<_,String>(1)?,"entity_id":r.get::<_,String>(2)?,"revision":r.get::<_,Option<String>>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let cursor = events
+                .last()
+                .and_then(|e| e["cursor"].as_u64())
+                .unwrap_or(x.cursor);
+            Ok(json!({"events":events,"cursor":cursor}))
+        }
+        "extension.publish" => {
+            field(&p, "expected_revision")?;
+            let x: ExtPublish = parse(p)?;
+            rev(&x.expected_revision)?;
+            let old: Option<String> = tx
+                .query_row(
+                    "SELECT revision FROM sync_extension_heads WHERE account_id=?1",
+                    [a],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if old != x.expected_revision {
+                return Err(conflict("Revision changed"));
+            }
+            if old.as_deref() == Some(x.revision.as_str()) {
+                return Err(conflict("Revision must advance"));
+            }
+            save_manifest(tx, a, "extension", "", &x.revision, &x.manifest, &x.blocks)?;
+            tx.execute("INSERT INTO sync_extension_heads(account_id,revision) VALUES(?1,?2) ON CONFLICT(account_id) DO UPDATE SET revision=excluded.revision",params![a,x.revision])?;
+            event(tx, a, "extension.publish", "", Some(&x.revision))?;
+            Ok(json!({"revision":x.revision,"manifest":x.manifest,"blocks":x.blocks}))
+        }
+        "extension.get" => {
+            let x: ExtGet = parse(p)?;
+            rev(&x.revision)?;
+            let r = match x.revision {
+                Some(r) => Some(r),
+                None => tx
+                    .query_row(
+                        "SELECT revision FROM sync_extension_heads WHERE account_id=?1",
+                        [a],
+                        |r| r.get(0),
+                    )
+                    .optional()?,
+            };
+            match r {
+                Some(r) => get_manifest(tx, a, "extension", "", &r),
+                None => Ok(json!({"revision":null,"manifest":null,"blocks":[]})),
+            }
+        }
+        "key.register" => {
+            let x: KeyRegister = parse(p)?;
+            let b = STANDARD
+                .decode(&x.public_key)
+                .map_err(|_| ApiError::bad("Invalid encryption key"))?;
+            if b.len() != 32 || STANDARD.encode(&b) != x.public_key || b.iter().all(|&v| v == 0) {
+                return Err(ApiError::bad("Invalid encryption key"));
+            }
+            if let Some(key) = &x.archive_signing_key {
+                let bytes = STANDARD
+                    .decode(key)
+                    .map_err(|_| ApiError::bad("Invalid archive signing key"))?;
+                if bytes.len() != 32 || STANDARD.encode(&bytes) != *key {
+                    return Err(ApiError::bad("Invalid archive signing key"));
+                }
+            }
+            let old: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT public_key,archive_signing_key FROM sync_keys WHERE account_id=?1 AND device_id=?2",
+                    params![a, d],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let archive_signing_key = if let Some((old_public, old_archive)) = old {
+                if old_public != x.public_key {
+                    return Err(conflict("Encryption key already registered"));
+                }
+                match (old_archive, x.archive_signing_key) {
+                    (Some(old), Some(new)) if old != new => {
+                        return Err(conflict("Archive signing key already registered"));
+                    }
+                    (Some(old), _) => Some(old),
+                    (None, Some(new)) => {
+                        tx.execute("UPDATE sync_keys SET archive_signing_key=?1 WHERE account_id=?2 AND device_id=?3", params![new, a, d])?;
+                        event(tx, a, "key.register", d, None)?;
+                        Some(new)
+                    }
+                    (None, None) => None,
+                }
+            } else {
+                tx.execute(
+                    "INSERT INTO sync_keys(device_id,account_id,public_key,archive_signing_key) VALUES(?1,?2,?3,?4)",
+                    params![d, a, x.public_key, x.archive_signing_key],
+                )?;
+                event(tx, a, "key.register", d, None)?;
+                x.archive_signing_key
+            };
+            Ok(
+                json!({"device_id":d,"public_key":x.public_key,"archive_signing_key":archive_signing_key}),
+            )
+        }
+        "key.list" => {
+            let _: Empty = parse(p)?;
+            let mut st=tx.prepare("SELECT d.id,k.public_key,d.public_key,k.archive_signing_key FROM devices d JOIN sync_keys k ON k.device_id=d.id AND k.account_id=d.account_id WHERE d.account_id=?1 ORDER BY d.id")?;
+            let keys=st.query_map([a],|r|Ok(json!({"device_id":r.get::<_,String>(0)?,"public_key":r.get::<_,String>(1)?,"signing_key":r.get::<_,String>(2)?,"archive_signing_key":r.get::<_,Option<String>>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(json!({"keys":keys}))
+        }
+        "key.share" => {
+            let x: KeyShare = parse(p)?;
+            identifier(&x.to)?;
+            hash(&x.key_id)?;
+            let envelope = object(&x.envelope, ENVELOPE_BYTES)?;
+            store::device(tx, a, &x.to).map_err(|_| absent())?;
+            let old:Option<String>=tx.query_row("SELECT envelope FROM sync_shares WHERE account_id=?1 AND sender=?2 AND recipient=?3 AND key_id=?4",params![a,d,x.to,x.key_id],|r|r.get(0)).optional()?;
+            if let Some(old) = old {
+                if old != envelope {
+                    return Err(conflict("Key envelope collision"));
+                }
+            } else {
+                limit_count(
+                    tx,
+                    "SELECT count(*) FROM sync_shares WHERE account_id=?1",
+                    a,
+                    MAX_SHARES,
+                )?;
+                let recipient_bytes:i64=tx.query_row("SELECT coalesce(sum(length(CAST(envelope AS BLOB))+256),0) FROM sync_shares WHERE account_id=?1 AND recipient=?2",params![a,x.to],|r|r.get(0))?;
+                if recipient_bytes + envelope.len() as i64 + 256 > 45 * 1024 {
+                    return Err(conflict("Recipient envelope quota reached"));
+                }
+                tx.execute("INSERT INTO sync_shares(account_id,sender,recipient,key_id,envelope) VALUES(?1,?2,?3,?4,?5)",params![a,d,x.to,x.key_id,envelope])?;
+                event(tx, a, "key.share", &x.to, Some(&x.key_id))?;
+            }
+            Ok(json!({"stored":true}))
+        }
+        "key.envelopes" => {
+            let _: Empty = parse(p)?;
+            let mut st=tx.prepare("SELECT sender,recipient,key_id,envelope FROM sync_shares WHERE account_id=?1 AND recipient=?2 ORDER BY sender,key_id")?;
+            let rows = st
+                .query_map(params![a, d], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut envelopes = Vec::new();
+            for (from, to, key_id, envelope) in rows {
+                envelopes.push(json!({"from":from,"to":to,"key_id":key_id,"envelope":serde_json::from_str::<Value>(&envelope).map_err(|_|ApiError::internal())?}));
+            }
+            if serde_json::to_vec(&envelopes)
+                .map_err(|_| ApiError::internal())?
+                .len()
+                > 48 * 1024
+            {
+                return Err(conflict("Too many key envelopes to return"));
+            }
+            Ok(json!({"envelopes":envelopes}))
+        }
+        _ => Err(ApiError::bad("Unsupported sync operation")),
+    }
+}

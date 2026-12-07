@@ -63,6 +63,9 @@ pub fn parse(reply: &str) -> Result<Decision> {
     let end = reply
         .rfind('}')
         .ok_or_else(|| anyhow::anyhow!("unterminated JSON: {reply}"))?;
+    if start > end {
+        anyhow::bail!("malformed JSON braces in reply: {reply}");
+    }
     Ok(serde_json::from_str(&reply[start..=end])?)
 }
 
@@ -115,6 +118,11 @@ mod tests {
         let d = parse("Sure!\n```json\n{\"action\":\"done\",\"say\":\"All set.\"}\n```").unwrap();
         assert_eq!(d.action, "done");
         assert_eq!(d.say, "All set.");
+    }
+
+    #[test]
+    fn rejects_reversed_braces_without_panicking() {
+        assert!(parse("} reversed {").is_err());
     }
 
     #[tokio::test]

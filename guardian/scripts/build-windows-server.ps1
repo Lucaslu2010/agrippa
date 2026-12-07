@@ -36,10 +36,19 @@ try {
 
 The relay only forwards encrypted frames; it does not need Claude or Codex.
 
-`$env:GUARDIAN_BUS = "ws://0.0.0.0:9500"`
-`$Out\gap-bus.exe 0.0.0.0:9500`
+GAP v2 requires GUARDIAN_BUS_AUTH_KEY from a private secret configuration.
+Never put the payload passphrase GUARDIAN_KEY on a public relay.
 
-Allow inbound TCP port 9500 in Windows Firewall if clients connect remotely.
+Run run-gap-bus.cmd: it binds 127.0.0.1:9500 and defaults SQLite state to
+LOCALAPPDATA\Guardian\relay\bus-v2.sqlite3. Put an operator-configured TLS
+reverse proxy in front, preserve WebSocket Upgrade, and configure clients with
+wss://your-relay.example. Do not expose plaintext TCP9500.
+
+Old clients and JSON state are incompatible. Stop old writers and back up both
+legacy stores before the explicit --quarantine-legacy-state operation; v2 never
+imports or executes old encrypted frames. allow-firewall.cmd intentionally does
+not change firewall policy. Windows execution and ACL validation must be done
+on the target Windows host; a successful cross-build does not establish either.
 "@ | Set-Content (Join-Path $Out "README.md")
 
 Copy-Item (Join-Path $Root "scripts\run-gap-bus.cmd") $Out
