@@ -1,5 +1,7 @@
 # Code review findings
 
+This is a historical review. Its dated test results, file locations and UI descriptions describe the reviewed snapshot, not the current implementation.
+
 Review scope: `guardian/native/macos/GuardianUI.html` and `guardian/native/macos/GuardianApp.swift`.
 
 Last verified: 2026-09-16 12:57 CST
