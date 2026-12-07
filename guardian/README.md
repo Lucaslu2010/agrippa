@@ -1,8 +1,6 @@
 # Guardian
 
-A 秘书 that coordinates coding agents across your devices. You tell it what you
-want; it decides which machine and project to act on, drives the agent there,
-judges whether the result is done, and either reports back or keeps going.
+Guardian is the legacy name for Agrippa's desktop runtime and experimental distributed components. The macOS application runs a bundled harness; the separate legacy GAP stack contains a relay, agent and hub. Full cross-device execution remains a development goal.
 
 ## Agrippa accounts and device transport
 
@@ -12,14 +10,8 @@ The macOS app includes **Agrippa account & devices** and a bundled
 `agrippa-device` companion. The deployed center is
 [agrippa.wh1spered.com](https://agrippa.wh1spered.com).
 
-See [deployment, trust boundaries and acceptance tests](deploy/agrippa/README.md)
-and the [2026-12-06 deployment validation](deploy/agrippa/VALIDATION.md).
-The shared-proxy authentication quota vulnerability (AGP-01) has a separate
-[fix and production validation record](deploy/agrippa/RATE_LIMIT_VALIDATION.md).
-The remaining GAP/Hub/native/dependency fixes and their packaging/deployment
-coverage are tracked in the [security fix validation](deploy/SECURITY_FIX_VALIDATION_2026-12-06.md).
-This first path supports safe ping/echo connectivity tests, not arbitrary remote
-execution. It does **not** replace the existing local Harness/Hermes runtime or
+The account layer supports peer connectivity checks and bounded synchronization,
+including encrypted blob transfer; it does not provide arbitrary remote execution. It does **not** replace the existing local Harness/Hermes runtime or
 connect legacy GAP task execution to the new account layer. The role matrix and
 shared-key relay instructions below describe the legacy GAP stack, not Agrippa
 authentication or its account isolation.
@@ -30,7 +22,7 @@ Three binaries. Which you run depends on what the machine is for.
 
 | Platform | `guardian-hub` (user client) | `guardian-agent` | `gap-bus` (server) |
 |---|:--:|:--:|:--:|
-| iOS / Android | ✓ | — | — |
+| iOS / Android | Planned client; not provided here | — | — |
 | macOS | ✓ | ✓ | — |
 | Windows | ✓ | ✓ | ✓ |
 | Linux | — | ✓ | ✓ |
@@ -47,12 +39,10 @@ Direct frames remain encrypted until recipient ACK. Relay v2 uses bounded SQLite
 stores, not whole-file JSON rewrites. `GUARDIAN_BUS_STATE` selects a dedicated
 private SQLite path (default `~/.guardian/relay/bus-v2.sqlite3`). Separate archive
 cursors are transport resume positions, not authenticated event order. Legacy
-JSON is refused unless explicitly quarantined; v1/v2 cannot be mixed. See the
-[GAP v2 maintenance and rollback guide](deploy/GAP_V2_MIGRATION.md).
+JSON is refused unless explicitly quarantined; v1/v2 cannot be mixed.
 
-Rust Hub credentials and provider administration are now **local-only**. Public
+Rust Hub credentials and provider administration are **local-only**. Public
 GAP replies contain explicit metadata, not secret envelopes or private settings.
-See [local settings, migration and endpoint policy](deploy/HUB_LOCAL_SETTINGS.md).
 
 ## Build
 
@@ -72,10 +62,15 @@ cargo build --release
 The intended first desktop/server split is:
 
 ```sh
-# macOS desktop app (uses the host's claude/codex installations)
+# macOS desktop app (requires a prepared .venvs/hermes-harness)
 ./scripts/build-macos-app.sh
 open build/Guardian.app
 ```
+
+The desktop build requires Rust, Xcode command-line tools and a prepared
+Python 3.11–3.13 environment at `.venvs/hermes-harness`; see the
+[macOS build instructions](../README.md#deploy-the-macos-app). Existing build
+outputs are not overwritten.
 
 On a Windows build machine, from PowerShell:
 
@@ -89,7 +84,7 @@ The same build can be started from `cmd.exe` with
 The script fails early with a useful toolchain error if Cargo cannot produce
 `gap-bus.exe`; no Claude or Codex installation is needed on the relay host.
 
-The repository also contains [build-artifacts.yml](/Users/lucaslu/Documents/harnessdev/guardian/.github/workflows/build-artifacts.yml),
+The repository also contains [build-artifacts.yml](.github/workflows/build-artifacts.yml),
 which builds the Windows ZIP on `windows-latest` and the macOS archive on
 `macos-14` when manually dispatched or when a version tag is pushed.
 All release builds use `Cargo.lock` and the repository's stable Rust toolchain
@@ -107,8 +102,8 @@ This produces `build\guardian-server-windows.zip` containing `gap-bus.exe`,
 the native Windows Cargo toolchain by default; set
 `$env:GUARDIAN_CARGO_TARGET` only when deliberately cross-compiling. The
 Windows relay is independent of the model tools: it only forwards
-already-encrypted GAP frames. Agents and the macOS app run `claude` or
-`codex` from the host `PATH`.
+already-encrypted GAP frames. Legacy project agents use `claude` or `codex`
+from the host `PATH`; the macOS desktop app uses its bundled harness.
 
 `guardian-hub` is deliberately excluded from Linux: it is the user-facing client,
 and Linux boxes here are headless agents. It also avoids needing a musl C
@@ -147,8 +142,11 @@ Run the reproducible project gate from the repository root:
 ./scripts/check.sh
 ```
 
-It checks Rust formatting, strict Clippy, the complete workspace test suite,
-and the macOS Swift shell when running on macOS.
+It checks Rust formatting, selected dependency security-version baselines,
+strict Clippy and workspace tests. When available it also runs Node/UI resource
+checks and, on macOS, Swift type checking. Python harness tests and real
+cross-device deployment are separate; the version baseline is not a full
+vulnerability scan.
 
 The public relay requires the independent `GUARDIAN_BUS_AUTH_KEY` and verifies
 one-use, short-lived challenge-response proofs. It does not need `GUARDIAN_KEY`
@@ -160,9 +158,8 @@ the local profile controls active providers, endpoints and key references.
 Deleting or pausing a profile entry is honored after restart, and an intentionally
 empty profile is not repopulated from TOML. See the local settings guide.
 
-The source tree includes [config.example.toml](/Users/lucaslu/Documents/harnessdev/guardian/config.example.toml)
-as a safe starting point. The macOS app bundles the same template for a
-first launch.
+The source tree includes [config.example.toml](config.example.toml) as a
+starting point for the legacy Hub.
 
 ```toml
 [[providers]]
@@ -304,29 +301,18 @@ provider request through it.
 Agents honor `GUARDIAN_PROXY_URL` when spawning Claude/Codex, injecting only
 child-process proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, and equivalents).
 
-The desktop app stores the shared relay key in the macOS Keychain; the relay
-URL is stored as an ordinary app preference.
-
-On the first Run, the desktop app also starts its bundled `guardian-agent` in
-the background, so the local machine's Claude/Codex projects are discoverable
-through the Windows relay without a second terminal process.
-
-The macOS shell includes Conversations/Tasks/Models, Artifacts/Devices,
-workspace sync and a local workspace chooser/opener, and side-task
-start/message/stop controls backed by
-`guardian-client`, plus a conversation message composer. The conversation ID
-is persisted as an app preference so another client can continue the same
-durable thread. It also exposes task cancellation by task ID.
-The task panel also supports continuing a task with its persisted session and a
-new prompt; project/tool metadata is recovered from the durable task record.
+The macOS app bundles `agrippa-device` and its own Guardian Harness, which it
+connects to through an authenticated loopback gateway. Account/device controls
+and synchronization are separate from the legacy shared-key GAP stack described
+above. See the [harness notes](HERMES_HARNESS_NOTES.md) and the
+[project overview](../README.md) for desktop setup and current limitations.
 
 
 ## Speech
 
-TTS is the system synthesizer driven by prosody — rate, pitch, volume — so
-emotion costs no model and no bundled voice. `Tone::prosody()` in
-`crates/hub/src/voice.rs` is the shared mapping; macOS uses `say`, iOS/Android
-bind `AVSpeechUtterance` / `TextToSpeech` to the same numbers.
+The legacy hub uses the macOS `say` command for speech synthesis. Non-macOS
+speech output falls back to text; native iOS and Android clients are not
+provided.
 
 STT is the platform recognizer via a small native helper:
 
@@ -334,10 +320,9 @@ STT is the platform recognizer via a small native helper:
 swiftc -O native/macos/guardian-stt.swift -o guardian-stt   # then put it on PATH
 ```
 
-It uses `SFSpeechRecognizer` with on-device recognition — no upload, works
-offline. The same class backs iOS. Android swaps in `SpeechRecognizer` behind
-the identical contract: print the transcript to stdout, exit non-zero on
-failure.
+The macOS helper requests on-device recognition when the recognizer supports
+it; it does not enforce an offline-only guarantee when that support is absent.
+Non-macOS speech input is not implemented by the legacy hub.
 
 ## How agents are driven
 
@@ -402,7 +387,4 @@ what is running in it, so the hub can avoid a tab already busy in an agent.
 ./scripts/check.sh
 ```
 
-This checks formatting, strict Clippy, the complete workspace suite (including
-authenticated offline relay replay, cursor persistence, workspace safety,
-task recovery, model fallback, and side-task isolation), and the macOS Swift
-shell when running on macOS.
+See [Check](#check) for the gate's coverage and limitations.

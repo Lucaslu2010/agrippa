@@ -1,5 +1,7 @@
 # Codex Harness Architecture Analysis & Blueprint for Autonomous Audio/Event Agent
 
+This document is a historical research snapshot and proposal, not a statement of current Agrippa implementation or current upstream project status.
+
 ## Part 1: Codex Codebase — What's Open Source vs. Product Layers
 
 ### Confirmed: Fully Open Source (Apache-2.0)

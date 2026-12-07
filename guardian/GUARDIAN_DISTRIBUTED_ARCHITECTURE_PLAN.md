@@ -1,5 +1,7 @@
 # Guardian Distributed Architecture Plan
 
+This is a historical design plan, not a statement that every feature below is implemented. For current capabilities and limits, see the [project README](README.md).
+
 ## Goal
 
 Evolve Guardian from a device-bound remote agent launcher into a persistent, distributed AI secretary where work belongs to the Guardian network rather than to whichever client originally started it.

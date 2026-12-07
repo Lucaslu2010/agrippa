@@ -10,7 +10,7 @@ Coding-agent work is often tied to the laptop, terminal, and session where it be
 
 It also addresses a smaller, everyday problem: exploring a subproblem can fill the main conversation with tangents. Agrippa's **side tasks** provide a separate conversation for that work and merge back a concise result when requested.
 
-**Current status:** the implemented desktop experience is a macOS app with a bundled agent runtime and conversation-linked side tasks. The repository also contains experimental Rust components for the distributed architecture. The full multi-device experience remains a development target.
+**Current status:** the macOS app bundles its agent runtime and supports conversation-linked side tasks. Experimental account-scoped device discovery, peer connectivity, encrypted relay fallback and synchronization components are also present. The full multi-device execution experience remains a development target.
 
 ## Planned structure
 
@@ -49,7 +49,9 @@ The desktop app launches its own authenticated loopback gateway and bundled runt
 
 ### Distributed components in the source tree
 
-The Rust workspace contains `guardian-hub`, `guardian-agent`, `gap-bus`, and a `guardian-client` CLI. Its code includes encrypted relay/backlog handling, durable task records, conversation synchronization operations, workspace/artifact transfer primitives, and model routing.
+The account-scoped Agrippa layer comprises `agrippa-central`, `agrippa-device`, and `agrippa-protocol`: account authentication, device discovery, WebRTC connectivity, opaque relay fallback, and bounded synchronization. The account transport does not provide arbitrary remote task execution. See the [central service reference](guardian/crates/agrippa-central/README.md).
+
+The separate legacy GAP workspace includes `guardian-hub`, `guardian-agent`, `gap-bus`, and the `guardian-client` CLI. It contains encrypted relay/backlog handling, durable task records, conversation synchronization, workspace/artifact transfer primitives, and model routing. GAP's shared-key trust model is distinct from Agrippa account isolation.
 
 These components are a development foundation. Their presence does not mean the current Mac app exposes the complete distributed plan or that every target platform has a finished client.
 
@@ -136,9 +138,7 @@ python3.13 -m venv .venvs/hermes-harness
 open build/Guardian.app
 ```
 
-The script builds the native shell, copies the harness and Python environment into the app, and creates a ZIP with a checksum. It rebuilds its selected output app directory.
-
-**Packaging limitation:** the copied virtual environment can retain a link to its base Python installation. Build on each target Mac with its Python installation available; the current script does not establish a standalone Python distribution suitable for arbitrary Macs.
+The script builds the native shell and `agrippa-device`, bundles the harness and Python runtime, and creates a ZIP with a checksum. It refuses to overwrite an existing app, archive, or checksum; remove or relocate old outputs yourself, or pass unused app and archive paths as the first two arguments. Packaging is verified by the build script, but test the resulting app on the intended macOS environment.
 
 ### First launch
 
@@ -166,14 +166,7 @@ cargo build --release
 cargo build --release -p gap -p guardian-agent
 ```
 
-Configure the same `GUARDIAN_KEY` and the desired `GUARDIAN_BUS` relay URL on participating endpoints. For example, in a POSIX shell:
-
-```sh
-export GUARDIAN_KEY='replace-with-your-shared-passphrase'
-export GUARDIAN_BUS='ws://YOUR_RELAY_HOST:9500'
-```
-
-On Windows PowerShell, set the equivalents with `$env:GUARDIAN_KEY` and `$env:GUARDIAN_BUS`.
+Configure the same private `GUARDIAN_KEY` and a `GUARDIAN_BUS` WSS relay URL on participating endpoints. Provision the separate `GUARDIAN_BUS_AUTH_KEY` on the relay; do not give it the payload key. Supply secrets through private configuration rather than shell history. Public relay connections require TLS; plaintext WS is restricted to explicitly opted-in loopback development connections.
 
 Run the roles on their respective machines:
 
@@ -195,7 +188,7 @@ From `guardian/`, with Rust, Node.js, and the macOS developer tools installed:
 ./scripts/check.sh
 ```
 
-The gate covers Rust formatting, Clippy, workspace tests, UI checks when Node is available, and Swift type checking on macOS. Python harness tests are separate from this gate.
+The gate covers Rust formatting, selected dependency security-version baselines, strict Clippy and workspace tests; it also runs UI checks when Node is available and Swift type checking on macOS when `swiftc` is available. The baseline is not a complete vulnerability scan. Python harness tests and real cross-device deployment are separate from this gate.
 
 ## License
 

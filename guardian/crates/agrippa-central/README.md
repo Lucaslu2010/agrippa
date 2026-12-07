@@ -18,7 +18,7 @@ The dedicated database parent must be private (0700); missing directories are cr
 
 Use HTTPS at the public origin, with a WebSocket-capable reverse proxy to the loopback listener. The web session cookie is always `Secure; HttpOnly; SameSite=Strict; Path=/` with the `__Host-` prefix. HTTP loopback tests use native bearer requests or explicitly supplied cookie headers; real browser cookie behavior should be verified over HTTPS. Origin configuration never relaxes cookie security.
 
-By default the service ignores forwarding headers and limits the actual TCP peer IP. Behind the supplied nginx deployment, explicitly set `AGRIPPA_TRUST_LOOPBACK_PROXY=true`: **only loopback TCP peers** may then supply exactly one bare `X-Real-IP`. Missing, duplicate, comma-list or malformed values return 400 instead of falling back to a shared proxy bucket. Nonloopback peers always use their socket IP. IPv4-mapped IPv6 addresses are normalized. `X-Forwarded-For`, `Forwarded` and `CF-Connecting-IP` are never interpreted by Rust. This trusts local processes, not nginx identity; keep the backend bound to loopback. nginx must overwrite upstream IP headers and trust Cloudflare headers only from the pinned official Cloudflare networks, as detailed in `deploy/agrippa/README.md`. Do not log request bodies, Authorization/Cookie headers, or authentication responses at the proxy.
+By default the service ignores forwarding headers and limits the actual TCP peer IP. Behind the supplied nginx deployment, explicitly set `AGRIPPA_TRUST_LOOPBACK_PROXY=true`: **only loopback TCP peers** may then supply exactly one bare `X-Real-IP`. Missing, duplicate, comma-list or malformed values return 400 instead of falling back to a shared proxy bucket. Nonloopback peers always use their socket IP. IPv4-mapped IPv6 addresses are normalized. `X-Forwarded-For`, `Forwarded` and `CF-Connecting-IP` are never interpreted by Rust. This trusts local processes, not nginx identity; keep the backend bound to loopback. A reverse proxy must overwrite upstream IP headers and trust provider-specific headers only from verified proxy networks. Do not log request bodies, Authorization/Cookie headers, or authentication responses at the proxy.
 
 ## HTTP API
 
@@ -36,6 +36,7 @@ All types below come directly from `agrippa-protocol`. Errors are JSON `{ "error
 | DELETE | `/v1/devices/{id}` | 204; unknown/foreign ID both unavailable |
 | GET | `/health` | `{ "status": "ok" }` |
 | GET | `/v1/ws` | WebSocket upgrade |
+| POST | `/v1/sync` | Authenticated account-scoped synchronization operations; see `agrippa-protocol/src/sync.rs` |
 | GET | `/` | Independent login/register/logout and device-list page |
 
 Usernames are ASCII-lowercased and must match `[a-z0-9_.-]{3,32}`. Passwords are 12–128 UTF-8 bytes, hashed with Argon2id and random per-password salts. Two password operations globally and one per resolved client IP are permitted; excess work returns 429 rather than queuing unbounded hashes. Both admissions remain held inside the blocking worker even if its HTTP future is cancelled. Register/login share a 12-attempt/60-second resolved-client-IP budget, including invalid credentials; the bounded map has 10,000 entries and monotonic windows. Users sharing a NAT share this quota; distributed DoS resistance is not claimed.
@@ -43,6 +44,12 @@ Usernames are ASCII-lowercased and must match `[a-z0-9_.-]{3,32}`. Passwords are
 Session tokens are opaque, cryptographically random 32-byte values encoded as unpadded base64url. Only SHA-256 digests are stored. Sessions expire after seven days. Logout revokes only the presented session; other sessions remain valid. No client-supplied account/owner field is used.
 
 Cookie-authenticated mutations require an `Origin` exactly matching `AGRIPPA_PUBLIC_ORIGIN`. Any supplied mismatched/null Origin is rejected, including for bearer requests and WebSocket upgrades. Native bearer requests with no Origin are allowed. Browser login/register requests are also subject to Origin checking, preventing login CSRF. No CORS policy is enabled.
+
+### Synchronization
+
+`POST /v1/sync` accepts an authenticated `SyncRequest` signed by a registered device in the same account. Requests include a timestamp and nonce; the server validates the signature and rejects expired or replayed requests. `sync_signing_bytes` in `agrippa-protocol/src/sync.rs` defines the canonical signed representation.
+
+Operations cover session creation, listing, retrieval and leases; snapshot publication and retrieval; bounded encrypted blob storage; event polling; extension publication; and account device-key registration and sharing. The server applies account-scoped limits and stores synchronization data separately from its live WebSocket relay. See `agrippa-central/src/sync.rs` for operation payloads and limits. Synchronization is not arbitrary remote execution.
 
 ### Device registration
 
@@ -79,4 +86,4 @@ cargo clippy --locked -p agrippa-central --all-targets -- -D warnings
 
 Integration tests run real HTTP/WebSocket handlers on ephemeral loopback ports with temporary databases. Coverage includes account isolation, trusted sender assignment, same-account signals/opaque relays, generic foreign/offline errors, Argon2 salts, digest-only storage, private filesystem modes, cookie CSRF, session/challenge binding and expiry, registration/signature and challenge replay rejection, immutable device ID claims, device caps, logout/device revocation, stale-connection cleanup, WebSocket challenge replay and authentication deadline, frame size/format rejection, rate limiting, CSP and persistence.
 
-Not a claim of production validation: public TLS/proxy/browser-cookie behavior, real STUN/WebRTC connectivity, prolonged idle/heartbeat and slow-consumer load tests, and multi-process/high-load operation need separate environment-specific verification. Run one central process per SQLite database; online routing is process-local. No account recovery, password reset, TURN server or offline delivery is provided.
+Not a claim of production validation: public TLS/proxy/browser-cookie behavior, real STUN/WebRTC connectivity, prolonged idle/heartbeat and slow-consumer load tests, and multi-process/high-load operation need separate environment-specific verification. Run one central process per SQLite database; online routing is process-local. No account recovery, password reset or TURN server is provided. Live WebSocket signaling and relay have no offline queue; the separate synchronization API persists bounded encrypted data.
