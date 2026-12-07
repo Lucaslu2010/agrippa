@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'">
+  <title>Guardian · synthetic UI fixture</title>
+  <link rel="stylesheet" href="../../GuardianUI/styles.css">
+  <link rel="stylesheet" href="fixture.css">
+</head>
+<body>
+  <div class="fixture-banner"><strong>Synthetic fixture</strong><span>No native access or network. Never enter real credentials.</span><label for="fixture-scene">Scene</label><select id="fixture-scene"><option value="localOnly">Local only</option><option value="signedOut">Signed out</option><option value="connecting">Connecting</option><option value="online">Online</option><option value="offline">Offline</option><option value="pending">Mode pending</option><option value="busy">Busy</option><option value="unknown">Unknown metadata</option><option value="pendingApply">Pending extension apply</option><option value="blocked">Blocked scan</option><option value="active">Active extensions</option><option value="error">Native action error</option></select></div>
+  <div id="root"></div>
+  <script src="fixture.js"></script>
+  <script src="../../GuardianUI/bridge.js"></script>
+  <script src="../../GuardianUI/markdown.js"></script>
+  <script src="../../GuardianUI/settings.js"></script>
+  <script src="../../GuardianUI/app.js"></script>
+</body>
+</html>

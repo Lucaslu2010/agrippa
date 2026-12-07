@@ -1371,6 +1371,77 @@ export interface BrowserControllerParams {
 export interface BrowserControllerDetachResult {
   detached?: boolean
 }
+export interface GuardianConfigureParams {
+  account_id: string
+  device_id: string
+}
+export interface GuardianConfigureResult {
+  status: string
+  account_id: string
+  device_id: string
+}
+export type GuardianEmptyParams = Record<string, never>
+export interface GuardianDisconnectResult {
+  status: string
+}
+export interface GuardianCreateParams {
+  logical_session_id: string
+  cwd: string
+  title?: string
+  messages?: unknown[]
+  workspace_id?: string | null
+}
+export interface GuardianSessionResult {
+  session_id: string
+  logical_session_id: string
+  revision?: string | null
+  status: string
+  title?: string | null
+}
+export interface GuardianSessionsResult {
+  sessions: unknown[]
+}
+export interface GuardianTakeoverParams {
+  logical_session_id: string
+  cwd: string
+}
+export interface GuardianStatusResult {
+  status: string
+  sessions: unknown[]
+  issues: unknown[]
+  extensions: unknown
+}
+/** Screen the expected current candidate without deployment or live tool changes. */
+export interface GuardianRescanParams {
+  revision: string
+  retry_incomplete?: boolean
+}
+export interface GuardianRescanResult {
+  revision: string
+  active_revision: string | null
+  status: 'passed' | 'blocked' | 'incomplete'
+  deduplicated: boolean
+  profile_id: string
+  inventory_digest: string | null
+  advisory_status: 'valid' | 'stale' | 'unavailable' | 'not_required'
+  advisory_timestamp: string | null
+  findings: GuardianScanFinding[]
+  limitations: string
+}
+export interface GuardianScanFinding {
+  code: string
+  blocker: boolean
+}
+export interface GuardianRepairParams {
+  ticket_id: string
+}
+export interface GuardianEnrollParams {
+  device_id: string
+}
+export interface GuardianEnrollResult {
+  status: string
+  device_id: string
+}
 export type PingParams = Record<string, never>
 export interface PingResult {
   pong: boolean
@@ -3793,6 +3864,18 @@ export interface TourStep {
   side?: string | null
   [key: string]: unknown
 }
+export interface GuardianSyncRequestParams {
+  session_id: string
+  account_id: string
+  device_id: string
+  operation: string
+  payload: unknown
+}
+export interface GuardianSyncRequestResult {
+  ok: boolean
+  result?: unknown
+  error?: string | null
+}
 /** ``methods_connectors._connection_update``: one target transition (``target``/``from``/``to``/ ``actor``) or the settlement (none of those), with the full snapshot. */
 export interface ConnectionUpdatePayload {
   op_id: string
@@ -4170,6 +4253,12 @@ export interface RequestCancelPayload {
   method: string
   reason: string
 }
+export interface GuardianUpdatePayload {
+  status: string
+  sessions: unknown[]
+  issues: unknown[]
+  extensions: unknown
+}
 
 // ── Client→server methods ──
 export interface RpcMethods {
@@ -4293,6 +4382,15 @@ export interface RpcMethods {
   'groups.state': { params: GroupsStateParams; result: GroupsStateResult }
   /** Durably cancel queued or running work for one hosted room. */
   'groups.stop': { params: GroupsStopParams; result: GroupsStopResult }
+  'guardian.configure': { params: GuardianConfigureParams; result: GuardianConfigureResult }
+  'guardian.disconnect': { params: GuardianEmptyParams; result: GuardianDisconnectResult }
+  'guardian.enroll': { params: GuardianEnrollParams; result: GuardianEnrollResult }
+  'guardian.extensions.rescan': { params: GuardianRescanParams; result: GuardianRescanResult }
+  'guardian.repair': { params: GuardianRepairParams; result: GuardianSessionResult }
+  'guardian.session.create': { params: GuardianCreateParams; result: GuardianSessionResult }
+  'guardian.sessions': { params: GuardianEmptyParams; result: GuardianSessionsResult }
+  'guardian.status': { params: GuardianEmptyParams; result: GuardianStatusResult }
+  'guardian.takeover': { params: GuardianTakeoverParams; result: GuardianSessionResult }
   /** Fail a not-yet-claimed handoff (client poll timeout); CAS against the watcher. */
   'handoff.fail': { params: HandoffFailParams; result: HandoffFailResult }
   /** Queue a handoff to a messaging platform's home channel; the gateway watcher claims it. */
@@ -4670,6 +4768,15 @@ export const RPC_METHODS = [
   'groups.send',
   'groups.state',
   'groups.stop',
+  'guardian.configure',
+  'guardian.disconnect',
+  'guardian.enroll',
+  'guardian.extensions.rescan',
+  'guardian.repair',
+  'guardian.session.create',
+  'guardian.sessions',
+  'guardian.status',
+  'guardian.takeover',
   'handoff.fail',
   'handoff.request',
   'handoff.state',
@@ -4835,6 +4942,7 @@ export interface ServerRequestMap {
   approval: { params: ApprovalRequestParams; result: ApprovalResult }
   /** The clarify tool: ask the user one question or a batch. */
   clarify: { params: ClarifyRequestParams; result: ClarifyResult }
+  'guardian.sync': { params: GuardianSyncRequestParams; result: GuardianSyncRequestResult }
   /** Click / type / scroll / annotate inside the in-app browser preview. */
   'preview.act': { params: PreviewActRequestParams; result: ValueResult }
   /** Read the in-app browser preview's text (JSON text answer). */
@@ -4860,6 +4968,7 @@ export type ServerRequestMethod = keyof ServerRequestMap
 export const SERVER_REQUEST_METHODS = [
   'approval',
   'clarify',
+  'guardian.sync',
   'preview.act',
   'preview.read',
   'secret',
@@ -4900,6 +5009,7 @@ export interface BackendGatewayEventMap {
   error: ErrorPayload
   /** First frame of a connection: the resolved skin, the change-event capability and the replay epoch. */
   'gateway.ready': GatewayReadyPayload
+  'guardian.update': GuardianUpdatePayload
   /** Apply a named desktop layout preset. */
   'layout.apply': LayoutApplyPayload
   /** The turn ended: final text, usage and outcome. */
@@ -5028,6 +5138,7 @@ export const GATEWAY_EVENT_TYPES = [
   'cron.changed',
   'error',
   'gateway.ready',
+  'guardian.update',
   'layout.apply',
   'message.complete',
   'message.delta',

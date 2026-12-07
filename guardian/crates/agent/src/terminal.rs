@@ -133,8 +133,11 @@ async fn terminal_app_tabs() -> Vec<Session> {
 /// naming an unknown session is a mistake worth surfacing, not a reason to
 /// spawn a shell somewhere unexpected.
 pub async fn send(session: &str, text: &str) -> Result<()> {
-    if text.contains('\n') {
-        bail!("send one line at a time (got a newline)");
+    if text
+        .chars()
+        .any(|c| c == '\n' || c == '\r' || c.is_control())
+    {
+        bail!("send one line at a time without control characters");
     }
     let target = sessions()
         .await
@@ -144,17 +147,28 @@ pub async fn send(session: &str, text: &str) -> Result<()> {
 
     let out = match target.mux {
         Mux::Tmux => {
-            tokio::process::Command::new("tmux")
-                // Literal mode: text is data, never interpreted as key names.
-                .args(["send-keys", "-l", "-t", session, text])
+            let first = tokio::process::Command::new("tmux")
+                // Literal mode + `--`: text is data, never interpreted as key names or flags.
+                .args(["send-keys", "-l", "-t", session, "--", text])
                 .output()
                 .await?;
+            if !first.status.success() {
+                bail!(
+                    "{:?}: {}",
+                    target.mux,
+                    String::from_utf8_lossy(&first.stderr).trim()
+                );
+            }
             tokio::process::Command::new("tmux")
                 .args(["send-keys", "-t", session, "Enter"])
                 .output()
                 .await?
         }
         Mux::Screen => {
+            // `screen -X stuff` interprets `^X` as control-character escapes (e.g. `^M`, `^C`).
+            if text.contains('^') {
+                bail!("screen stuff refuses caret (`^`) control-escape characters");
+            }
             tokio::process::Command::new("screen")
                 // `-p 0` is required. Without an explicit window target, screen
                 // exits 0 and silently discards the text.

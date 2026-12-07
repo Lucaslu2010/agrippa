@@ -59,6 +59,10 @@ def _publish_tool_snapshot(
     was published and a stale (older-generation) rebuild can't overwrite a newer one. Returns
     the added names, or None when nothing was published (unchanged, or a newer snapshot won)."""
     with _agent_tools_lock:
+        # A Guardian takeover freezes the exact tool set for the resumed session.
+        # Changes require an explicit new session, not a background MCP refresh.
+        if getattr(agent, "_guardian_frozen_tool_names", None) is not None:
+            return None
         # Tolerate an agent that never set the generation (or a non-int mock).
         published_gen = getattr(agent, "_tool_snapshot_generation", -1)
         published_gen = published_gen if isinstance(published_gen, int) else -1
@@ -149,6 +153,21 @@ def persist_agent_tool_names(agent) -> None:
         db.update_session_tool_names(session_id, [_def_name(t) for t in _agent_tool_defs(agent)])
     except Exception:  # noqa: BLE001
         logger.debug("tool_names persist skipped", exc_info=True)
+
+
+def freeze_guardian_tools(agent, saved_names: list) -> None:
+    """Pin a resumed Guardian session to locally available authorized tools."""
+    if not isinstance(saved_names, list) or any(not isinstance(n, str) or not n for n in saved_names) or len(set(saved_names)) != len(saved_names):
+        raise ValueError("invalid Guardian frozen tool list")
+    with _agent_tools_lock:
+        fresh = {_def_name(tool): tool for tool in _agent_tool_defs(agent)}
+        available = set(getattr(agent, "valid_tool_names", set()))
+        missing = [name for name in saved_names if name not in fresh or name not in available]
+        if missing:
+            raise RuntimeError("Guardian required tools unavailable: " + ", ".join(missing))
+        agent.tools = [fresh[name] for name in saved_names]
+        agent.valid_tool_names = set(saved_names)
+        agent._guardian_frozen_tool_names = tuple(saved_names)
 
 
 def restore_agent_tool_prefix(agent, saved_names: list) -> bool:

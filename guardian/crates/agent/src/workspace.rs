@@ -20,6 +20,7 @@ pub const MAX_FILE_SIZE: u64 = 512 * 1024 * 1024;
 const MAX_RELATIVE_PATH: usize = 4096;
 const IGNORED: &[&str] = &[
     ".git",
+    ".guardian-transfers",
     "node_modules",
     "target",
     "dist",
@@ -28,6 +29,22 @@ const IGNORED: &[&str] = &[
     "venv",
     "__pycache__",
 ];
+
+const BLOCKED_COMPONENTS: &[&str] = &[".git", ".guardian-transfers"];
+
+fn is_safe_single_component(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > MAX_RELATIVE_PATH
+        || name.contains('\0')
+        || name.contains('/')
+        || name.contains('\\')
+        || BLOCKED_COMPONENTS.contains(&name)
+    {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
 
 /// Device-local download destinations. A project-specific entry always wins
 /// over a generic root, and this file is never supplied by a remote message.
@@ -63,10 +80,12 @@ impl DestinationMap {
                     .cloned()
             })
             .or_else(|| {
-                self.device_roots
-                    .get(device)
-                    .cloned()
-                    .map(|root| project.map(|p| root.join(p)).unwrap_or(root))
+                let root = self.device_roots.get(device)?.clone();
+                match project {
+                    Some(p) if is_safe_single_component(p) => Some(root.join(p)),
+                    Some(_) => None,
+                    None => Some(root),
+                }
             })
     }
 }
@@ -192,12 +211,21 @@ pub fn apply_chunk(
         .write(true)
         .truncate(false)
         .open(&partial)?;
+    if out.metadata()?.len() > chunk.total_size {
+        out.set_len(chunk.total_size)?;
+    }
     out.seek(SeekFrom::Start(chunk.offset))?;
     out.write_all(&data)?;
     out.flush()?;
     if fs::metadata(&partial)?.len() == chunk.total_size
         && hash_file(&partial)? == chunk.content_sha256
     {
+        if destination.exists() && destination.is_file() {
+            let actual = hash_file(&destination)?;
+            if actual != chunk.content_sha256 && expected_base_hash != Some(actual.as_str()) {
+                bail!("workspace conflict at {}", chunk.path);
+            }
+        }
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -217,11 +245,10 @@ pub fn apply_deletion(
     if !destination.exists() {
         return Ok(false);
     }
-    if let Some(expected) = expected_base_hash {
-        let actual = hash_file(&destination)?;
-        if actual != expected {
-            bail!("workspace conflict at {relative}");
-        }
+    let expected = expected_base_hash.context("workspace deletion requires expected_base_hash")?;
+    let actual = hash_file(&destination)?;
+    if actual != expected {
+        bail!("workspace conflict at {relative}");
     }
     let metadata = fs::symlink_metadata(&destination)?;
     if !metadata.file_type().is_file() {
@@ -236,9 +263,13 @@ pub fn resolve_relative(root: &Path, relative: &str) -> Result<PathBuf> {
     if relative.as_os_str().is_empty()
         || relative.as_os_str().len() > MAX_RELATIVE_PATH
         || relative.is_absolute()
-        || relative
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_)))
+        || relative.components().any(|c| match c {
+            Component::Normal(name) => name
+                .to_str()
+                .map(|s| BLOCKED_COMPONENTS.contains(&s))
+                .unwrap_or(false),
+            _ => true,
+        })
     {
         bail!("unsafe workspace path");
     }
@@ -263,9 +294,23 @@ pub fn resolve_relative(root: &Path, relative: &str) -> Result<PathBuf> {
 }
 
 fn partial_path(root: &Path, id: &WorkspaceId, path: &str) -> Result<PathBuf> {
-    Ok(resolve_relative(root, ".guardian-transfers")?
-        .join(&id.0)
-        .join(path))
+    if !is_safe_single_component(&id.0) {
+        bail!("unsafe workspace_id");
+    }
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("workspace root {}", root.display()))?;
+    let transfers = root.join(".guardian-transfers");
+    if let Ok(metadata) = fs::symlink_metadata(&transfers)
+        && metadata.file_type().is_symlink()
+    {
+        bail!("workspace transfers directory is a symlink");
+    }
+    let validated = resolve_relative(&root, path)?;
+    let rel = validated
+        .strip_prefix(&root)
+        .context("validated path outside root")?;
+    Ok(transfers.join(&id.0).join(rel))
 }
 fn relative_string(path: &Path) -> Result<String> {
     path.to_str()
@@ -362,6 +407,24 @@ mod tests {
             map.destination("mac", Some("other")).unwrap(),
             PathBuf::from("/work/other")
         );
+        assert!(map.destination("mac", Some("../escape")).is_none());
         let _ = fs::remove_file(file);
+    }
+
+    #[test]
+    fn rejects_git_dir_unsafe_workspace_id_and_unverified_deletion() {
+        let root = dir();
+        assert!(resolve_relative(&root, ".git/hooks/post-checkout").is_err());
+        assert!(resolve_relative(&root, ".git/config").is_err());
+        assert!(resolve_relative(&root, ".guardian-transfers/x").is_err());
+
+        fs::write(root.join("keep.txt"), b"keep").unwrap();
+        assert!(apply_deletion(&root, "keep.txt", None).is_err());
+        assert!(root.join("keep.txt").exists());
+
+        let bad_chunk =
+            chunk(&root, WorkspaceId("../../escape".into()), "keep.txt", 0, 16).unwrap();
+        assert!(apply_chunk(&root, &bad_chunk, None).is_err());
+        let _ = fs::remove_dir_all(root);
     }
 }

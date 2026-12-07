@@ -10,13 +10,25 @@ case "$MACHINE" in
   *) echo "unsupported macOS architecture: $MACHINE" >&2; exit 2 ;;
 esac
 
-rm -rf "$OUT"
-mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
+ARCHIVE=${2:-"$ROOT/build/Guardian-macos-$ARCH.zip"}
+# A new build must never erase a previous app or archive.
+for destination in "$OUT" "$ARCHIVE" "$ARCHIVE.sha256"; do
+  if [ -e "$destination" ] || [ -L "$destination" ]; then
+    printf 'Build destination already exists; choose a new output: %s\n' "$destination" >&2
+    exit 2
+  fi
+done
+mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources" "$(dirname "$ARCHIVE")"
 
-swiftc -O -framework AppKit -framework Security -framework WebKit "$ROOT/native/macos/GuardianApp.swift" "$ROOT/native/macos/HermesHarness.swift" "$ROOT/native/macos/HermesGateway.swift" "$ROOT/native/macos/main.swift" \
+cargo build --manifest-path "$ROOT/Cargo.toml" --release --locked -p agrippa-device
+cp "$ROOT/target/release/agrippa-device" "$OUT/Contents/MacOS/agrippa-device"
+
+swiftc -O -framework AppKit -framework Security -framework WebKit -framework UserNotifications "$ROOT/native/macos/GuardianMode.swift" "$ROOT/native/macos/GuardianApp.swift" "$ROOT/native/macos/HermesHarness.swift" "$ROOT/native/macos/HermesGateway.swift" "$ROOT/native/macos/AgrippaConnection.swift" "$ROOT/native/macos/main.swift" \
   -o "$OUT/Contents/MacOS/Guardian"
 
 cp "$ROOT/native/macos/GuardianUI.html" "$OUT/Contents/Resources/"
+cp -R "$ROOT/native/macos/GuardianUI" "$OUT/Contents/Resources/GuardianUI"
+python3 -I "$ROOT/scripts/check-ui-resources.py" "$OUT/Contents/Resources" --source "$ROOT/native/macos"
 
 # Ship Guardian's own harness snapshot. The runtime source is first on
 # PYTHONPATH, so the venv's former editable-development metadata can never
@@ -26,7 +38,7 @@ mkdir -p "$HARNESS"
 rsync -a \
   --exclude '.git' \
   --exclude 'node_modules' \
-  --exclude 'tests' \
+  --exclude '/tests' \
   --exclude 'tests-js' \
   --exclude 'website' \
   --exclude 'apps' \
@@ -42,6 +54,7 @@ find "$HARNESS/venv/lib" -type f \( \
   -name '__editable__.hermes_agent-*.pth' -o \
   -name '__editable___hermes_agent_*_finder.py' \
 \) -delete
+"$ROOT/.venvs/hermes-harness/bin/python" -I "$ROOT/scripts/bundle-python-runtime.py" "$HARNESS"
 cp "$ROOT/native/macos/guardian-harness" "$HARNESS/guardian-harness"
 chmod 755 "$HARNESS/guardian-harness"
 
@@ -60,10 +73,8 @@ cat > "$OUT/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 
-ARCHIVE="$ROOT/build/Guardian-macos-$ARCH.zip"
-rm -f "$ARCHIVE"
 ditto -c -k --sequesterRsrc --keepParent "$OUT" "$ARCHIVE"
-(cd "$ROOT/build" && shasum -a 256 "Guardian-macos-$ARCH.zip" > "Guardian-macos-$ARCH.zip.sha256")
+(cd "$(dirname "$ARCHIVE")" && shasum -a 256 "$(basename "$ARCHIVE")" > "$(basename "$ARCHIVE").sha256")
 "$ROOT/scripts/verify-macos-app.sh" "$OUT" "$ARCHIVE"
 echo "built $OUT"
 echo "archived $ARCHIVE"

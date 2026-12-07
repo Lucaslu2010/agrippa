@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Agrippa · Devices</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<body><main>
+<header><h1>Agrippa</h1><p>Your private device directory.</p></header>
+<p id="message" role="status" aria-live="polite"></p>
+<section id="auth"><h2>Access your devices</h2><form id="credentials">
+<label for="username">Username</label><input id="username" name="username" autocomplete="username" minlength="3" maxlength="32" pattern="[A-Za-z0-9_.\-]{3,32}" required><small>3–32 letters, digits, dots, underscores or hyphens.</small>
+<label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" minlength="12" maxlength="128" required><small>12–128 bytes. Use a unique password.</small>
+<div class="actions"><button type="submit" name="action" value="login">Log in</button><button type="submit" name="action" value="register" class="secondary">Create account</button></div>
+</form></section>
+<section id="directory" hidden><div class="section-heading"><h2 id="account"></h2><button id="logout" class="secondary">Log out</button></div><div class="section-heading"><h3>Devices</h3><button id="refresh" class="secondary">Refresh</button></div><p>Register devices through the Agrippa device client. Removing a device disconnects it immediately.</p><ul id="devices"></ul></section>
+<footer>Account-scoped connections. Relayed message bodies stay encrypted between devices.</footer>
+</main></body></html>

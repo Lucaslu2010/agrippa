@@ -1,0 +1,270 @@
+"""Harness-owned workspace capture. Git plumbing never touches the user's index."""
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path, PurePosixPath
+import shutil
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+import unicodedata
+
+from guardian_harness.blocks import CHUNK_SIZE, BlockStore, canonical, private_dir
+
+MAX_FILES = 10000
+MAX_BYTES = 64 * 1024 * 1024
+EXCLUDED_DIRS = {'.git', '.guardian', '.hermes', '.ssh', '.aws', '.gnupg', '.venv', 'venv',
+                 'node_modules', '__pycache__', 'target', '.DS_Store'}
+EXCLUDED_NAMES = {'credentials.json', 'auth.json', 'auths.json', 'id_rsa', 'id_ed25519',
+                  'cookies.sqlite', 'cookies.txt', '.npmrc', '.pypirc', '.netrc', '.gitconfig'}
+SECRET_MARKERS = (b'-----BEGIN PRIVATE KEY-----', b'-----BEGIN RSA PRIVATE KEY-----',
+                  b'-----BEGIN OPENSSH PRIVATE KEY-----', b'-----BEGIN EC PRIVATE KEY-----')
+
+
+def safe_relative(name: str) -> str:
+    if not isinstance(name, str) or not name or len(name) > 1024 or '\\' in name or ':' in name:
+        raise ValueError('unsafe workspace path')
+    p = PurePosixPath(name)
+    if p.is_absolute() or any(part in {'', '.', '..'} for part in name.split('/')):
+        raise ValueError('unsafe workspace path')
+    if any(ord(c) < 32 for c in name) or any(part.endswith((' ', '.')) for part in p.parts):
+        raise ValueError('nonportable workspace path')
+    return name
+
+
+def excluded(name: str) -> bool:
+    return (name in EXCLUDED_DIRS or name in EXCLUDED_NAMES or name == '.env'
+            or name.startswith('.env.') or name.endswith(('.pem', '.key', '.p12', '.pfx', '.keychain-db')))
+
+
+class Workspace:
+    def __init__(self, root: Path, git_dir: Path, blocks: BlockStore):
+        self.root = Path(root).absolute()
+        if self.root.is_symlink() or not self.root.is_dir():
+            raise ValueError('workspace must be an approved real directory')
+        self.git_dir = private_dir(git_dir)
+        self.blocks = blocks
+        self._lock = threading.RLock()
+        # Do not inherit Git's index/config/SSH/proxy/alternate object environment.
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        self.env.update({'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull,
+                         'GIT_TERMINAL_PROMPT': '0', 'GIT_OPTIONAL_LOCKS': '0',
+                         'GIT_AUTHOR_NAME': 'Guardian Checkpoint', 'GIT_AUTHOR_EMAIL': 'checkpoint@localhost',
+                         'GIT_COMMITTER_NAME': 'Guardian Checkpoint', 'GIT_COMMITTER_EMAIL': 'checkpoint@localhost',
+                         'GIT_AUTHOR_DATE': '2000-01-01T00:00:00Z', 'GIT_COMMITTER_DATE': '2000-01-01T00:00:00Z'})
+        if not (self.git_dir / 'HEAD').exists():
+            self._git('init', '--bare', '--quiet', str(self.git_dir), plain=True)
+
+    def _git(self, *args, data=None, plain=False):
+        command = ['git', '-c', 'core.hooksPath=' + os.devnull]
+        if not plain:
+            command += ['--git-dir=' + str(self.git_dir)]
+        process = subprocess.run(command + list(args), input=data, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, env=self.env, cwd=self.git_dir,
+                                 timeout=30, check=False)
+        if process.returncode:
+            raise ValueError('private Git checkpoint failed')
+        return process.stdout
+
+    def inventory(self):
+        files, directories, omitted, identities = {}, [], [], {}
+        total = 0
+        for parent, dirs, names in os.walk(self.root, followlinks=False):
+            relative_parent = Path(parent).relative_to(self.root)
+            selected_dirs = []
+            for name in sorted(dirs):
+                relative = (relative_parent / name).as_posix()
+                if excluded(name):
+                    omitted.append(relative + '/')
+                    continue
+                if (Path(parent) / name).is_symlink():
+                    raise ValueError('workspace symlink requires explicit portable mapping')
+                safe_relative(relative)
+                selected_dirs.append(name)
+                directories.append(relative)
+            dirs[:] = selected_dirs
+            for name in sorted(names):
+                relative = (relative_parent / name).as_posix()
+                if excluded(name):
+                    omitted.append(relative)
+                    continue
+                safe_relative(relative)
+                folded = unicodedata.normalize('NFC', relative).casefold()
+                if folded in identities and identities[folded] != relative:
+                    raise ValueError('workspace has platform-dependent path collision')
+                identities[folded] = relative
+                path = Path(parent) / name
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    before = os.fstat(fd)
+                    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+                        raise ValueError('workspace special/hardlinked file cannot be captured')
+                    if before.st_size > MAX_BYTES or total + before.st_size > MAX_BYTES or len(files) >= MAX_FILES:
+                        raise ValueError('workspace capture exceeds configured bounds')
+                    with os.fdopen(fd, 'rb', closefd=False) as source:
+                        data = source.read(MAX_BYTES + 1)
+                    after = os.fstat(fd)
+                finally:
+                    os.close(fd)
+                if (before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                        after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                    raise ValueError('workspace changed during capture; retry required')
+                if any(marker in data for marker in SECRET_MARKERS):
+                    omitted.append(relative)
+                    continue
+                total += len(data)
+                files[relative] = {'data': data, 'mode': 0o755 if before.st_mode & 0o111 else 0o644,
+                                   'hash': hashlib.sha256(data).hexdigest(), 'size': len(data)}
+        return files, sorted(directories), sorted(omitted)
+
+    def fingerprint(self):
+        files, directories, omitted = self.inventory()
+        return hashlib.sha256(canonical({'files': {p: {k: v for k, v in row.items() if k != 'data'}
+                                                            for p, row in files.items()},
+                                         'directories': directories, 'excluded': omitted})).hexdigest()
+
+    def capture(self, previous: dict | None = None) -> dict:
+        with self._lock:
+            files, directories, omitted = self.inventory()
+            rows, entries, ids = {}, [], set()
+            for name, item in sorted(files.items()):
+                chunks = self.blocks.pack(item['data'], MAX_BYTES)
+                ids.update(chunks)
+                blob = self._git('hash-object', '-w', '--stdin', data=item['data']).strip().decode()
+                mode = '100755' if item['mode'] == 0o755 else '100644'
+                entries.append(f'{mode} {blob}\t{name}'.encode() + b'\0')
+                rows[name] = {k: v for k, v in item.items() if k != 'data'} | {'chunks': chunks}
+            # A private index is never based on .git/index; plumbing bypasses content filters.
+            index_path = self.git_dir / 'capture-index'
+            if index_path.exists():
+                index_path.unlink()
+            self.env['GIT_INDEX_FILE'] = str(index_path)
+            self._git('read-tree', '--empty')
+            if entries:
+                self._git('update-index', '-z', '--index-info', data=b''.join(entries))
+            tree = self._git('write-tree').strip().decode()
+            # Cross-file capture races require another complete inventory; no false clean revisions.
+            expected = hashlib.sha256(canonical({'files': {p: {k: v for k, v in row.items() if k != 'data'}
+                                                                         for p, row in files.items()},
+                                                'directories': directories, 'excluded': omitted})).hexdigest()
+            if self.fingerprint() != expected:
+                raise ValueError('workspace changed across checkpoint barrier')
+            if previous and (previous.get('tree'), previous.get('files'), previous.get('directories'),
+                             previous.get('excluded')) == (tree, rows, directories, omitted):
+                return previous
+            parents = []
+            if previous and previous.get('commit'):
+                exists = subprocess.run(['git', '--git-dir=' + str(self.git_dir), 'cat-file', '-e',
+                                         previous['commit'] + '^{commit}'], env=self.env,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+                if exists.returncode == 0:
+                    parents = ['-p', previous['commit']]
+            commit = self._git('commit-tree', tree, *parents, data=b'Guardian private checkpoint\n').strip().decode()
+            self._git('update-ref', 'refs/guardian/checkpoint', commit)
+            return {'version': 1, 'tree': tree, 'commit': commit, 'files': rows,
+                    'directories': directories, 'excluded': omitted, 'blocks': sorted(ids),
+                    'deleted': sorted(set((previous or {}).get('files', {})) - set(rows))}
+
+    @staticmethod
+    def restore(descriptor: dict, destination: Path, git_dir: Path, blocks: BlockStore) -> None:
+        if descriptor.get('version') != 1 or not isinstance(descriptor.get('files'), dict):
+            raise ValueError('unsupported workspace snapshot')
+        paths = list(descriptor['files']) + list(descriptor.get('directories', []))
+        folded = set()
+        for name in paths:
+            safe_relative(name)
+            if any(excluded(part) for part in PurePosixPath(name).parts):
+                raise ValueError('snapshot contains excluded path')
+            normalized = unicodedata.normalize('NFC', name).casefold()
+            if normalized in folded:
+                raise ValueError('snapshot path collision')
+            folded.add(normalized)
+        destination = Path(destination).absolute()
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError('restore destination already exists; choose a new directory')
+        if not destination.parent.is_dir() or destination.parent.is_symlink():
+            raise ValueError('restore parent must be a local approved directory')
+        staging = Path(tempfile.mkdtemp(prefix='.guardian-restore-', dir=destination.parent))
+        try:
+            for name in descriptor.get('directories', []):
+                (staging / name).mkdir(parents=True, exist_ok=True)
+            for name, row in descriptor['files'].items():
+                data = blocks.unpack(row['chunks'], MAX_BYTES)
+                if len(data) != row['size'] or hashlib.sha256(data).hexdigest() != row['hash']:
+                    raise ValueError('workspace file integrity failure')
+                if row['mode'] not in (0o644, 0o755):
+                    raise ValueError('invalid portable file mode')
+                target = staging / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open('xb') as output:
+                    output.write(data)
+                target.chmod(row['mode'])
+            rebuilt = Workspace(staging, git_dir, blocks).capture()
+            if rebuilt['tree'] != descriptor['tree']:
+                raise ValueError('restored private Git tree differs')
+            os.rename(staging, destination)
+        finally:
+            if staging.exists():
+                shutil.rmtree(staging)
+
+
+class WorkspaceWatcher:
+    """Native events where available; reconciliation also catches overflow and missed writes."""
+    def __init__(self, workspace: Workspace, changed, failed, interval: float = 0.25):
+        self.workspace, self.changed, self.failed = workspace, changed, failed
+        self.interval = interval
+        self.stop_event, self.wake = threading.Event(), threading.Event()
+        self.thread = None
+        self.observer = None
+
+    def start(self):
+        # Watch before baseline enumeration. Optional native observer improves latency;
+        # bounded periodic hashing remains the correctness backstop on all platforms.
+        try:
+            from watchdog.events import FileSystemEventHandler
+            from watchdog.observers import Observer
+        except ImportError:
+            pass
+        else:
+            wake = self.wake
+            class Events(FileSystemEventHandler):
+                def on_any_event(self, event):
+                    if event.event_type not in {'opened', 'closed_no_write'}:
+                        wake.set()
+            self.observer = Observer()
+            self.observer.schedule(Events(), str(self.workspace.root), recursive=True)
+            self.observer.start()
+        from contextvars import copy_context
+        context = copy_context()
+        self.thread = threading.Thread(target=lambda: context.run(self._run), daemon=True,
+                                       name='guardian-workspace-watch')
+        self.thread.start()
+
+    def _run(self):
+        last = None
+        while not self.stop_event.is_set():
+            try:
+                current = self.workspace.fingerprint()
+                if current != last:
+                    self.changed()
+                    last = current
+            except Exception:
+                self.failed('Workspace capture pending: files changed or cannot be safely read.')
+                # Native event bursts must not turn a failed publication into a
+                # busy retry loop. Unacknowledged content is retried unchanged.
+                self.stop_event.wait(self.interval)
+                continue
+            self.wake.wait(self.interval)
+            self.wake.clear()
+
+    def stop(self, *, wait=True):
+        self.stop_event.set(); self.wake.set()
+        if self.observer:
+            self.observer.stop()
+            if wait:
+                self.observer.join(timeout=5)
+        if wait and self.thread and self.thread is not threading.current_thread():
+            self.thread.join(timeout=5)

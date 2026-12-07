@@ -9,6 +9,7 @@
 //!   GUARDIAN_KEY  shared passphrase     (required)
 //!   GUARDIAN_ID   agent id              (default: hostname)
 
+mod identity;
 mod index;
 mod task_store;
 mod terminal;
@@ -22,7 +23,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::{Mutex, RwLock, Semaphore, watch};
 
 /// A runaway agent run shouldn't wedge the slot forever.
 const TASK_TIMEOUT: Duration = Duration::from_secs(600);
@@ -36,10 +37,15 @@ const SUMMARY_TIMEOUT: Duration = Duration::from_secs(120);
 /// Unstable APIs drop turns partway; resuming keeps the work already done
 /// instead of restarting and possibly repeating side effects.
 const MAX_CONTINUES: u32 = 3;
+const MAX_ACTIVE_TASKS: usize = 8;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let id = std::env::var("GUARDIAN_ID").unwrap_or_else(|_| persistent_agent_id());
+    let id = match std::env::var("GUARDIAN_ID") {
+        Ok(id) => id,
+        Err(std::env::VarError::NotPresent) => identity::persistent_agent_id()?,
+        Err(e) => return Err(e.into()),
+    };
     let key = gap::derive_key(
         &std::env::var("GUARDIAN_KEY").context("GUARDIAN_KEY (shared passphrase) must be set")?,
     );
@@ -59,6 +65,7 @@ async fn main() -> Result<()> {
         eprintln!("[{id}] reconciled {reconciled} interrupted task(s)");
     }
     let task_store = Arc::new(Mutex::new(task_store));
+    let admission = Arc::new(Semaphore::new(MAX_ACTIVE_TASKS));
     let cancellations: Arc<Mutex<std::collections::HashMap<String, watch::Sender<bool>>>> =
         Default::default();
 
@@ -112,6 +119,7 @@ async fn main() -> Result<()> {
                     &projects,
                     &task_store,
                     &cancellations,
+                    &admission,
                     &mut event_rx,
                 )
                 .await;
@@ -126,7 +134,9 @@ async fn main() -> Result<()> {
     }
 }
 
-/// Serve one connection until it drops.
+/// Serve one connection until it drops. Runtime task admission outlives any
+/// individual connection, just like the durable store and cancellations map.
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     id: &str,
     tx: gap::Tx,
@@ -134,6 +144,7 @@ async fn serve(
     projects: &Arc<RwLock<Vec<index::Project>>>,
     tasks: &Arc<Mutex<task_store::TaskStore>>,
     cancellations: &Arc<Mutex<std::collections::HashMap<String, watch::Sender<bool>>>>,
+    admission: &Arc<Semaphore>,
     events: &mut tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
 ) {
     loop {
@@ -163,9 +174,20 @@ async fn serve(
                             .await;
                     }
                     Kind::TaskSend => {
-                        let task_id = frame.task_id.clone().unwrap_or_default();
-                        let conversation_id = frame.conversation_id.clone().unwrap_or_default();
-                        let existing = tasks.lock().await.get(&task_id).cloned();
+                        let (Some(task_id), Some(conversation_id)) = (frame.task_id.clone(),frame.conversation_id.clone()) else {
+                            let _ = tx.reply(&frame,Kind::TaskStatus,json!({"error":"TaskSend requires authenticated task_id and conversation_id"})).await;
+                            let _ = tx.acknowledge(&received).await;
+                            continue;
+                        };
+                        let existing = tasks.lock().await.check_request(&task_id,&conversation_id,&frame.id,&frame.from,&body);
+                        let existing = match existing {
+                            Ok(existing) => existing,
+                            Err(error) => {
+                                let _ = tx.reply(&frame,Kind::TaskStatus,json!({"task_id":task_id,"error":error.to_string(),"conflict":true})).await;
+                                let _ = tx.acknowledge(&received).await;
+                                continue;
+                            }
+                        };
                         if let Some(existing) = existing {
                             let payload = json!({
                                 "task_id": task_id,
@@ -190,6 +212,15 @@ async fn serve(
                             continue;
                         }
 
+                        let permit = match admission.clone().try_acquire_owned() {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                let _ = tx.reply(&frame,Kind::TaskStatus,json!({"task_id":task_id,"error":"agent task capacity exhausted; durable request was not accepted","retryable":true})).await;
+                                // Do not ACK unaccepted work. It remains retained
+                                // for explicit retry/reconnect rather than loss.
+                                continue;
+                            }
+                        };
                         let durable = task_store::DurableTask::new(
                             task_id.clone(),
                             conversation_id,
@@ -212,24 +243,27 @@ async fn serve(
                         cancellations.lock().await.insert(task_id.0.clone(), cancel_tx);
                         // Spawn so a long run doesn't block the receive loop.
                         tokio::spawn(async move {
-                            let _ = tasks.lock().await.transition(&task_id, TaskState::Accepted);
-                            let _ = tx
-                                .reply(
-                                    &frame,
-                                    Kind::TaskAccept,
-                                    json!({"task_id": task_id, "state": TaskState::Accepted}),
-                                )
-                                .await;
-                            let _ = tasks.lock().await.transition(&task_id, TaskState::Running);
-                            let _ = tasks
-                                .lock()
-                                .await
-                                .progress(&task_id, "execution started".into());
-                            let attempt_id = tasks
-                                .lock()
-                                .await
-                                .begin_attempt(&task_id)
-                                .unwrap_or_else(|_| "untracked-attempt".into());
+                            // Owned by the actual execution task, including its
+                            // cancellation/result cleanup, not the socket waiter.
+                            let _permit = permit;
+                            let prepared = {
+                                let mut store = tasks.lock().await;
+                                (|| -> Result<String> {
+                                    store.transition(&task_id,TaskState::Accepted)?;
+                                    store.transition(&task_id,TaskState::Running)?;
+                                    store.progress(&task_id,"execution started".into())?;
+                                    store.begin_attempt(&task_id)
+                                })()
+                            };
+                            let attempt_id = match prepared {
+                                Ok(id) => id,
+                                Err(error) => {
+                                    eprintln!("persist execution admission {task_id}: {error}");
+                                    cancellations.lock().await.remove(&task_id.0);
+                                    return;
+                                }
+                            };
+                            let _ = tx.reply(&frame,Kind::TaskAccept,json!({"task_id":task_id,"state":TaskState::Accepted})).await;
                             let _ = tx
                                 .reply(
                                     &frame,
@@ -490,6 +524,7 @@ async fn run_task(
             apply_proxy_environment(&mut cmd);
             cmd.kill_on_drop(true)
                 .arg("exec")
+                .arg("--")
                 .arg(prompt)
                 .current_dir(&project.path);
             let out = tokio::time::timeout(TASK_TIMEOUT, cmd.output())
@@ -517,14 +552,22 @@ async fn run_task(
 /// "continue" picks up from the work already done rather than starting over —
 /// the same thing a person does when a turn cuts out.
 async fn run_claude(dir: &str, prompt: &str, resume: Option<&str>) -> Result<serde_json::Value> {
+    if let Some(id) = resume
+        && (id.is_empty()
+            || id.starts_with('-')
+            || id.chars().any(|c| c.is_control() || c.is_whitespace()))
+    {
+        bail!("invalid claude session id");
+    }
     let mut session = resume.map(str::to_string);
+    let mut observed_turn_session = false;
     let mut last_err = String::new();
 
     for attempt in 0..=MAX_CONTINUES {
-        // With a session, resume it — the work so far survives, so "continue"
-        // picks up rather than redoing. Without one, nothing has happened yet,
-        // so resending the prompt is safe and is the only way forward.
-        let text = if attempt > 0 && session.is_some() {
+        // Only send "continue" when Claude actually accepted this turn and returned
+        // a session id; otherwise resend the real prompt so resumed-session
+        // startup failures never silently drop the user's request.
+        let text = if attempt > 0 && observed_turn_session && session.is_some() {
             "continue"
         } else {
             prompt
@@ -533,14 +576,11 @@ async fn run_claude(dir: &str, prompt: &str, resume: Option<&str>) -> Result<ser
         let mut cmd = tokio::process::Command::new("claude");
         apply_proxy_environment(&mut cmd);
         cmd.kill_on_drop(true);
-        cmd.arg("-p")
-            .arg(text)
-            .arg("--output-format")
-            .arg("json")
-            .current_dir(dir);
+        cmd.arg("-p").arg("--output-format").arg("json");
         if let Some(id) = &session {
             cmd.arg("--resume").arg(id);
         }
+        cmd.arg("--").arg(text).current_dir(dir);
 
         let out = tokio::time::timeout(TASK_TIMEOUT, cmd.output())
             .await
@@ -553,6 +593,7 @@ async fn run_claude(dir: &str, prompt: &str, resume: Option<&str>) -> Result<ser
         // Keep the session id even from a failed run — it is what lets us continue.
         if let Some(id) = parsed.as_ref().and_then(|v| v["session_id"].as_str()) {
             session = Some(id.to_string());
+            observed_turn_session = true;
         }
 
         match parsed {
@@ -628,22 +669,177 @@ fn apply_proxy_environment(command: &mut tokio::process::Command) {
         .env("all_proxy", &proxy);
 }
 
-fn persistent_agent_id() -> String {
-    let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
-        .join(".guardian/agent-device-id");
-    if let Ok(id) = std::fs::read_to_string(&path) {
-        let id = id.trim();
-        if !id.is_empty() {
-            return id.into();
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    #[tokio::test]
+    async fn agent_dispatch_is_durable_and_rejects_cross_task_frame_replay() {
+        let key = [3; 32];
+        let directory = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("guardian-agent-replay-{}", uuid::Uuid::new_v4()));
+        gap::ensure_private_dir(&directory).unwrap();
+        let path = directory.join("tasks.json");
+        let tasks = Arc::new(Mutex::new(task_store::TaskStore::open(&path).unwrap()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let relay = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let pending = gap::handshake::PendingChallenge::new();
+            let auth = gap::derive_relay_auth_key(&key);
+            ws.send(Message::Text(
+                serde_json::to_string(&gap::handshake::Handshake::Challenge {
+                    challenge: pending.challenge.clone(),
+                })
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            let Message::Text(text) = ws.next().await.unwrap().unwrap() else {
+                panic!()
+            };
+            let gap::handshake::Handshake::Register { registration } =
+                serde_json::from_str(&text).unwrap()
+            else {
+                panic!()
+            };
+            let registration = pending.accept(registration, &auth).unwrap();
+            ws.send(Message::Text(
+                serde_json::to_string(&gap::handshake::ready(&auth, registration)).unwrap(),
+            ))
+            .await
+            .unwrap();
+            ws
+        });
+        let (tx, rx) = gap::connect_with_policy(
+            &url,
+            "agent",
+            &key,
+            &["exec"],
+            gap::handshake::TransportPolicy {
+                allow_insecure_loopback: true,
+            },
+        )
+        .await
+        .unwrap();
+        let mut wire = relay.await.unwrap();
+        let (_events, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let worker_tasks = tasks.clone();
+        let worker = tokio::spawn(async move {
+            serve(
+                "agent",
+                tx,
+                rx,
+                &Arc::new(RwLock::new(Vec::new())),
+                &worker_tasks,
+                &Default::default(),
+                &Arc::new(Semaphore::new(1)),
+                &mut events,
+            )
+            .await;
+        });
+        let task_id = TaskId::new();
+        let conversation = gap::ConversationId::new();
+        // An unknown indexed project fails without spawning any external CLI.
+        let body = json!({"project":"not-an-indexed-project","prompt":"test admission only"});
+        let original = gap::Frame::draft("hub", "agent", Kind::TaskSend, &body)
+            .with_task(task_id.clone())
+            .with_conversation(conversation.clone())
+            .seal(&key)
+            .unwrap();
+        async fn result(
+            wire: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+            request: &gap::Frame,
+            kind: Kind,
+        ) -> serde_json::Value {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let Message::Text(text) = wire.next().await.unwrap().unwrap() else {
+                        continue;
+                    };
+                    let frame: gap::Frame = serde_json::from_str(&text).unwrap();
+                    let body = frame.open_body(&[3; 32]).unwrap();
+                    if frame.kind == kind && frame.reply_to.as_deref() == Some(&request.id) {
+                        return body;
+                    }
+                }
+            })
+            .await
+            .unwrap()
         }
+        wire.send(Message::Text(serde_json::to_string(&original).unwrap()))
+            .await
+            .unwrap();
+        let first = result(&mut wire, &original, Kind::TaskResult).await;
+        assert_eq!(first["ok"], false);
+        assert_eq!(tasks.lock().await.get(&task_id).unwrap().attempts.len(), 1);
+        let other_task = TaskId::new();
+        let mut forged = gap::Frame::draft("hub", "agent", Kind::TaskSend, &body)
+            .with_task(other_task.clone())
+            .with_conversation(conversation.clone());
+        forged.id = original.id.clone();
+        let forged = forged.seal(&key).unwrap();
+        wire.send(Message::Text(serde_json::to_string(&forged).unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(
+            result(&mut wire, &forged, Kind::TaskStatus).await["conflict"],
+            true
+        );
+        assert!(tasks.lock().await.get(&other_task).is_none());
+        let replacement = gap::Frame::draft("hub", "agent", Kind::TaskSend, &body)
+            .with_task(task_id.clone())
+            .with_conversation(conversation)
+            .seal(&key)
+            .unwrap();
+        wire.send(Message::Text(serde_json::to_string(&replacement).unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(
+            result(&mut wire, &replacement, Kind::TaskStatus).await["conflict"],
+            true
+        );
+        wire.send(Message::Text(serde_json::to_string(&original).unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(
+            result(&mut wire, &original, Kind::TaskResult).await["duplicate"],
+            true
+        );
+        wire.close(None).await.unwrap();
+        worker.await.unwrap();
+        drop(tasks);
+        let persisted = task_store::TaskStore::open(&path).unwrap();
+        let task = persisted.get(&task_id).unwrap();
+        assert_eq!(task.request_frame_id, original.id);
+        assert_eq!(task.attempts.len(), 1);
+        std::fs::remove_dir_all(directory).unwrap();
     }
-    let id = format!("agent-{}", uuid::Uuid::new_v4());
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+
+    #[tokio::test]
+    async fn admission_is_released_by_actual_execution_end_not_waiter_cancellation() {
+        let slots = Arc::new(Semaphore::new(1));
+        let permit = slots.clone().acquire_owned().await.unwrap();
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let (complete, wait) = tokio::sync::oneshot::channel();
+        let execution = tokio::spawn(async move {
+            let _permit = permit;
+            let _ = finished.await;
+            let _ = complete.send(());
+        });
+        let waiter = tokio::spawn(async move {
+            let _ = wait.await;
+        });
+        waiter.abort();
+        let _ = waiter.await;
+        assert!(slots.clone().try_acquire_owned().is_err());
+        finish.send(()).unwrap();
+        execution.await.unwrap();
+        assert!(slots.try_acquire_owned().is_ok());
     }
-    let temporary = path.with_extension("tmp");
-    if std::fs::write(&temporary, &id).is_ok() {
-        let _ = std::fs::rename(temporary, &path);
-    }
-    id
 }

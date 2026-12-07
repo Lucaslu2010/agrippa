@@ -105,7 +105,7 @@ pub struct TaskStore {
 impl TaskStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
-        let tasks = if path.exists() {
+        let tasks: HashMap<String, DurableTask> = if gap::ensure_private_file(&path)? {
             let bytes = std::fs::read(&path)
                 .with_context(|| format!("read task store {}", path.display()))?;
             serde_json::from_slice(&bytes)
@@ -113,6 +113,17 @@ impl TaskStore {
         } else {
             HashMap::new()
         };
+        let mut frames = std::collections::HashSet::new();
+        for (id, task) in &tasks {
+            if id != &task.task_id.0
+                || task.request_frame_id.is_empty()
+                || !frames.insert(&task.request_frame_id)
+            {
+                bail!(
+                    "task store has conflicting request_frame_id/task identity; preserve state and repair it explicitly"
+                );
+            }
+        }
         Ok(Self { path, tasks })
     }
 
@@ -120,12 +131,62 @@ impl TaskStore {
         self.tasks.get(&task_id.0)
     }
 
+    /// Called under the same store lock as insert, BEFORE dispatch. A frame id
+    /// can never claim another task, and a task id cannot replace its request.
+    pub fn check_request(
+        &self,
+        task_id: &TaskId,
+        conversation_id: &ConversationId,
+        frame_id: &str,
+        requester: &str,
+        request: &Value,
+    ) -> Result<Option<DurableTask>> {
+        if let Some(prior) = self
+            .tasks
+            .values()
+            .find(|task| task.request_frame_id == frame_id)
+            && prior.task_id != *task_id
+        {
+            bail!("request frame id was already used for a different task");
+        }
+        if let Some(prior) = self.get(task_id) {
+            if prior.request_frame_id != frame_id
+                || prior.requester != requester
+                || prior.conversation_id != *conversation_id
+                || prior.request != *request
+            {
+                bail!("task id conflicts with its persisted request");
+            }
+            return Ok(Some(prior.clone()));
+        }
+        Ok(None)
+    }
+
     pub fn insert(&mut self, task: DurableTask) -> Result<()> {
-        if self.tasks.contains_key(&task.task_id.0) {
+        if task.request_frame_id.is_empty() {
+            bail!("request frame id cannot be empty");
+        }
+        if self
+            .check_request(
+                &task.task_id,
+                &task.conversation_id,
+                &task.request_frame_id,
+                &task.requester,
+                &task.request,
+            )?
+            .is_some()
+        {
             bail!("task {} already exists", task.task_id);
         }
-        self.tasks.insert(task.task_id.0.clone(), task);
-        self.flush()
+        let id = task.task_id.0.clone();
+        self.tasks.insert(id.clone(), task);
+        if let Err(error) = self.flush() {
+            // Failed persistence must not become an acknowledged in-memory
+            // duplicate on the next delivery.
+            self.tasks.remove(&id);
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn transition(&mut self, task_id: &TaskId, next: TaskState) -> Result<()> {
@@ -261,6 +322,17 @@ impl TaskStore {
     ) -> Result<Vec<Artifact>> {
         const MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
         const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+        let id_path = Path::new(&task_id.0);
+        let mut id_components = id_path.components();
+        let valid_task_id = !task_id.0.is_empty()
+            && !task_id.0.contains('\0')
+            && !task_id.0.contains('/')
+            && !task_id.0.contains('\\')
+            && matches!(id_components.next(), Some(std::path::Component::Normal(_)))
+            && id_components.next().is_none();
+        if !valid_task_id {
+            bail!("unsafe task_id for artifact storage");
+        }
         let root = project_root
             .canonicalize()
             .with_context(|| format!("artifact project root {}", project_root.display()))?;
@@ -391,7 +463,11 @@ impl TaskStore {
         for task in self.tasks.values_mut() {
             if matches!(
                 task.state,
-                TaskState::Assigned | TaskState::Accepted | TaskState::Running | TaskState::Waiting
+                TaskState::Queued
+                    | TaskState::Assigned
+                    | TaskState::Accepted
+                    | TaskState::Running
+                    | TaskState::Waiting
             ) {
                 task.state = TaskState::Failed;
                 task.error = Some(
@@ -415,17 +491,9 @@ impl TaskStore {
     }
 
     fn flush(&self) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("create task store directory {}", parent.display()))?;
-        }
-        let tmp = temporary_path(&self.path);
         let bytes = serde_json::to_vec_pretty(&self.tasks)?;
-        std::fs::write(&tmp, bytes)
-            .with_context(|| format!("write temporary task store {}", tmp.display()))?;
-        std::fs::rename(&tmp, &self.path)
-            .with_context(|| format!("replace task store {}", self.path.display()))?;
-        Ok(())
+        gap::write_private_atomic(&self.path, &bytes)
+            .with_context(|| format!("persist task store {}", self.path.display()))
     }
 }
 
@@ -438,22 +506,17 @@ fn now_ms() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-fn temporary_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.tmp", std::process::id()));
-    path.with_file_name(name)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "guardian-task-store-{name}-{}-{}.json",
-            std::process::id(),
-            now_ms()
-        ))
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "guardian-task-store-{name}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        gap::ensure_private_dir(&dir).unwrap();
+        dir.join("tasks.json")
     }
 
     #[test]
@@ -581,5 +644,120 @@ mod tests {
         assert_eq!(store.get(&task_id).unwrap().artifacts.len(), 1);
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn request_frame_identity_is_persistent_and_replay_never_claims_another_task() {
+        let path = path("request-id");
+        let task_id = TaskId::new();
+        let conversation = ConversationId::new();
+        let body = serde_json::json!({"prompt":"execute once"});
+        let mut store = TaskStore::open(&path).unwrap();
+        assert!(
+            store
+                .check_request(&task_id, &conversation, "frame-a", "hub", &body)
+                .unwrap()
+                .is_none()
+        );
+        store
+            .insert(DurableTask::new(
+                task_id.clone(),
+                conversation.clone(),
+                "frame-a".into(),
+                "hub".into(),
+                body.clone(),
+            ))
+            .unwrap();
+        // Reopening is the dispatch boundary: a crash cannot erase the claim.
+        drop(store);
+        let mut store = TaskStore::open(&path).unwrap();
+        store.reconcile_after_restart().unwrap();
+        let replay = store
+            .check_request(&task_id, &conversation, "frame-a", "hub", &body)
+            .unwrap()
+            .unwrap();
+        assert_eq!(replay.state, TaskState::Failed);
+        assert!(replay.error.unwrap().contains("not rerun"));
+        assert!(
+            store
+                .check_request(&TaskId::new(), &conversation, "frame-a", "hub", &body)
+                .is_err()
+        );
+        assert!(
+            store
+                .check_request(&task_id, &conversation, "frame-b", "hub", &body)
+                .is_err()
+        );
+        assert!(
+            store
+                .check_request(&task_id, &conversation, "frame-a", "other-hub", &body)
+                .is_err()
+        );
+        assert!(
+            store
+                .check_request(&task_id, &ConversationId::new(), "frame-a", "hub", &body)
+                .is_err()
+        );
+        assert!(
+            store
+                .check_request(
+                    &task_id,
+                    &conversation,
+                    "frame-a",
+                    "hub",
+                    &serde_json::json!({"prompt":"different"})
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .insert(DurableTask::new(
+                    TaskId::new(),
+                    conversation,
+                    "frame-a".into(),
+                    "hub".into(),
+                    body
+                ))
+                .is_err()
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+    #[test]
+    fn failed_request_commit_is_not_an_in_memory_duplicate() {
+        let path = path("commit-failure");
+        let mut store = TaskStore::open(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let task_id = TaskId::new();
+        assert!(
+            store
+                .insert(DurableTask::new(
+                    task_id.clone(),
+                    ConversationId::new(),
+                    "frame".into(),
+                    "hub".into(),
+                    serde_json::json!({})
+                ))
+                .is_err()
+        );
+        assert!(store.get(&task_id).is_none());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+    #[test]
+    fn startup_refuses_duplicate_request_ids_instead_of_forgetting_history() {
+        let path = path("conflicting-old-state");
+        let mut tasks = HashMap::new();
+        for _ in 0..2 {
+            let task = DurableTask::new(
+                TaskId::new(),
+                ConversationId::new(),
+                "same-frame".into(),
+                "hub".into(),
+                serde_json::json!({}),
+            );
+            tasks.insert(task.task_id.0.clone(), task);
+        }
+        gap::write_private_atomic(&path, &serde_json::to_vec(&tasks).unwrap()).unwrap();
+        assert!(TaskStore::open(&path).is_err());
+        assert!(path.exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

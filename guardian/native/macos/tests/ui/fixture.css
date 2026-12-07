@@ -1,0 +1,8 @@
+/* Test-only framing, never copied into the app's resource directory. */
+body { display: grid; grid-template-rows: auto minmax(0, 1fr); }
+#root { height: auto; }
+.fixture-banner { display: flex; align-items: center; gap: 12px; padding: 5px 12px; background: #192B3D; color: #FFFFFF; font: 11px/1.4 -apple-system, system-ui, sans-serif; border-bottom: 1px solid #AAB8C6; }
+.fixture-banner > span { flex: 1; }
+.fixture-banner label { display: block; font-size: 11px; }
+.fixture-banner select { background: #FFFFFF; color: #192B3D; border: 1px solid #AAB8C6; padding: 3px 6px; font-size: 11px; max-width: 180px; }
+@media (max-width: 620px) { .fixture-banner > span { display: none; } .fixture-banner { gap: 7px; } .fixture-banner > strong { flex: 1; } }

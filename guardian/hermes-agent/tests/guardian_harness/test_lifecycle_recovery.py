@@ -1,0 +1,299 @@
+"""Behavior contracts for recovery fencing, durable publication and watcher retry."""
+import copy
+import hashlib
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from guardian_harness.lifecycle import SyncService, guard_execution, durable_boundary
+from guardian_harness.workspace import Workspace, WorkspaceWatcher
+from hermes_state import SessionDB
+from tests.guardian_harness.test_replication_service import Backend
+
+
+class SessionBackend(Backend):
+    def __init__(self):
+        super().__init__()
+        self.sessions, self.snapshots, self.publications = {}, {}, []
+        self.fault = None
+
+    def bound(self, account, device):
+        base = super().bound(account, device)
+
+        def call(op, p):
+            if op == 'session.create':
+                self.sessions.setdefault(p['session_id'], {
+                    **p, 'revision': None, 'owner_device': device, 'epoch': 1})
+                return copy.deepcopy(self.sessions[p['session_id']])
+            if op in ('session.get', 'session.claim', 'session.renew'):
+                row = self.sessions[p['session_id']]
+                if op != 'session.get' and (row['owner_device'] != device or
+                        (op == 'session.renew' and p['epoch'] != row['epoch'])):
+                    raise ValueError('execution ownership changed')
+                return copy.deepcopy(row)
+            if op == 'snapshot.get':
+                return copy.deepcopy(self.snapshots[p['revision']])
+            if op == 'session.publish':
+                self.publications.append(copy.deepcopy(p))
+                row = self.sessions[p['session_id']]
+                if p['epoch'] != row['epoch'] or row['owner_device'] != device:
+                    raise ValueError('execution ownership changed')
+                if p['expected_revision'] != row['revision']:
+                    raise ValueError('Revision changed')
+                fault, self.fault = self.fault, None
+                if fault == 'before':
+                    raise OSError('synthetic request loss')
+                self.snapshots[p['revision']] = copy.deepcopy(p)
+                row['revision'] = p['revision']
+                if fault == 'after':
+                    raise OSError('synthetic response loss after commit')
+                return copy.deepcopy(row)
+            return base(op, p)
+        return call
+
+
+def tracked(tmp_path):
+    backend = SessionBackend()
+    home, workspace = tmp_path / 'home', tmp_path / 'workspace'
+    home.mkdir(mode=0o700); workspace.mkdir()
+    (workspace / 'sample').write_text('initial')
+    db = SessionDB(db_path=home / 'state.db')
+    db.create_session('stored', source='guardian', model='synthetic',
+                      model_config={'provider': 'custom', 'model': 'synthetic'})
+    db.append_message('stored', role='user', content='synthetic context')
+    def rpc(op, p):
+        if op == 'session.create':
+            return {'stored_session_id': 'stored', 'session_id': 'stored'}
+        return {'session_id': p.get('session_id', 'stored')}
+    svc = SyncService(home, 'account', 'device', backend.bound('account', 'device'), rpc)
+    svc._watch = lambda *_: None
+    svc.create('logical', str(workspace), 'Synthetic', [])
+    return svc, backend, db, workspace
+
+
+@pytest.mark.parametrize('fail_restore', [False, True])
+def test_recovery_fences_old_runtime_before_restore_and_keeps_failure_fenced(tmp_path, monkeypatch, fail_restore):
+    svc, backend, db, _ = tracked(tmp_path)
+    del svc.__dict__['_watch']  # Exercise retirement/rebinding of the real watcher.
+    entered, release, checked = threading.Event(), threading.Event(), threading.Event()
+    errors, authorized = [], []
+    restore = Workspace.restore
+    def paused_restore(*args):
+        entered.set()
+        assert release.wait(10)
+        if fail_restore:
+            raise OSError('synthetic restore failure')
+        return restore(*args)
+    monkeypatch.setattr(Workspace, 'restore', staticmethod(paused_restore))
+    old_agent = SimpleNamespace(_session_db=db, session_id='stored')
+    def takeover():
+        try:
+            svc.takeover('logical', str(tmp_path / 'recovered'))
+        except Exception as exc:
+            errors.append(exc)
+    def probe():
+        try:
+            guard_execution(old_agent)
+            authorized.append(True)
+        except RuntimeError:
+            pass
+        finally:
+            checked.set()
+    worker = probe_thread = None
+    try:
+        svc.checkpoint('logical')
+        original_watcher = svc.watchers['logical']
+        guard_execution(old_agent)
+        worker = threading.Thread(target=takeover)
+        worker.start()
+        assert entered.wait(10)
+        probe_thread = threading.Thread(target=probe)
+        probe_thread.start()
+        try:
+            assert checked.wait(5), 'execution check must reject recovery without blocking eager build'
+            assert not authorized, 'old runtime authorized during same-device restore'
+            assert backend.sessions['logical']['epoch'] == 1
+        finally:
+            release.set(); worker.join(15); probe_thread.join(10)
+        assert not worker.is_alive()
+        if fail_restore:
+            assert len(errors) == 1
+            with pytest.raises(RuntimeError):
+                guard_execution(old_agent)
+            with pytest.raises((RuntimeError, ValueError)):
+                svc.checkpoint('logical')
+            assert 'logical' in svc.failures
+        else:
+            assert not errors
+            for operation in (guard_execution, durable_boundary):
+                with pytest.raises(RuntimeError, match='replaced'):
+                    operation(old_agent)
+            new_agent = SimpleNamespace(_session_db=db,
+                session_id=svc.records['logical']['stored_session_id'])
+            guard_execution(new_agent)
+            assert svc.watchers['logical'] is not original_watcher
+            assert svc.watchers['logical'].workspace.root == tmp_path / 'recovered'
+            with svc.lock:
+                publications = len(backend.publications)
+                original_watcher.changed()
+                original_watcher.failed('stale failure must not poison replacement')
+                assert len(backend.publications) == publications
+                assert not svc.failures
+        assert original_watcher.stop_event.is_set()
+    finally:
+        release.set()
+        if worker:
+            worker.join(15)
+        if probe_thread:
+            probe_thread.join(10)
+        svc.close(); db.close()
+
+
+@pytest.mark.parametrize('renew_fails', [False, True])
+def test_renewal_crossing_replacement_cannot_authorize_or_poison_new_runtime(tmp_path, renew_fails):
+    svc, _, db, _ = tracked(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+    rejected, authorized = [], []
+    backend = svc.backend
+    def paused_backend(op, params):
+        if op == 'session.renew' and threading.current_thread() is worker:
+            result = backend(op, params)
+            entered.set()
+            assert release.wait(10)
+            if renew_fails:
+                raise OSError('old renewal response failed')
+            return result
+        return backend(op, params)
+    svc.backend = paused_backend
+    def probe():
+        try:
+            guard_execution(SimpleNamespace(_session_db=db, session_id='stored'))
+            authorized.append(True)
+        except RuntimeError as exc:
+            rejected.append(exc)
+    worker = threading.Thread(target=probe)
+    try:
+        svc.checkpoint('logical')
+        worker.start()
+        assert entered.wait(5)
+        svc.takeover('logical', str(tmp_path / 'replacement'))
+        release.set(); worker.join(10)
+        assert not worker.is_alive() and rejected and not authorized
+        assert not svc.failures
+        guard_execution(SimpleNamespace(_session_db=db,
+            session_id=svc.records['logical']['stored_session_id']))
+    finally:
+        release.set()
+        if worker.ident:
+            worker.join(10)
+        svc.close(); db.close()
+
+
+@pytest.mark.parametrize('fault,restart', [('before', False), ('after', False), ('before', True), ('after', True)])
+def test_ambiguous_publish_recovers_exact_attempt_then_publishes_new_changes(tmp_path, fault, restart):
+    svc, backend, db, workspace = tracked(tmp_path)
+    try:
+        backend.fault = fault
+        with pytest.raises(OSError):
+            svc.checkpoint('logical')
+        attempted = backend.publications[-1]
+        (workspace / 'sample').write_text('changed while publication pending')
+        if restart:
+            home, rpc = svc.home, svc.rpc
+            svc.close()
+            svc = SyncService(home, 'account', 'device', backend.bound('account', 'device'), rpc)
+            svc._watch = lambda *_: None
+            svc.create('logical', str(workspace), '', [])
+        svc.checkpoint('logical')
+        recovered = svc.records['logical']
+        assert recovered['revision'] == backend.sessions['logical']['revision']
+        assert not recovered.get('pending_publication')
+        assert attempted['revision'] in backend.snapshots
+        same_attempts = [p for p in backend.publications if p['revision'] == attempted['revision']]
+        assert all(p == attempted for p in same_attempts)
+        assert recovered['revision'] != attempted['revision']
+        # A genuine edit after reconciliation can still publish/reopen normally.
+        (workspace / 'sample').write_text('later edit')
+        svc.checkpoint('logical')
+        assert svc.create('logical', str(workspace), '', [])['status'] == 'ready'
+    finally:
+        svc.close(); db.close()
+
+
+@pytest.mark.parametrize('conflict', ['foreign_head', 'new_owner', 'save_failure'])
+def test_publication_ack_is_specific_and_local_save_failure_is_retryable(tmp_path, monkeypatch, conflict):
+    svc, backend, db, _ = tracked(tmp_path)
+    try:
+        backend.fault = 'after'
+        with pytest.raises(OSError):
+            svc.checkpoint('logical')
+        committed = backend.sessions['logical']['revision']
+        if conflict == 'foreign_head':
+            backend.sessions['logical']['revision'] = 'f' * 64
+        elif conflict == 'new_owner':
+            backend.sessions['logical'].update(owner_device='other', epoch=2)
+        else:
+            save = svc._save
+            monkeypatch.setattr(svc, '_save', lambda: (_ for _ in ()).throw(OSError('synthetic save failure')))
+            with pytest.raises(OSError):
+                svc.checkpoint('logical')
+            assert svc.records['logical']['revision'] is None
+            monkeypatch.setattr(svc, '_save', save)
+            svc.checkpoint('logical')
+            assert svc.records['logical']['revision'] == committed
+            return
+        with pytest.raises((ValueError, RuntimeError)):
+            svc.checkpoint('logical')
+        assert svc.records['logical']['revision'] is None
+    finally:
+        svc.close(); db.close()
+
+
+def test_unchanged_workspace_retries_failed_checkpoint_without_agent(tmp_path):
+    svc, backend, db, workspace = tracked(tmp_path)
+    acknowledged = threading.Event()
+    try:
+        svc.checkpoint('logical')
+        (workspace / 'sample').write_text('single edit during transient outage')
+        backend.fault = 'after'
+        save = svc._save
+        def saved():
+            save()
+            if (len(backend.publications) >= 2 and
+                    svc.records['logical']['revision'] == backend.sessions['logical']['revision'] and
+                    not svc.records['logical'].get('pending_publication')):
+                acknowledged.set()
+        svc._save = saved
+        del svc.__dict__['_watch']
+        svc._watch('logical')
+        assert acknowledged.wait(8), 'unchanged dirty files must retry after failed publication'
+        with svc.lock:
+            assert not svc.records['logical'].get('pending_publication')
+            descriptor = svc.records['logical']['workspace']
+            assert descriptor['files']['sample']['hash'] == hashlib.sha256((workspace / 'sample').read_bytes()).hexdigest()
+            assert not svc.failures
+    finally:
+        svc.close(); db.close()
+
+
+def test_persistent_checkpoint_failure_is_rate_bounded_even_with_native_wakes(tmp_path):
+    attempts = []
+    completed = threading.Event()
+    workspace = SimpleNamespace(root=tmp_path, fingerprint=lambda: 'unchanged')
+    def changed():
+        attempts.append(time.monotonic())
+        watcher.wake.set()  # A write/event generated by the failed attempt itself.
+        if len(attempts) == 4:
+            completed.set()
+        raise OSError('synthetic continuing outage')
+    watcher = WorkspaceWatcher(workspace, changed, lambda _: None, interval=.8)
+    watcher.start()
+    try:
+        assert completed.wait(8)
+        watcher.stop()
+        assert attempts[3] - attempts[0] >= 2.2
+        assert len(attempts) == 4
+    finally:
+        watcher.stop()

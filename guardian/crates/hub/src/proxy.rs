@@ -52,11 +52,11 @@ impl ManagedMihomo {
         if config.mode == ProxyMode::Disabled {
             return Ok(None);
         }
+        validate_local_proxy_config(&config)?;
         let child = spawn_child(&config)?;
-        let managed = Self { child, config };
+        let mut managed = Self { child, config };
         if let Err(error) = managed.wait_ready(Duration::from_secs(10)) {
             // We own this process, so it is safe to stop on failed startup.
-            let mut managed = managed;
             let _ = managed.child.kill();
             let _ = managed.child.wait();
             return Err(error);
@@ -85,9 +85,12 @@ impl ManagedMihomo {
         }
         Ok(true)
     }
-    fn wait_ready(&self, timeout: Duration) -> Result<()> {
+    fn wait_ready(&mut self, timeout: Duration) -> Result<()> {
         let deadline = std::time::Instant::now() + timeout;
         while std::time::Instant::now() < deadline {
+            if let Some(status) = self.child.try_wait()? {
+                bail!("mihomo exited before becoming ready ({status})");
+            }
             if TcpStream::connect_timeout(&self.config.readiness_addr, Duration::from_millis(200))
                 .is_ok()
             {
@@ -100,6 +103,37 @@ impl ManagedMihomo {
             self.config.readiness_addr
         )
     }
+}
+
+fn is_loopback_proxy_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let rest = ["http://", "https://", "socks5://", "socks5h://"]
+        .iter()
+        .find_map(|prefix| trimmed.strip_prefix(prefix));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+fn validate_local_proxy_config(config: &ProxyConfig) -> Result<()> {
+    if !config.readiness_addr.ip().is_loopback() {
+        bail!(
+            "refusing non-loopback proxy readiness address {}",
+            config.readiness_addr
+        );
+    }
+    if !is_loopback_proxy_url(&config.proxy_url) {
+        bail!("refusing non-loopback proxy url {}", config.proxy_url);
+    }
+    Ok(())
 }
 
 fn spawn_child(config: &ProxyConfig) -> Result<Child> {
@@ -120,7 +154,10 @@ impl Drop for ManagedMihomo {
 
 #[allow(dead_code)]
 pub fn proxy_environment(config: &ProxyConfig) -> BTreeMap<String, String> {
-    if config.mode == ProxyMode::Disabled || config.route == RouteMode::Direct {
+    if config.mode == ProxyMode::Disabled
+        || config.route == RouteMode::Direct
+        || !is_loopback_proxy_url(&config.proxy_url)
+    {
         return BTreeMap::new();
     }
     let mut env = BTreeMap::new();
@@ -163,5 +200,26 @@ mod tests {
         let env = proxy_environment(&config(ProxyMode::Guardian, RouteMode::Proxy));
         assert_eq!(env["HTTPS_PROXY"], "http://127.0.0.1:7890");
         assert!(env["NO_PROXY"].contains("localhost"));
+    }
+
+    #[test]
+    fn rejects_non_loopback_proxy_config_and_env() {
+        let mut bad_url = config(ProxyMode::Guardian, RouteMode::Proxy);
+        bad_url.proxy_url = "http://evil.example:7890".into();
+        assert!(validate_local_proxy_config(&bad_url).is_err());
+        assert!(proxy_environment(&bad_url).is_empty());
+
+        let mut bad_addr = config(ProxyMode::Guardian, RouteMode::Proxy);
+        bad_addr.readiness_addr = "192.168.1.50:9090".parse().unwrap();
+        assert!(validate_local_proxy_config(&bad_addr).is_err());
+
+        let mut ipv6_local = config(ProxyMode::Guardian, RouteMode::Proxy);
+        ipv6_local.proxy_url = "socks5h://[::1]:7890".into();
+        ipv6_local.readiness_addr = "[::1]:9090".parse().unwrap();
+        assert!(validate_local_proxy_config(&ipv6_local).is_ok());
+        assert_eq!(
+            proxy_environment(&ipv6_local)["ALL_PROXY"],
+            "socks5h://[::1]:7890"
+        );
     }
 }

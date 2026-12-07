@@ -5,9 +5,17 @@
 set -eu
 
 BASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-export PYTHONPATH="$BASE/source${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$BASE/source"
+export PYTHONNOUSERSITE=1
+unset PYTHONHOME PYTHONSTARTUP
 export HERMES_HOME="${GUARDIAN_HARNESS_HOME:?Guardian harness home is required}"
 export GUARDIAN_HARNESS=1
-# Guardian-specific account handoff is a first-class module in the vendored
-# harness source.  Keep this wrapper limited to locating bundle resources.
+# Development fixtures use a venv; release bundles additionally carry a relocated
+# interpreter/stdlib and never depend on the build machine's framework Python.
+if [ -x "$BASE/python-runtime/bin/python3" ]; then
+  export PYTHONHOME="$BASE/python-runtime"
+  export PYTHONPATH="$BASE/source:$BASE/python-site-packages"
+  export SSL_CERT_FILE="${SSL_CERT_FILE:-$BASE/python-site-packages/certifi/cacert.pem}"
+  exec "$BASE/python-runtime/bin/python3" -m guardian_harness.bootstrap "$@"
+fi
 exec "$BASE/venv/bin/python" -m guardian_harness.bootstrap "$@"

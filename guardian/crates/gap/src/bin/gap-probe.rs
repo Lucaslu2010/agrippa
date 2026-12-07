@@ -25,7 +25,9 @@ async fn main() -> Result<()> {
         }
     };
 
-    let (tx, mut rx) = gap::connect(&url, "probe", &key, &[]).await?;
+    let probe_id = std::env::var("GUARDIAN_PROBE_ID")
+        .unwrap_or_else(|_| format!("probe-{}", uuid::Uuid::new_v4()));
+    let (tx, mut rx) = gap::connect(&url, &probe_id, &key, &[]).await?;
 
     match cmd {
         "ask" => tx.send(target, Kind::Ask, json!({"q": "projects"})).await?,
@@ -38,18 +40,20 @@ async fn main() -> Result<()> {
             if let Ok(s) = std::env::var("GUARDIAN_SESSION") {
                 task["session"] = json!(s);
             }
-            let frame = gap::Frame::new("probe", target, Kind::TaskSend, &task, &key)?
+            let frame = gap::Frame::draft(&probe_id, target, Kind::TaskSend, &task)
                 .with_conversation(gap::ConversationId::new())
-                .with_task(gap::TaskId::new());
+                .with_task(gap::TaskId::new())
+                .seal(&key)?;
             tx.send_frame(frame).await?;
         }
         "term" => {
             let session = args.get(2).context("need <session>")?;
             let line = args.get(3).context("need <line>")?;
             let body = json!({"terminal": session, "prompt": line});
-            let frame = gap::Frame::new("probe", target, Kind::TaskSend, &body, &key)?
+            let frame = gap::Frame::draft(&probe_id, target, Kind::TaskSend, &body)
                 .with_conversation(gap::ConversationId::new())
-                .with_task(gap::TaskId::new());
+                .with_task(gap::TaskId::new())
+                .seal(&key)?;
             tx.send_frame(frame).await?;
         }
         other => anyhow::bail!("unknown command `{other}`"),
@@ -58,6 +62,9 @@ async fn main() -> Result<()> {
     // TaskSend gets an Accept then a Result; stop once the terminal frame lands.
     while let Some(msg) = rx.next().await {
         let (frame, body) = msg?;
+        if frame.kind != Kind::DeliveryAck {
+            let _ = tx.acknowledge(&frame).await;
+        }
         println!("{:?} {}", frame.kind, serde_json::to_string_pretty(&body)?);
         if matches!(frame.kind, Kind::Answer | Kind::TaskResult) {
             break;

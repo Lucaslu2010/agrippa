@@ -118,13 +118,6 @@ struct Stored {
     usage: BTreeMap<String, Usage>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ModelStoreSnapshot {
-    pub catalogs: BTreeMap<String, ProviderCatalog>,
-    pub hierarchy: Vec<ModelPreference>,
-    pub health: BTreeMap<String, ModelHealth>,
-    pub usage: BTreeMap<String, Usage>,
-}
 pub struct ModelStore {
     path: PathBuf,
     inner: Stored,
@@ -133,7 +126,8 @@ pub struct ModelStore {
 impl ModelStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
-        let inner = if path.exists() {
+        gap::check_private_parent(&path)?;
+        let inner = if gap::ensure_private_file(&path)? {
             serde_json::from_slice(&std::fs::read(&path)?)
                 .with_context(|| format!("parse model store {}", path.display()))?
         } else {
@@ -178,13 +172,32 @@ impl ModelStore {
     pub fn hierarchy(&self) -> &[ModelPreference] {
         &self.inner.hierarchy
     }
-    pub fn snapshot(&self) -> ModelStoreSnapshot {
-        ModelStoreSnapshot {
-            catalogs: self.inner.catalogs.clone(),
-            hierarchy: self.inner.hierarchy.clone(),
-            health: self.inner.health.clone(),
-            usage: self.inner.usage.clone(),
+    pub fn discovered_for(
+        &self,
+        provider_id: &str,
+        endpoint: &str,
+        allow_insecure_loopback: bool,
+    ) -> Vec<String> {
+        let Some(catalog) = self.inner.catalogs.get(provider_id) else {
+            return Vec::new();
+        };
+        let expected = crate::endpoint::provider_identity(endpoint, allow_insecure_loopback).ok();
+        if expected.is_some()
+            && crate::endpoint::provider_identity(&catalog.endpoint, allow_insecure_loopback).ok()
+                == expected
+        {
+            catalog.discovered_models.clone()
+        } else {
+            Vec::new()
         }
+    }
+
+    pub fn public_metadata(&self) -> serde_json::Value {
+        let catalogs: BTreeMap<_, _> = self.inner.catalogs.iter().map(|(id, c)| (id, serde_json::json!({
+            "provider_id":c.provider_id,"display_name":c.display_name,"api_type":c.api_type,
+            "discovered_models":c.discovered_models,"last_refresh_ms":c.last_refresh_ms
+        }))).collect();
+        serde_json::json!({"catalogs":catalogs,"hierarchy":self.inner.hierarchy,"health":self.inner.health,"usage":self.inner.usage})
     }
     #[allow(dead_code)]
     pub fn route(&self) -> Vec<ModelPreference> {
@@ -232,13 +245,7 @@ impl ModelStore {
         self.flush()
     }
     fn flush(&self) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&self.inner)?)?;
-        std::fs::rename(tmp, &self.path)?;
-        Ok(())
+        gap::write_private_atomic(&self.path, &serde_json::to_vec_pretty(&self.inner)?)
     }
 }
 fn key(entry: &ModelPreference) -> String {
@@ -257,7 +264,9 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
     fn path() -> PathBuf {
-        std::env::temp_dir().join(format!("guardian-models-{}.json", uuid::Uuid::new_v4()))
+        let dir = std::env::temp_dir().join(format!("guardian-models-{}", uuid::Uuid::new_v4()));
+        gap::ensure_private_dir(&dir).unwrap();
+        dir.join("models.json")
     }
     #[test]
     fn refresh_does_not_enable_and_ranking_persists() {

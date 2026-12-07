@@ -9,6 +9,8 @@
 //!   GUARDIAN_HUB_CONFIG  path to providers toml (default ~/.guardian/hub.toml)
 
 mod cascade;
+mod endpoint;
+mod local_settings;
 mod models;
 mod proxy;
 mod secretary;
@@ -47,7 +49,11 @@ struct Config {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let arg: String = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "settings") {
+        return local_settings::run(&args[1..]).await;
+    }
+    let arg = args.join(" ");
     let service_mode = std::env::var_os("GUARDIAN_HUB_SERVICE").is_some();
 
     // No argument means ask out loud — the secretary is voice-first, with the
@@ -72,8 +78,13 @@ async fn main() -> Result<()> {
 
     let passphrase = std::env::var("GUARDIAN_KEY").context("GUARDIAN_KEY must be set")?;
     let key = gap::derive_key(&passphrase);
-    let config = load_config()?;
-    let providers = config.providers.clone();
+    let mut config = load_config()?;
+    // Acquire the owner-local lock before any model/profile writes or network
+    // requests. Offline management and a running Hub cannot race each other.
+    let mut settings_store =
+        settings::SettingsStore::open(local_settings::profile_path(), Some(&passphrase))?;
+    local_settings::bootstrap_toml(&mut settings_store, &config.providers)?;
+    config.providers = local_settings::runtime_providers(&config.providers, &settings_store)?;
     // Kept in this scope for the full Hub lifetime. Drop stops only this
     // Guardian-owned child; it never modifies system proxy settings.
     let proxy_url = config.proxy.as_ref().and_then(|proxy| {
@@ -112,6 +123,15 @@ async fn main() -> Result<()> {
                 .join(".guardian/models.json")
         });
     let mut model_store = models::ModelStore::open(model_path)?;
+    for provider in &mut config.providers {
+        if provider.models.is_empty() {
+            provider.models = model_store.discovered_for(
+                &provider.id,
+                &provider.base_url,
+                provider.allow_insecure_loopback,
+            );
+        }
+    }
     for provider in &config.providers {
         model_store.refresh(models::ProviderCatalog {
             provider_id: provider.id.clone(),
@@ -152,29 +172,6 @@ async fn main() -> Result<()> {
         }
     }
     let model_store = Arc::new(Mutex::new(model_store));
-    let settings_path = std::env::var("GUARDIAN_SETTINGS_PROFILE")
-        .map(Into::into)
-        .unwrap_or_else(|_| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
-                .join(".guardian/settings-profile.json")
-        });
-    let mut settings_store = settings::SettingsStore::open(settings_path)?;
-    // Import legacy TOML entries once so the settings UI immediately reflects
-    // the provider configuration already used by the Hub.
-    if settings_store.snapshot().providers.is_empty() {
-        for provider in &config.providers {
-            let _ = settings_store.create_provider(settings::ProviderRecord {
-                id: provider.id.clone(),
-                kind: settings::ProviderKind::Api,
-                adapter: "openai_compatible".into(),
-                display_name: provider.id.clone(),
-                endpoint: provider.base_url.clone(),
-                paused: false,
-                credential_ref: provider.api_key_env.clone().unwrap_or_default(),
-                last_refresh_ms: 0,
-            });
-        }
-    }
     let settings_store = Arc::new(Mutex::new(settings_store));
     let hierarchy = model_store.lock().await.hierarchy().to_vec();
     let brain = Arc::new(
@@ -204,15 +201,10 @@ async fn main() -> Result<()> {
     let (tx, mut rx, server) =
         gap::connect_best(&gap::servers_from_env(), &hub_id, &key, &["hub"]).await?;
     println!("[{hub_id}] via {server}");
-    let subscribe = gap::Frame::new(
-        &hub_id,
-        "bus",
-        Kind::SubscribeConversation,
-        &json!({}),
-        &key,
-    )?
-    .with_conversation(conversation_id.clone())
-    .with_sequence(state.lock().await.cursor(&conversation_id));
+    let subscribe = gap::Frame::draft(&hub_id, "bus", Kind::SubscribeConversation, &json!({}))
+        .with_conversation(conversation_id.clone())
+        .with_relay_cursor(state.lock().await.relay_cursor(&server, &conversation_id))
+        .seal(&key)?;
     tx.send_frame(subscribe).await?;
 
     // Inbound frames land here; the main loop waits on them by reply_to id.
@@ -220,32 +212,29 @@ async fn main() -> Result<()> {
     let agents: Arc<Mutex<Vec<String>>> = Default::default();
     let device_info: Arc<Mutex<HashMap<String, serde_json::Value>>> = Default::default();
     tokio::spawn({
-        let (
-            inbox,
-            agents,
-            device_info,
-            state,
-            brain,
-            model_store,
-            providers,
-            settings_store,
-            passphrase,
-        ) = (
+        let (inbox, agents, device_info, state, brain, model_store, settings_store) = (
             inbox.clone(),
             agents.clone(),
             device_info.clone(),
             state.clone(),
             brain.clone(),
             model_store.clone(),
-            providers.clone(),
             settings_store.clone(),
-            passphrase.clone(),
         );
         let tx = tx.clone();
         let event_key = key;
         let event_sender = hub_id.clone();
+        let relay_server = server.clone();
         async move {
-            while let Some(Ok((frame, body))) = rx.next().await {
+            while let Some(delivery) = rx.next_with_cursor().await {
+                let (frame, body, relay_cursor) = match delivery {
+                    Ok(delivery) => delivery,
+                    Err(_) => {
+                        eprintln!("[hub] rejected invalid GAP delivery");
+                        continue;
+                    }
+                };
+                let mut persist_ok = true;
                 let received = frame.clone();
                 let mut list = agents.lock().await;
                 if !list.contains(&frame.from) {
@@ -263,6 +252,29 @@ async fn main() -> Result<()> {
                     }
                     device["last_kind"] = json!(frame.kind);
                 }
+                if frame.reply_to.is_some()
+                    && (settings::remote_settings_write(frame.kind)
+                        || matches!(
+                            frame.kind,
+                            Kind::GetSettingsProfile
+                                | Kind::SyncSettingsProfile
+                                | Kind::ListProviders
+                                | Kind::ListModels
+                                | Kind::EnableModel
+                                | Kind::DisableModel
+                                | Kind::ReorderModel
+                        ))
+                {
+                    // Administrative replies are not new requests. In particular,
+                    // two Hubs must not bounce local-only error replies forever.
+                    let _ = tx.acknowledge(&frame).await;
+                    continue;
+                }
+                if settings::remote_settings_write(frame.kind) {
+                    let _ = tx.reply(&frame, frame.kind, json!({"error":"settings administration is local-only; use guardian-hub settings"})).await;
+                    let _ = tx.acknowledge(&frame).await;
+                    continue;
+                }
                 match frame.kind {
                     Kind::ListDevices => {
                         let devices = device_info
@@ -276,7 +288,7 @@ async fn main() -> Result<()> {
                             .await;
                     }
                     Kind::ListModels => {
-                        let snapshot = model_store.lock().await.snapshot();
+                        let snapshot = model_store.lock().await.public_metadata();
                         let _ = tx
                             .reply(
                                 &frame,
@@ -287,167 +299,12 @@ async fn main() -> Result<()> {
                             .await;
                     }
                     Kind::GetSettingsProfile | Kind::SyncSettingsProfile => {
-                        let profile = settings_store.lock().await.snapshot();
-                        let _ = tx
-                            .reply(
-                                &frame,
-                                frame.kind,
-                                serde_json::to_value(profile).unwrap_or_else(
-                                    |_| json!({"error":"settings profile unavailable"}),
-                                ),
-                            )
-                            .await;
-                    }
-                    Kind::PutSettingsProfile => {
-                        let result =
-                            match serde_json::from_value::<settings::SettingsProfile>(body.clone())
-                                .context("settings profile must be valid JSON")
-                            {
-                                Ok(profile) => settings_store.lock().await.replace(profile),
-                                Err(error) => Err(error),
-                            };
-                        let payload = result
-                            .map(|profile| {
-                                serde_json::to_value(profile).unwrap_or_else(|_| json!({}))
-                            })
-                            .unwrap_or_else(|error| json!({"error": error.to_string()}));
-                        let _ = tx.reply(&frame, Kind::PutSettingsProfile, payload).await;
+                        let metadata = settings_store.lock().await.public_metadata();
+                        let _ = tx.reply(&frame, frame.kind, metadata).await;
                     }
                     Kind::ListProviders => {
-                        let profile = settings_store.lock().await.snapshot();
-                        let _ = tx.reply(&frame, Kind::ListProviders, json!({"providers": profile.providers, "revision": profile.revision})).await;
-                    }
-                    Kind::CreateProvider | Kind::UpdateProvider => {
-                        let result =
-                            match serde_json::from_value::<settings::ProviderRecord>(body.clone())
-                                .context("provider must be valid JSON")
-                            {
-                                Ok(provider) => {
-                                    let mut store = settings_store.lock().await;
-                                    if frame.kind == Kind::CreateProvider {
-                                        store.create_provider(provider)
-                                    } else {
-                                        store.update_provider(provider)
-                                    }
-                                }
-                                Err(error) => Err(error),
-                            };
-                        let payload = result
-                            .map(|profile| {
-                                serde_json::to_value(profile).unwrap_or_else(|_| json!({}))
-                            })
-                            .unwrap_or_else(|error| json!({"error": error.to_string()}));
-                        let _ = tx.reply(&frame, frame.kind, payload).await;
-                    }
-                    Kind::PauseProvider => {
-                        let result = async {
-                            let id = body
-                                .get("id")
-                                .and_then(|value| value.as_str())
-                                .context("pause provider requires id")?;
-                            let paused = body
-                                .get("paused")
-                                .and_then(|value| value.as_bool())
-                                .unwrap_or(true);
-                            settings_store.lock().await.pause_provider(id, paused)
-                        }
-                        .await;
-                        let payload = result
-                            .map(|profile| {
-                                serde_json::to_value(profile).unwrap_or_else(|_| json!({}))
-                            })
-                            .unwrap_or_else(|error| json!({"error": error.to_string()}));
-                        let _ = tx.reply(&frame, Kind::PauseProvider, payload).await;
-                    }
-                    Kind::DeleteProvider => {
-                        let result = async {
-                            let id = body
-                                .get("id")
-                                .and_then(|value| value.as_str())
-                                .context("delete provider requires id")?;
-                            settings_store.lock().await.delete_provider(id)
-                        }
-                        .await;
-                        let payload = result
-                            .map(|profile| {
-                                serde_json::to_value(profile).unwrap_or_else(|_| json!({}))
-                            })
-                            .unwrap_or_else(|error| json!({"error": error.to_string()}));
-                        let _ = tx.reply(&frame, Kind::DeleteProvider, payload).await;
-                    }
-                    Kind::TestProvider => {
-                        let endpoint = body
-                            .get("endpoint")
-                            .and_then(|value| value.as_str())
-                            .unwrap_or_default();
-                        let payload = if endpoint.starts_with("https://")
-                            || endpoint.starts_with("http://")
-                        {
-                            json!({"ok":true,"message":"endpoint syntax accepted; authenticate before model refresh"})
-                        } else {
-                            json!({"ok":false,"error":"provider endpoint must be http(s)"})
-                        };
-                        let _ = tx.reply(&frame, Kind::TestProvider, payload).await;
-                    }
-                    Kind::ProviderAuthStart
-                    | Kind::ProviderAuthPoll
-                    | Kind::ProviderAuthDisconnect => {
-                        let _ = tx.reply(&frame, frame.kind, json!({"error":"subscription adapter not configured on this hub","adapter":body.get("adapter")})).await;
-                    }
-                    Kind::RefreshModels => {
-                        let response = async {
-                            let mut refreshed = Vec::new();
-                            let mut failures = Vec::new();
-                            let profile = settings_store.lock().await.snapshot();
-                            let secrets = settings::decrypt_secrets(&profile, &passphrase)
-                                .unwrap_or_else(|error| {
-                                    eprintln!("[settings] could not decrypt credentials: {error}");
-                                    Default::default()
-                                });
-                            let configured: Vec<cascade::Provider> = profile
-                                .providers
-                                .iter()
-                                .filter(|provider| !provider.paused && !provider.endpoint.trim().is_empty())
-                                .map(|provider| cascade::Provider {
-                                    id: provider.id.clone(),
-                                    base_url: provider.endpoint.clone(),
-                                    models: Vec::new(),
-                                    api_key_env: None,
-                                    api_key: secrets.get(&provider.id).cloned(),
-                                })
-                                .collect();
-                            let discovery_providers = if configured.is_empty() { &providers } else { &configured };
-                            let mut store = model_store.lock().await;
-                            for provider in discovery_providers {
-                                match cascade::Cascade::discover_models(provider).await {
-                                    Ok(models) => {
-                                        let timestamp = now_ms();
-                                        store.refresh(models::ProviderCatalog {
-                                            provider_id: provider.id.clone(),
-                                            display_name: provider.id.clone(),
-                                            api_type: "openai_chat_completions".into(),
-                                            endpoint: provider.base_url.clone(),
-                                            discovered_models: models.clone(),
-                                            last_refresh_ms: timestamp,
-                                        })?;
-                                        if configured.iter().any(|configured| configured.id == provider.id) {
-                                            settings_store.lock().await.mark_refreshed(&provider.id, timestamp)?;
-                                        }
-                                        refreshed.push(provider.id.clone());
-                                    }
-                                    Err(error) => failures.push(json!({"provider": provider.id, "error": error.to_string()})),
-                                }
-                            }
-                            Ok::<_, anyhow::Error>(json!({
-                                "refreshed": refreshed,
-                                "failures": failures,
-                                "models": store.snapshot(),
-                            }))
-                        }
-                        .await;
-                        let payload =
-                            response.unwrap_or_else(|error| json!({"error": error.to_string()}));
-                        let _ = tx.reply(&frame, Kind::RefreshModels, payload).await;
+                        let metadata = settings_store.lock().await.public_metadata();
+                        let _ = tx.reply(&frame, Kind::ListProviders, metadata).await;
                     }
                     Kind::EnableModel | Kind::DisableModel | Kind::ReorderModel => {
                         let response = async {
@@ -489,7 +346,7 @@ async fn main() -> Result<()> {
                             }
                             let hierarchy = store.hierarchy().to_vec();
                             brain.reconfigure(&hierarchy);
-                            Ok::<_, anyhow::Error>(serde_json::to_value(store.snapshot())?)
+                            Ok::<_, anyhow::Error>(store.public_metadata())
                         }
                         .await;
                         let payload =
@@ -620,45 +477,55 @@ async fn main() -> Result<()> {
                         let _ = tx.reply(&frame, Kind::InspectArtifact, payload).await;
                     }
                     Kind::ArtifactRequest => {
-                        let response = async {
-                            let task_id = frame.task_id.clone().or_else(|| {
-                                body.get("task_id")
-                                    .and_then(|value| value.as_str())
-                                    .map(|value| TaskId(value.to_string()))
-                            });
-                            let target = if let Some(device) =
-                                body.get("device_id").and_then(|value| value.as_str())
-                            {
-                                device.to_string()
-                            } else {
-                                let assigned = if let Some(id) = task_id.as_ref() {
-                                    state
-                                        .lock()
-                                        .await
-                                        .task(id)
-                                        .and_then(|task| task.assigned_agent.clone())
+                        let request_frame_in = frame.clone();
+                        let body = body.clone();
+                        let tx = tx.clone();
+                        let inbox = inbox.clone();
+                        let state = state.clone();
+                        let event_sender = event_sender.clone();
+                        let event_key = event_key;
+                        tokio::spawn(async move {
+                            let response = async {
+                                let task_id = request_frame_in.task_id.clone().or_else(|| {
+                                    body.get("task_id")
+                                        .and_then(|value| value.as_str())
+                                        .map(|value| TaskId(value.to_string()))
+                                });
+                                let target = if let Some(device) =
+                                    body.get("device_id").and_then(|value| value.as_str())
+                                {
+                                    device.to_string()
                                 } else {
-                                    None
+                                    let assigned = if let Some(id) = task_id.as_ref() {
+                                        state
+                                            .lock()
+                                            .await
+                                            .task(id)
+                                            .and_then(|task| task.assigned_agent.clone())
+                                    } else {
+                                        None
+                                    };
+                                    assigned
+                                        .context("artifact request requires task_id or device_id")?
                                 };
-                                assigned
-                                    .context("artifact request requires task_id or device_id")?
-                            };
-                            let mut request = gap::Frame::new(
-                                &event_sender,
-                                &target,
-                                Kind::ArtifactRequest,
-                                &body,
-                                &event_key,
-                            )?;
-                            if let Some(task_id) = task_id {
-                                request = request.with_task(task_id);
+                                let mut request = gap::Frame::draft(
+                                    &event_sender,
+                                    &target,
+                                    Kind::ArtifactRequest,
+                                    &body,
+                                );
+                                if let Some(task_id) = task_id {
+                                    request = request.with_task(task_id);
+                                }
+                                request_frame(&tx, &inbox, request.seal(&event_key)?).await
                             }
-                            request_frame(&tx, &inbox, request).await
-                        }
-                        .await;
-                        let payload =
-                            response.unwrap_or_else(|error| json!({"error": error.to_string()}));
-                        let _ = tx.reply(&frame, Kind::ArtifactChunk, payload).await;
+                            .await;
+                            let payload = response
+                                .unwrap_or_else(|error| json!({"error": error.to_string()}));
+                            let _ = tx
+                                .reply(&request_frame_in, Kind::ArtifactChunk, payload)
+                                .await;
+                        });
                     }
                     Kind::SendMessage => {
                         let response = async {
@@ -669,9 +536,9 @@ async fn main() -> Result<()> {
                             let content = body.get("content").cloned().unwrap_or(body.clone());
                             let event = state.lock().await.append(
                                 conversation_id,
-                                frame.from.clone(),
+                                event_sender.clone(),
                                 ConversationEventKind::Message,
-                                content,
+                                json!({"sender": frame.from, "content": content}),
                                 frame.task_id.clone(),
                             )?;
                             publish_event(&tx, &event_sender, &event_key, event.clone()).await?;
@@ -680,13 +547,13 @@ async fn main() -> Result<()> {
                         .await;
                         match response {
                             Ok(payload) => {
-                                let _ = tx.reply(&frame, Kind::ConversationEvent, payload).await;
+                                let _ = tx.reply(&frame, Kind::SendMessage, payload).await;
                             }
                             Err(error) => {
                                 let _ = tx
                                     .reply(
                                         &frame,
-                                        Kind::ConversationEvent,
+                                        Kind::SendMessage,
                                         json!({"error": error.to_string()}),
                                     )
                                     .await;
@@ -706,14 +573,14 @@ async fn main() -> Result<()> {
                                 .context("cancel requires task_id")?;
                             let agent = state.lock().await.cancel_task(&task_id)?;
                             if let Some(agent) = agent {
-                                let cancel = gap::Frame::new(
+                                let cancel = gap::Frame::draft(
                                     &event_sender,
                                     &agent,
                                     Kind::TaskCancel,
                                     &json!({"task_id": task_id}),
-                                    &event_key,
-                                )?
-                                .with_task(task_id.clone());
+                                )
+                                .with_task(task_id.clone())
+                                .seal(&event_key)?;
                                 tx.send_frame(cancel).await?;
                             }
                             Ok::<_, anyhow::Error>(
@@ -807,9 +674,10 @@ async fn main() -> Result<()> {
                                 Some(new_task_id.clone()),
                             )?;
                             publish_event(&tx, &event_sender, &event_key, event).await?;
-                            let task_frame = gap::Frame::new(&event_sender, &agent, Kind::TaskSend, &task_body, &event_key)?
+                            let task_frame = gap::Frame::draft(&event_sender, &agent, Kind::TaskSend, &task_body)
                                 .with_conversation(conversation_id)
-                                .with_task(new_task_id.clone());
+                                .with_task(new_task_id.clone())
+                                .seal(&event_key)?;
                             tx.send_frame(task_frame).await?;
                             Ok::<_, anyhow::Error>(json!({"task_id": new_task_id, "state": TaskState::Assigned, "continued_from": previous_id}))
                         }
@@ -838,8 +706,11 @@ async fn main() -> Result<()> {
                             body.clone(),
                         ) {
                             eprintln!("[hub] apply task frame: {e}");
+                            persist_ok = false;
                         }
-                        if let Some(id) = frame.reply_to {
+                        if matches!(frame.kind, Kind::Answer | Kind::TaskResult)
+                            && let Some(id) = frame.reply_to
+                        {
                             inbox.lock().await.insert(id, body);
                         }
                     }
@@ -870,6 +741,7 @@ async fn main() -> Result<()> {
                             Ok(event) => {
                                 if let Err(e) = state.lock().await.apply(event) {
                                     eprintln!("[hub] apply conversation event: {e}");
+                                    persist_ok = false;
                                 }
                             }
                             Err(e) => eprintln!("[hub] malformed conversation event: {e}"),
@@ -1065,6 +937,9 @@ async fn main() -> Result<()> {
                                     .or_else(|_| {
                                         let start = summary.find('{').context("side summary has no JSON")?;
                                         let end = summary.rfind('}').context("side summary is incomplete")?;
+                                        if start > end {
+                                            anyhow::bail!("side summary has malformed JSON braces");
+                                        }
                                         Ok::<_, anyhow::Error>(serde_json::from_str(&summary[start..=end])?)
                                     })?;
                                 let read = |name: &str| -> Vec<String> {
@@ -1106,6 +981,21 @@ async fn main() -> Result<()> {
                         }
                     }
                     _ => {}
+                }
+                if !persist_ok {
+                    eprintln!("[hub] stopping receiver without ACK after persistence failure");
+                    break;
+                }
+                if let (Some(conversation), Some(cursor)) =
+                    (&received.conversation_id, relay_cursor)
+                    && let Err(error) =
+                        state
+                            .lock()
+                            .await
+                            .record_relay_cursor(&relay_server, conversation, cursor)
+                {
+                    eprintln!("[hub] could not persist relay resume position: {error}");
+                    break;
                 }
                 if received.kind != Kind::DeliveryAck
                     && let Err(e) = tx.acknowledge(&received).await
@@ -1232,9 +1122,10 @@ async fn main() -> Result<()> {
             Some(task_id.clone()),
         )?;
         publish_event(&tx, &hub_id, &key, event).await?;
-        let frame = gap::Frame::new(&hub_id, &agent, Kind::TaskSend, &task, &key)?
+        let frame = gap::Frame::draft(&hub_id, &agent, Kind::TaskSend, &task)
             .with_conversation(conversation_id.clone())
-            .with_task(task_id.clone());
+            .with_task(task_id.clone())
+            .seal(&key)?;
         let id = frame.id.clone();
         tx.send_frame(frame).await?;
         context.push_str(&format!("\nDelegated to {agent}: {}\n", decision.prompt));
@@ -1254,7 +1145,7 @@ async fn main() -> Result<()> {
                 context.push_str(&format!("Result: {shown}\n"));
                 let event = state.lock().await.append(
                     conversation_id.clone(),
-                    agent.clone(),
+                    hub_id.clone(),
                     ConversationEventKind::TaskResult,
                     result.clone(),
                     Some(task_id.clone()),
@@ -1283,20 +1174,19 @@ async fn publish_event(
     key: &gap::Key,
     event: ConversationEvent,
 ) -> Result<()> {
-    let frame = gap::Frame::new(
+    let frame = gap::Frame::draft(
         hub_id,
         "bus",
         Kind::ConversationEvent,
         &serde_json::to_value(&event)?,
-        key,
-    )?
+    )
     .with_conversation(event.conversation_id.clone())
     .as_event(event.event_id, event.sequence);
     let frame = match event.task_id {
         Some(task_id) => frame.with_task(task_id),
         None => frame,
     };
-    tx.send_frame(frame).await
+    tx.send_frame(frame.seal(key)?).await
 }
 
 async fn wait_for_task(
@@ -1484,7 +1374,12 @@ fn load_config() -> Result<Config> {
         });
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("no config at {}", path.display()))?;
-    Ok(toml::from_str(&text)?)
+    let config: Config =
+        toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid Hub configuration"))?;
+    for provider in &config.providers {
+        endpoint::provider_base(&provider.base_url, provider.allow_insecure_loopback)?;
+    }
+    Ok(config)
 }
 
 fn now_ms() -> u64 {

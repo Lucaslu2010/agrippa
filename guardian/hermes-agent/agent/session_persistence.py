@@ -4,6 +4,7 @@ trajectory export."""
 import hashlib
 
 import logging
+import os
 import re
 from contextlib import nullcontext
 
@@ -216,6 +217,15 @@ def _db_flush_write(agent, batch_rows: List[Dict[str, Any]], batch_msgs: List[Di
     """One transaction for the turn's new rows: on failure nothing lands and no markers are stamped."""
     if not batch_rows:
         return
+    if os.environ.get("GUARDIAN_HARNESS") == "1":
+        from guardian_harness.lifecycle import _lookup
+        if _lookup(agent) is not None:
+            try:
+                from guardian_harness.session_adapter import persist_runtime_identity
+                persist_runtime_identity(agent)
+            except Exception:
+                agent._incremental_persistence_failed = True
+                raise
     agent._session_db.append_messages_batch(
         session_id=agent.session_id, messages=batch_rows,
         compression_lock_holder=getattr(agent, "_active_compression_lock_holder", None),
@@ -223,6 +233,15 @@ def _db_flush_write(agent, batch_rows: List[Dict[str, Any]], batch_msgs: List[Di
         turn_lease_ttl_seconds=getattr(agent, "_active_session_turn_lease_ttl_seconds", 300.0) or 300.0,
     )
     sync_flushed_message_markers(batch_msgs, batch_rows)
+    if os.environ.get("GUARDIAN_HARNESS") == "1":
+        from guardian_harness.lifecycle import durable_boundary
+        try:
+            durable_boundary(agent)
+        except Exception:
+            # The rows are already committed. Do not execute another tool if their
+            # distributed checkpoint could not be published.
+            agent._incremental_persistence_failed = True
+            raise
 
 
 def _db_flush_adopt_compression_tip(agent) -> bool:

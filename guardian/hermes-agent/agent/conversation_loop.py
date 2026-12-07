@@ -10,6 +10,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field, fields
@@ -672,8 +673,24 @@ def _restore_or_build_system_prompt(agent, system_message, conversation_history)
                 agent.session_id, exc,
             )
 
-    if stored_prompt and _stored_prompt_matches_runtime(agent, stored_prompt):
-        if _bot_chat_prompt_stale(agent, stored_prompt):
+    guardian_tracked = False
+    if conversation_history and os.environ.get("GUARDIAN_HARNESS") == "1":
+        from guardian_harness.lifecycle import _lookup
+        guardian_tracked = _lookup(agent) is not None
+        if guardian_tracked:
+            from guardian_harness.session_adapter import export_session, validate_runtime
+            snapshot = export_session(agent._session_db.db_path, agent.session_id)
+            validate_runtime(snapshot, getattr(agent, "provider", ""), getattr(agent, "model", ""), getattr(agent, "base_url", ""))
+            if not stored_prompt or not _stored_prompt_matches_runtime(agent, stored_prompt, allow_cwd_change=True):
+                raise RuntimeError("Guardian frozen system prompt is incompatible with the current runtime")
+            saved = session_row.get("tool_names") if session_row else None
+            if saved is None:
+                raise RuntimeError("Guardian frozen tool list is unavailable")
+            if tuple(json.loads(saved)) != getattr(agent, "_guardian_frozen_tool_names", None):
+                raise RuntimeError("Guardian frozen tool list changed")
+
+    if stored_prompt and _stored_prompt_matches_runtime(agent, stored_prompt, allow_cwd_change=guardian_tracked):
+        if not guardian_tracked and _bot_chat_prompt_stale(agent, stored_prompt):
             logger.info(
                 "Bot Chat capability epoch changed for session %s; rebuilding system prompt to "
                 "adopt the new capability surface (one-time prefix-cache break).",
@@ -714,7 +731,7 @@ def _restore_or_build_system_prompt(agent, system_message, conversation_history)
         # only answer ``tool_error("desktop only")`` here does not read as a live capability.
         try:
             saved_tools = session_row.get("tool_names") if session_row else None
-            if saved_tools:
+            if saved_tools and not guardian_tracked:
                 from tools.mcp_tool_agent import agent_tool_names, restore_agent_tool_prefix
                 # Captured BEFORE the pin merges the previous surface's tools back in.
                 built_for_this_surface = agent_tool_names(agent) if announced_switch else []
@@ -786,7 +803,7 @@ def _restore_or_build_system_prompt(agent, system_message, conversation_history)
     )
 
 
-def _stored_prompt_matches_runtime(agent, prompt: str) -> bool:
+def _stored_prompt_matches_runtime(agent, prompt: str, *, allow_cwd_change: bool = False) -> bool:
     """Return False when the persisted runtime-identity lines are stale."""
 
     _identity, runtime_marker, runtime = split_runtime_boundary(prompt)
@@ -813,7 +830,7 @@ def _stored_prompt_matches_runtime(agent, prompt: str) -> bool:
     # Compare against resolve_agent_cwd() — the SAME resolver used to build the
     # prompt — so TERMINAL_CWD sessions are not falsely rejected.
     stored_cwd = host_info_value("Current working directory")
-    if stored_cwd and stored_cwd != str(resolve_agent_cwd()):
+    if not allow_cwd_change and stored_cwd and stored_cwd != str(resolve_agent_cwd()):
         return False
     # Platform is deliberately NOT an identity field: a surface switch does not invalidate the
     # stored bytes, it only makes their interface section out of date, and that is corrected by
@@ -1593,6 +1610,43 @@ def run_conversation(
     """
     from agent.turn_context import export_current_turn_boundary
 
+    original_input = user_message
+    if conversation_history and os.environ.get("GUARDIAN_HARNESS") == "1":
+        from guardian_harness.lifecycle import _lookup
+        binding = _lookup(agent)
+        if binding is not None:
+            from guardian_harness.session_adapter import export_session, validate_runtime
+            snapshot = export_session(agent._session_db.db_path, agent.session_id)
+            stored_prompt = snapshot["segments"][-1]["session"]["system_prompt"]
+            if stored_prompt and not _stored_prompt_matches_runtime(agent, stored_prompt):
+                if not _stored_prompt_matches_runtime(agent, stored_prompt, allow_cwd_change=True):
+                    raise RuntimeError("Guardian frozen system prompt is incompatible with the current runtime")
+                from pathlib import Path
+                service, logical = binding
+                current_cwd = Path(resolve_agent_cwd()).resolve()
+                if service is None or Path(service.records[logical]["cwd"]).resolve() != current_cwd:
+                    raise RuntimeError("Guardian restored workspace does not match the active working directory")
+                if not isinstance(user_message, str):
+                    raise RuntimeError("Guardian relocated workspace requires a text turn")
+                if persist_user_message is None:
+                    persist_user_message = user_message
+                user_message += ("\n\n[Guardian workspace relocation: the current restored workspace is "
+                                 + json.dumps(str(current_cwd))
+                                 + ". Earlier system context and messages may reference a previous device's paths; "
+                                   "use the current workspace instead.]")
+            identity = (getattr(agent, "provider", ""), getattr(agent, "model", ""), getattr(agent, "base_url", ""))
+            frozen_identity = getattr(agent, "_guardian_runtime_identity", None)
+            if frozen_identity is not None and frozen_identity != identity:
+                raise RuntimeError("Guardian snapshot runtime mismatch")
+            validate_runtime(snapshot, *identity)
+            agent._guardian_runtime_identity = identity
+            if getattr(agent, "_guardian_frozen_tool_names", None) is None:
+                tools = snapshot["segments"][-1]["session"]["tool_names"]
+                if tools is None:
+                    raise RuntimeError("Guardian frozen tool list is unavailable")
+                from tools.mcp_tool_agent import freeze_guardian_tools
+                freeze_guardian_tools(agent, json.loads(tools))
+
     result = _run_conversation_turn(
         agent,
         user_message,
@@ -1608,7 +1662,7 @@ def run_conversation(
         moa_config=moa_config,
         turn_author=turn_author,
     )
-    return export_current_turn_boundary(agent, result, user_message)
+    return export_current_turn_boundary(agent, result, original_input)
 
 
 __all__ = ["run_conversation"]

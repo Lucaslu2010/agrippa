@@ -37,7 +37,14 @@ def workspace_runtime(monkeypatch, tmp_path):
     monkeypatch.setattr("model_tools.get_tool_definitions", lambda *a, **k: [])
     monkeypatch.setattr("model_tools.check_toolset_requirements", lambda *a, **k: {})
     monkeypatch.setattr("agent.process_bootstrap.OpenAI", MagicMock())
-    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: {"memory": {"provider": "honcho"}})
+    # This synthetic route has no metadata endpoint. Give it an explicit window
+    # so initialization does not probe the network; keep blocked_connect below
+    # to catch any unexpected memory/provider access.
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: {
+        "memory": {"provider": "honcho"},
+        "model": {"default": "test-model", "base_url": "https://example.invalid/v1",
+                  "context_length": 256000},
+    })
     # Real Honcho initialization/routing, but tools-only lazy mode never creates peers.
     config = HonchoClientConfig(
         enabled=True, api_key="test-key", session_strategy="per-directory",

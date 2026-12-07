@@ -1087,6 +1087,168 @@
       }
     },
     {
+      "name": "guardian.configure",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/GuardianConfigureParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GuardianConfigureResult"
+        }
+      }
+    },
+    {
+      "name": "guardian.disconnect",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/GuardianEmptyParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GuardianDisconnectResult"
+        }
+      }
+    },
+    {
+      "name": "guardian.enroll",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/GuardianEnrollParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GuardianEnrollResult"
+        }
+      }
+    },
+    {
+      "name": "guardian.extensions.rescan",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/GuardianRescanParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GuardianRescanResult"
+        }
+      }
+    },
+    {
+      "name": "guardian.repair",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/GuardianRepairParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GuardianSessionResult"
+        }
+      }
+    },
+    {
+      "name": "guardian.session.create",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/GuardianCreateParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GuardianSessionResult"
+        }
+      }
+    },
+    {
+      "name": "guardian.sessions",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/GuardianEmptyParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GuardianSessionsResult"
+        }
+      }
+    },
+    {
+      "name": "guardian.status",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/GuardianEmptyParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GuardianStatusResult"
+        }
+      }
+    },
+    {
+      "name": "guardian.takeover",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/GuardianTakeoverParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GuardianSessionResult"
+        }
+      }
+    },
+    {
       "name": "handoff.fail",
       "summary": "Fail a not-yet-claimed handoff (client poll timeout); CAS against the watcher.",
       "params": [
@@ -12200,6 +12362,504 @@
           "cancelled"
         ],
         "title": "GroupsStopResult",
+        "type": "object"
+      },
+      "GuardianConfigureParams": {
+        "additionalProperties": false,
+        "properties": {
+          "account_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Account Id",
+            "type": "string"
+          },
+          "device_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Device Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "account_id",
+          "device_id"
+        ],
+        "title": "GuardianConfigureParams",
+        "type": "object"
+      },
+      "GuardianConfigureResult": {
+        "additionalProperties": false,
+        "properties": {
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "account_id": {
+            "title": "Account Id",
+            "type": "string"
+          },
+          "device_id": {
+            "title": "Device Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "account_id",
+          "device_id"
+        ],
+        "title": "GuardianConfigureResult",
+        "type": "object"
+      },
+      "GuardianCreateParams": {
+        "additionalProperties": false,
+        "properties": {
+          "logical_session_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Logical Session Id",
+            "type": "string"
+          },
+          "cwd": {
+            "title": "Cwd",
+            "type": "string"
+          },
+          "title": {
+            "default": "",
+            "title": "Title",
+            "type": "string"
+          },
+          "messages": {
+            "items": {},
+            "title": "Messages",
+            "type": "array"
+          },
+          "workspace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Workspace Id"
+          }
+        },
+        "required": [
+          "logical_session_id",
+          "cwd"
+        ],
+        "title": "GuardianCreateParams",
+        "type": "object"
+      },
+      "GuardianDisconnectResult": {
+        "additionalProperties": false,
+        "properties": {
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "GuardianDisconnectResult",
+        "type": "object"
+      },
+      "GuardianEmptyParams": {
+        "additionalProperties": false,
+        "properties": {},
+        "title": "GuardianEmptyParams",
+        "type": "object"
+      },
+      "GuardianEnrollParams": {
+        "additionalProperties": false,
+        "properties": {
+          "device_id": {
+            "title": "Device Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_id"
+        ],
+        "title": "GuardianEnrollParams",
+        "type": "object"
+      },
+      "GuardianEnrollResult": {
+        "additionalProperties": false,
+        "properties": {
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "device_id": {
+            "title": "Device Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "device_id"
+        ],
+        "title": "GuardianEnrollResult",
+        "type": "object"
+      },
+      "GuardianRepairParams": {
+        "additionalProperties": false,
+        "properties": {
+          "ticket_id": {
+            "title": "Ticket Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket_id"
+        ],
+        "title": "GuardianRepairParams",
+        "type": "object"
+      },
+      "GuardianRescanParams": {
+        "additionalProperties": false,
+        "description": "Screen the expected current candidate without deployment or live tool changes.",
+        "properties": {
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          },
+          "retry_incomplete": {
+            "default": false,
+            "description": "Retry an incomplete reviewer when local advisory input is valid; unchanged unavailable/stale input remains deduplicated.",
+            "title": "Retry Incomplete",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "title": "GuardianRescanParams",
+        "type": "object"
+      },
+      "GuardianRescanResult": {
+        "additionalProperties": false,
+        "properties": {
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          },
+          "active_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active Revision"
+          },
+          "status": {
+            "enum": [
+              "passed",
+              "blocked",
+              "incomplete"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "deduplicated": {
+            "title": "Deduplicated",
+            "type": "boolean"
+          },
+          "profile_id": {
+            "title": "Profile Id",
+            "type": "string"
+          },
+          "inventory_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Inventory Digest"
+          },
+          "advisory_status": {
+            "enum": [
+              "valid",
+              "stale",
+              "unavailable",
+              "not_required"
+            ],
+            "title": "Advisory Status",
+            "type": "string"
+          },
+          "advisory_timestamp": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Advisory Timestamp"
+          },
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/GuardianScanFinding"
+            },
+            "title": "Findings",
+            "type": "array"
+          },
+          "limitations": {
+            "title": "Limitations",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "active_revision",
+          "status",
+          "deduplicated",
+          "profile_id",
+          "inventory_digest",
+          "advisory_status",
+          "advisory_timestamp",
+          "findings",
+          "limitations"
+        ],
+        "title": "GuardianRescanResult",
+        "type": "object"
+      },
+      "GuardianScanFinding": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "maxLength": 64,
+            "title": "Code",
+            "type": "string"
+          },
+          "blocker": {
+            "title": "Blocker",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code",
+          "blocker"
+        ],
+        "title": "GuardianScanFinding",
+        "type": "object"
+      },
+      "GuardianSessionResult": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "logical_session_id": {
+            "title": "Logical Session Id",
+            "type": "string"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Revision"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Title"
+          }
+        },
+        "required": [
+          "session_id",
+          "logical_session_id",
+          "status"
+        ],
+        "title": "GuardianSessionResult",
+        "type": "object"
+      },
+      "GuardianSessionsResult": {
+        "additionalProperties": false,
+        "properties": {
+          "sessions": {
+            "items": {},
+            "title": "Sessions",
+            "type": "array"
+          }
+        },
+        "required": [
+          "sessions"
+        ],
+        "title": "GuardianSessionsResult",
+        "type": "object"
+      },
+      "GuardianStatusResult": {
+        "additionalProperties": false,
+        "properties": {
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "sessions": {
+            "items": {},
+            "title": "Sessions",
+            "type": "array"
+          },
+          "issues": {
+            "items": {},
+            "title": "Issues",
+            "type": "array"
+          },
+          "extensions": {
+            "title": "Extensions"
+          }
+        },
+        "required": [
+          "status",
+          "sessions",
+          "issues",
+          "extensions"
+        ],
+        "title": "GuardianStatusResult",
+        "type": "object"
+      },
+      "GuardianSyncRequestParams": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "account_id": {
+            "title": "Account Id",
+            "type": "string"
+          },
+          "device_id": {
+            "title": "Device Id",
+            "type": "string"
+          },
+          "operation": {
+            "title": "Operation",
+            "type": "string"
+          },
+          "payload": {
+            "title": "Payload"
+          }
+        },
+        "required": [
+          "session_id",
+          "account_id",
+          "device_id",
+          "operation",
+          "payload"
+        ],
+        "title": "GuardianSyncRequestParams",
+        "type": "object"
+      },
+      "GuardianSyncRequestResult": {
+        "additionalProperties": false,
+        "properties": {
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "result": {
+            "default": null,
+            "title": "Result"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "GuardianSyncRequestResult",
+        "type": "object"
+      },
+      "GuardianTakeoverParams": {
+        "additionalProperties": false,
+        "properties": {
+          "logical_session_id": {
+            "title": "Logical Session Id",
+            "type": "string"
+          },
+          "cwd": {
+            "title": "Cwd",
+            "type": "string"
+          }
+        },
+        "required": [
+          "logical_session_id",
+          "cwd"
+        ],
+        "title": "GuardianTakeoverParams",
+        "type": "object"
+      },
+      "GuardianUpdatePayload": {
+        "additionalProperties": false,
+        "properties": {
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "sessions": {
+            "items": {},
+            "title": "Sessions",
+            "type": "array"
+          },
+          "issues": {
+            "items": {},
+            "title": "Issues",
+            "type": "array"
+          },
+          "extensions": {
+            "title": "Extensions"
+          }
+        },
+        "required": [
+          "status",
+          "sessions",
+          "issues",
+          "extensions"
+        ],
+        "title": "GuardianUpdatePayload",
         "type": "object"
       },
       "HandoffFailParams": {
@@ -33515,6 +34175,24 @@
       }
     },
     {
+      "name": "guardian.sync",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/GuardianSyncRequestParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GuardianSyncRequestResult"
+        }
+      }
+    },
+    {
       "name": "preview.act",
       "summary": "Click / type / scroll / annotate inside the in-app browser preview.",
       "params": [
@@ -33848,6 +34526,18 @@
           "name": "payload",
           "schema": {
             "$ref": "#/components/schemas/GatewayReadyPayload"
+          }
+        }
+      ]
+    },
+    {
+      "name": "guardian.update",
+      "summary": "",
+      "params": [
+        {
+          "name": "payload",
+          "schema": {
+            "$ref": "#/components/schemas/GuardianUpdatePayload"
           }
         }
       ]

@@ -8,7 +8,11 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-tokio-tungstenite.workspace = true
+# Standalone GAP must support certificate-validated WSS without feature unification.
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+url = "2.5.9"
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+libc = "0.2"
 futures-util.workspace = true
 aes-gcm.workspace = true
 pbkdf2.workspace = true

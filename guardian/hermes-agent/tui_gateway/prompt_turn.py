@@ -902,6 +902,13 @@ def _run_prompt_submit(
             goal_followup = _goal_followup_after_turn(sid, session, st.result, status, raw)
             if status == "complete":
                 _after_complete_turn(sid, session, st, raw)
+            if os.environ.get("GUARDIAN_HARNESS") == "1":
+                from guardian_harness.lifecycle import durable_boundary
+                try:
+                    durable_boundary(st.agent)
+                except Exception:
+                    st.agent._incremental_persistence_failed = True
+                    raise
             # Goal judge + loop tick evaluation mutate persisted state AFTER message.complete: publish the
             # structured control snapshot now so the Desktop card never paints the pre-judge turn count.
             _publish_session_control_snapshot(sid, session, only_if_present=True)
@@ -940,7 +947,9 @@ def _run_prompt_submit(
                     session.pop("_hosted_room_task", None)
             session.pop("_auto_continue_scheduled", None)
             _emit_settled_session_info(sid, session, st.agent)
-        _run_post_turn_followups(rid, sid, session, st.result, goal_followup)
+        if not (os.environ.get("GUARDIAN_HARNESS") == "1" and
+                getattr(st.agent, "_incremental_persistence_failed", False)):
+            _run_post_turn_followups(rid, sid, session, st.result, goal_followup)
     run_thread = threading.Thread(target=run, daemon=True)
     # The handle is resolved BEFORE _sessions_lock: a profile session opens its own SessionDB through the
     # state registry, and _sessions_lock gates every create/close/prompt on this backend.

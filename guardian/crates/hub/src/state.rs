@@ -10,7 +10,7 @@ use gap::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -84,7 +84,7 @@ pub struct SideTaskRecord {
     pub updated_at_ms: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct StoredState {
     #[serde(default)]
     device_id: DeviceId,
@@ -98,6 +98,10 @@ struct StoredState {
     side_tasks: BTreeMap<String, SideTaskRecord>,
     #[serde(default)]
     seen_event_ids: HashSet<String>,
+    /// Untrusted transport resume positions, scoped to relay and conversation.
+    /// Never use these values for event ordering or execution identity.
+    #[serde(default)]
+    relay_cursors: BTreeMap<String, BTreeMap<String, u64>>,
 }
 
 pub struct HubState {
@@ -108,7 +112,8 @@ pub struct HubState {
 impl HubState {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
-        let existed = path.exists();
+        gap::check_private_parent(&path)?;
+        let existed = gap::ensure_private_file(&path)?;
         let inner = if existed {
             let bytes = std::fs::read(&path)
                 .with_context(|| format!("read hub state {}", path.display()))?;
@@ -221,9 +226,11 @@ impl HubState {
     /// event arriving late is inserted into its proper position rather than
     /// relying on WebSocket arrival order.
     pub fn apply(&mut self, event: ConversationEvent) -> Result<bool> {
-        if !self.inner.seen_event_ids.insert(event.event_id.0.clone()) {
+        if self.inner.seen_event_ids.contains(&event.event_id.0) {
             return Ok(false);
         }
+        let previous = self.inner.clone();
+        self.inner.seen_event_ids.insert(event.event_id.0.clone());
         let record = self
             .inner
             .conversations
@@ -240,14 +247,16 @@ impl HubState {
             .events
             .sort_by_key(|item| (item.sequence, item.timestamp_ms, item.event_id.0.clone()));
         self.apply_task_projection(&event);
-        self.flush()?;
+        if let Err(error) = self.flush() {
+            self.inner = previous;
+            return Err(error);
+        }
         Ok(true)
     }
 
-    /// Projects a replayed GAP task frame into the same user-visible stream.
-    /// Frame ids are the idempotency identity for transport events, while the
-    /// relay-supplied per-conversation sequence makes reconnect ordering
-    /// deterministic without exposing the sealed payload.
+    /// Projects a replayed task frame once using its authenticated frame ID.
+    /// Sequence is authenticated sender order; absent/zero sequence receives a
+    /// local projection position, never the relay delivery cursor.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_task_frame(
         &mut self,
@@ -259,6 +268,14 @@ impl HubState {
         kind: ConversationEventKind,
         content: Value,
     ) -> Result<bool> {
+        let sequence = if sequence == 0 {
+            self.conversation(&conversation_id)
+                .map(|c| c.next_sequence)
+                .unwrap_or(0)
+                .saturating_add(1)
+        } else {
+            sequence
+        };
         self.apply(ConversationEvent {
             event_id: TaskEventId(frame_id),
             conversation_id,
@@ -483,10 +500,43 @@ impl HubState {
         Ok(owned)
     }
 
-    pub fn cursor(&self, conversation_id: &ConversationId) -> u64 {
-        self.conversation(conversation_id)
-            .map(|record| record.next_sequence)
+    pub fn relay_cursor(&self, relay: &str, conversation_id: &ConversationId) -> u64 {
+        self.inner
+            .relay_cursors
+            .get(relay)
+            .and_then(|c| c.get(&conversation_id.0))
+            .copied()
             .unwrap_or(0)
+    }
+
+    pub fn record_relay_cursor(
+        &mut self,
+        relay: &str,
+        conversation_id: &ConversationId,
+        cursor: u64,
+    ) -> Result<()> {
+        let position = self
+            .inner
+            .relay_cursors
+            .entry(relay.to_owned())
+            .or_default()
+            .entry(conversation_id.0.clone())
+            .or_default();
+        let previous = *position;
+        if cursor > previous {
+            *position = cursor;
+            if let Err(error) = self.flush() {
+                *self
+                    .inner
+                    .relay_cursors
+                    .get_mut(relay)
+                    .unwrap()
+                    .get_mut(&conversation_id.0)
+                    .unwrap() = previous;
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     fn apply_task_projection(&mut self, event: &ConversationEvent) {
@@ -574,13 +624,7 @@ impl HubState {
     }
 
     fn flush(&self) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = temporary_path(&self.path);
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&self.inner)?)?;
-        std::fs::rename(&tmp, &self.path)?;
-        Ok(())
+        gap::write_private_atomic(&self.path, &serde_json::to_vec_pretty(&self.inner)?)
     }
 }
 
@@ -599,20 +643,21 @@ fn bounded_context(record: &ConversationRecord) -> String {
     for event in record.events.iter().rev().take(MAX_EVENTS).rev() {
         text.push_str(&format!("\n{}: {}", event.source, event.content));
     }
-    text.truncate(MAX_BYTES);
+    let mut end = MAX_BYTES.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
     text
-}
-fn temporary_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.tmp", std::process::id()));
-    path.with_file_name(name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     fn path() -> PathBuf {
-        std::env::temp_dir().join(format!("guardian-hub-state-{}.json", uuid::Uuid::new_v4()))
+        let dir = std::env::temp_dir().join(format!("guardian-hub-state-{}", uuid::Uuid::new_v4()));
+        gap::ensure_private_dir(&dir).unwrap();
+        dir.join("state.json")
     }
     #[test]
     fn replay_is_deduplicated_and_ordered_after_restart() {
@@ -723,6 +768,27 @@ mod tests {
             state.side_task(&side.side_task_id).unwrap().messages.len(),
             1
         );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn bounded_context_handles_multibyte_utf8_without_panicking() {
+        let path = path();
+        let conversation = ConversationId::new();
+        let mut state = HubState::open(&path).unwrap();
+        let long_cjk = "中文测试内容".repeat(4000);
+        state
+            .append(
+                conversation.clone(),
+                "user",
+                ConversationEventKind::Message,
+                json!({"text": long_cjk}),
+                None,
+            )
+            .unwrap();
+        let ctx = bounded_context(state.conversation(&conversation).unwrap());
+        assert!(ctx.len() <= 8 * 1024);
+        assert!(ctx.contains("中文"));
         let _ = std::fs::remove_file(path);
     }
 
@@ -847,5 +913,41 @@ mod tests {
             TaskState::Cancelled
         );
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn relay_cursors_are_not_event_order_and_are_scoped_to_each_server() {
+        let path = path();
+        let mut state = HubState::open(&path).unwrap();
+        let conversation = ConversationId::new();
+        state.ensure_conversation(conversation.clone()).unwrap();
+        state
+            .record_relay_cursor("relay-a", &conversation, 1_000_000)
+            .unwrap();
+        assert_eq!(state.relay_cursor("relay-a", &conversation), 1_000_000);
+        assert_eq!(state.relay_cursor("relay-b", &conversation), 0);
+        assert_eq!(state.conversation(&conversation).unwrap().next_sequence, 0);
+        state
+            .apply_task_frame(
+                "authenticated-frame-id".into(),
+                conversation.clone(),
+                Some(TaskId::new()),
+                0,
+                "agent".into(),
+                ConversationEventKind::TaskProgress,
+                json!({"progress":"ok"}),
+            )
+            .unwrap();
+        assert_eq!(
+            state.conversation(&conversation).unwrap().events[0].sequence,
+            1
+        );
+        let reopened = HubState::open(&path).unwrap();
+        assert_eq!(reopened.relay_cursor("relay-a", &conversation), 1_000_000);
+        assert_eq!(
+            reopened.conversation(&conversation).unwrap().events[0].sequence,
+            1
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
