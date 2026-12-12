@@ -67,6 +67,25 @@ struct HermesGatewayEventTests {
         require(deltas.count == 1 && deltas[0].0 == "local-chat" && deltas[0].1 == "hello", "message delta routing changed")
         require(completions.count == 1 && completions[0].0 == "local-chat" && completions[0].1 == "hello", "message completion buffering changed")
         require(tools == ["tool.start"] && updates.count == 2, "tool routing changed or emitted a metadata update")
+        var managed: [[String: Any]] = [], cancelled: [(String, String)] = [], failures = 0
+        gateway.onManagedComplete = { metadata, text in
+            require(text == "Canonical final", "Managed text changed")
+            managed.append(metadata)
+        }
+        gateway.onRequestCancelled = { cancelled.append(($0, $1)) }
+        gateway.onFailure = { _, _ in failures += 1 }
+        let metadata: [String: Any] = ["operation_id": "managed-op", "conversation_id": "local-chat", "purpose": "normal", "anchor_id": "opaque-anchor"]
+        gateway.handle(["method": "event", "params": ["type": "message.complete", "session_id": "runtime-chat", "payload": ["status": "complete", "text": "Canonical final", "agrippa": metadata]]])
+        require(managed.count == 1 && completions.count == 1 && managed[0]["anchor_id"] as? String == "opaque-anchor", "Managed metadata was discarded or routed through legacy completion")
+        for status in ["error", "interrupted", "failed"] {
+            gateway.handle(["method": "event", "params": ["type": "message.complete", "session_id": "runtime-chat", "payload": ["status": status, "text": "Not successful", "agrippa": metadata]]])
+        }
+        require(managed.count == 1 && failures == 3, "Managed error/cancel created a successful completion")
+        gateway.handle(["method": "approval", "id": "request-a", "params": ["session_id": "runtime-chat", "command": "synthetic"]])
+        gateway.handle(["method": "event", "params": ["type": "request.cancel", "session_id": "wrong-runtime", "payload": ["id": "request-a"]]])
+        require(cancelled.isEmpty, "Wrong conversation cancelled an approval")
+        gateway.handle(["method": "event", "params": ["type": "request.cancel", "session_id": "runtime-chat", "payload": ["id": "request-a"]]])
+        require(cancelled.count == 1 && cancelled[0].0 == "local-chat" && cancelled[0].1 == "request-a", "Request cancellation lost exact conversation/RPC identity")
 
         gateway.setAccount("synthetic-b", device: "device-b")
         drain(gateway)
@@ -76,6 +95,18 @@ struct HermesGatewayEventTests {
         drain(gateway)
         gateway.handle(frame)
         require(updates.count == 3, "notification was accepted after sign-out")
+        require(AgrippaRuntimeContract.arguments.first == "runtime" && AgrippaRuntimeContract.arguments.contains("--parent-pid"), "Native launch used legacy serve")
+        require(AgrippaRuntimeContract.readyPort("AGRIPPA_RUNTIME_READY version=1 port=12345\n") == 12345, "New runtime readiness rejected")
+        for line in ["GUARDIAN_HARNESS_READY port=12345", "AGRIPPA_RUNTIME_READY version=2 port=12345", "AGRIPPA_RUNTIME_READY version=1 port=0", "AGRIPPA_RUNTIME_READY version=1 port=65536", "log AGRIPPA_RUNTIME_READY version=1 port=12345"] {
+            require(AgrippaRuntimeContract.readyPort(line) == nil, "Incompatible readiness accepted")
+        }
+        let manifest: [String: Any] = ["product": "agrippa", "api_version": 1, "rpc_protocol": "tui-jsonrpc", "websocket_path": "/api/ws"]
+        require(AgrippaRuntimeContract.accepts(try JSONSerialization.data(withJSONObject: manifest)), "Current runtime API rejected")
+        for (key, value) in [("product", "hermes" as Any), ("api_version", 2 as Any), ("api_version", true as Any), ("websocket_path", "/other" as Any)] {
+            var bad = manifest; bad[key] = value
+            require(!AgrippaRuntimeContract.accepts(try JSONSerialization.data(withJSONObject: bad)), "Incompatible runtime API accepted")
+        }
+        print("Agrippa runtime handshake: native launch, readiness and manifest compatibility passed")
         print("Guardian event dispatcher: wrapped/direct updates, account binding, malformed input and chat routing passed")
     }
 }

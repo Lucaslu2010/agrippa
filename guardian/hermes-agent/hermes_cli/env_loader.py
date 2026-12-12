@@ -352,7 +352,10 @@ def load_hermes_dotenv(
 
     loaded: list[Path] = []
     user_env = home_path / ".env"
-    project_env_path = Path(project_env) if project_env else None
+    # Native bundles have one explicit account home. A checkout/development
+    # fallback must not hydrate unrelated credentials on any later core reload.
+    project_env_path = (Path(project_env) if project_env and os.environ.get("GUARDIAN_HARNESS") != "1"
+                        else None)
 
     if user_env.exists():  # normalize formatting / strip NULs before parsing
         _sanitize_env_file_if_needed(user_env)

@@ -41,6 +41,8 @@ def _secret_file(path, data):
     name = parts[-1]
     if any(p in {".git", ".ssh", ".aws", ".gnupg", "credentials", "secrets", "node_modules", "__pycache__"} for p in parts):
         return True
+    if 'credentialvault' in parts or name.startswith(('credentials.v1.enc', '.credentials.v1.enc', '.vault-')):
+        return True
     if name.startswith(".env") or name in {"id_rsa", "id_ed25519", "credentials.json", "auth.json"} or name.endswith((".pem", ".key", ".p12", ".pfx")):
         return True
     return bool(re.search(rb'-----BEGIN (?:[A-Z ]*PRIVATE KEY|OPENSSH PRIVATE KEY)-----|(?:sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})', data))

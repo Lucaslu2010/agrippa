@@ -21,6 +21,7 @@ import time
 import webbrowser  # noqa: F401  (tests patch auth_mod.webbrowser.open; same module object)
 
 from contextlib import ExitStack, contextmanager
+from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial
 from datetime import datetime, timezone
@@ -467,6 +468,30 @@ def _nonempty_str(value: Any) -> bool:
 
 # ── Auth Store — persistence layer for ~/.hermes/auth.json ──────────────────────────────────────────
 
+@dataclass
+class _MemoryAuthStore:
+    # Guardian's native vault owns persistence; never materialize its runtime copy on disk.
+    on_save: Callable[[Dict[str, Any]], None]
+    data: Dict[str, Any] = field(default_factory=dict)
+    lock: Any = field(default_factory=threading.RLock)
+
+
+_memory_auth_stores: Dict[str, _MemoryAuthStore] = {}
+
+
+def _enable_memory_auth_store(home: Path, on_save: Callable[[Dict[str, Any]], None]) -> None:
+    """Explicit process/home opt-in for Guardian bootstrap, not an environment setting."""
+    key = hermes_home_key(home)
+    if key in _memory_auth_stores:
+        raise RuntimeError("Memory auth store is already bound for this home")
+    _memory_auth_stores[key] = _MemoryAuthStore(on_save=on_save)
+
+
+def _memory_auth_store(auth_file: Optional[Path] = None) -> Optional[_MemoryAuthStore]:
+    home = auth_file.parent if auth_file is not None else get_hermes_home()
+    return _memory_auth_stores.get(hermes_home_key(home))
+
+
 def _auth_file_path() -> Path:
     path = get_hermes_home() / "auth.json"
     # Seat belt: under pytest, refuse to touch the real user's auth store (tests that forgot to
@@ -484,12 +509,17 @@ def _global_auth_file_path() -> Optional[Path]:
     """Global-root auth.json in profile mode; None when profile and global root are the same dir.
 
     Read-only fallback path, so no pytest seat belt here (it lives on ``_auth_file_path()``)."""
+    if _memory_auth_store() is not None:
+        return None
     try:
         from hermes_constants import get_default_hermes_root
         global_root = get_default_hermes_root()
     except Exception:
         return None
-    return None if _same_path(get_hermes_home(), global_root) else global_root / "auth.json"
+    # Memory-only grants are private to their owning home, never a profile fallback.
+    global_path = global_root / "auth.json"
+    return None if (_same_path(get_hermes_home(), global_root)
+                    or _memory_auth_store(global_path) is not None) else global_path
 
 
 def _load_global_auth_store() -> Dict[str, Any]:
@@ -637,6 +667,11 @@ def _auth_store_lock(
     reentrancy tracker and kernel lock. Lock ordering invariant: ``_auth_store_lock`` FIRST (outer),
     ``_nous_shared_store_lock`` SECOND (inner), else deadlock against a concurrent shared import."""
     auth_path = target_path if target_path is not None else _auth_file_path()
+    memory = _memory_auth_store(auth_path)
+    if memory is not None:
+        with memory.lock:
+            yield
+        return
     with _file_lock(
         auth_path.with_suffix(".lock"), _auth_lock_holder_for(auth_path), timeout_seconds,
         "Timed out waiting for auth store lock"):
@@ -649,6 +684,10 @@ def _empty_auth_store() -> Dict[str, Any]:
 
 def _load_auth_store(auth_file: Optional[Path] = None) -> Dict[str, Any]:
     auth_file = auth_file or _auth_file_path()
+    memory = _memory_auth_store(auth_file)
+    if memory is not None:
+        with memory.lock:
+            return deepcopy(memory.data) if memory.data else _empty_auth_store()
     if not auth_file.exists():
         return _empty_auth_store()
     try:
@@ -710,6 +749,13 @@ def _save_auth_store(auth_store: Dict[str, Any], target_path: Optional[Path] = N
     auth_file = target_path if target_path is not None else _auth_file_path()
     auth_store["version"] = AUTH_STORE_VERSION
     auth_store["updated_at"] = datetime.now(timezone.utc).isoformat()
+    memory = _memory_auth_store(auth_file)
+    if memory is not None:
+        with memory.lock:
+            snapshot = deepcopy(auth_store)
+            memory.on_save(deepcopy(snapshot))
+            memory.data = snapshot
+        return auth_file
     _save_private_json(auth_file, auth_store, fsync_dir=True)
     if target_path is not None:
         # A write-through to the global root must not be masked by the mtime memo: on coarse-mtime

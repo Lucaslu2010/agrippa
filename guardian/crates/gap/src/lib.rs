@@ -129,6 +129,15 @@ pub struct WorkspaceChunk {
     pub data_base64: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceApplyReceipt {
+    pub workspace_id: WorkspaceId,
+    pub path: String,
+    pub total_size: u64,
+    pub content_sha256: String,
+    pub committed: bool,
+}
+
 /// Metadata for a non-conversational task output. Content is transferred via
 /// the workspace/object layer; this record is safe to keep in durable task
 /// state and lets any client present logs, screenshots, patches, or reports.

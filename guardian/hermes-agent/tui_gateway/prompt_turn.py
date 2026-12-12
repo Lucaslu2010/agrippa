@@ -880,9 +880,10 @@ def _run_prompt_submit(
         st = _TurnRun(
             session["agent"], session.pop("one_turn_model_restore", None), terminal_callback,
             receipt_committed=terminal_callback is None)
-        st.marker_key = _record_turn_marker(session, text, auto_continue=terminal_callback is None)
         goal_followup = None
         try:
+            st.marker_key = _record_turn_marker(session, text, auto_continue=(
+                terminal_callback is None and not session.get('_agrippa_conversation')))
             prepared = _prepare_turn_input(sid, session, st, text, images)
             if prepared is None:
                 if st.terminal_callback is not None and not st.receipt_attempted:
@@ -898,6 +899,16 @@ def _run_prompt_submit(
             status_note = _absorb_turn_result(
                 sid, session, st, text, display_kind, display_metadata)
             payload, raw, status = _complete_turn_payload(session, st, status_note, cols)
+            if session.get('_agrippa_conversation'):
+                # Guardian: persist the operation result and optional canonical
+                # anchor before the native renderer can advertise completion.
+                from guardian_harness.lifecycle import durable_boundary
+                durable_boundary(st.agent)
+                from guardian_harness.conversations import completed
+                from tui_gateway import server as agrippa_server
+                metadata = completed(agrippa_server, session, status, raw, payload.get('warning'))
+                if metadata is not None:
+                    payload['agrippa'] = metadata
             _emit("message.complete", sid, payload)
             goal_followup = _goal_followup_after_turn(sid, session, st.result, status, raw)
             if status == "complete":
@@ -915,6 +926,16 @@ def _run_prompt_submit(
         except Exception as e:
             _recover_turn_exception(sid, session, st, e)
         finally:
+            if session.get('_agrippa_operation'):
+                # Build errors, cancellation and early terminal paths must settle
+                # the admitted intent too. Never use this backstop to replay it.
+                from guardian_harness.conversations import completed
+                from tui_gateway import server as agrippa_server
+                try:
+                    completed(agrippa_server, session, 'error', '')
+                except Exception:
+                    st.agent._incremental_persistence_failed = True
+                    logger.error('Agrippa operation receipt requires reconciliation')
             _finish_turn(sid, session, st)
             _current_runtime_session_record.reset(runtime_session_token)
             reset_transport(transport_token)

@@ -21,7 +21,7 @@ rand.workspace = true
 # mingw C toolchain to cross-compile for Windows; Schannel and Secure Transport
 # are already there.
 [target.'cfg(not(target_os = "windows"))'.dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls", "socks"] }

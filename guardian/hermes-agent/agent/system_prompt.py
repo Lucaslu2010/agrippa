@@ -518,6 +518,12 @@ def _identity_parts(agent: Any, ctx_len: Optional[int]) -> Tuple[List[str], bool
     Returns ``(parts, soul_loaded)``."""
     wants_soul = agent.load_soul_identity or not agent.skip_context_files
     _soul_content = _pb.load_soul_md(ctx_len, home_override=_agent_home(agent)) if wants_soul else None
+    if os.environ.get('GUARDIAN_HARNESS') == '1':
+        from guardian_harness.persona import DEFAULT_IDENTITY, default_soul
+        # In-memory fallback also covers a read-only/symlinked stock SOUL. Never
+        # touch custom text, and never rewrite an already cached/restored prompt.
+        content = default_soul(_soul_content) or _soul_content or DEFAULT_IDENTITY
+        return [content], bool(_soul_content)
     return ([_soul_content], True) if _soul_content else ([DEFAULT_AGENT_IDENTITY], False)
 
 
@@ -653,6 +659,9 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     # in the rendered index (pure string check — inherits the index's stability).
     if "skill_view" in (agent.valid_tool_names or set()) and "- hermes-agent:" in skills_prompt:
         stable_parts[_help_guidance_slot] = HERMES_AGENT_HELP_GUIDANCE
+    if os.environ.get('GUARDIAN_HARNESS') == '1':
+        from guardian_harness.persona import HELP_GUIDANCE
+        stable_parts[_help_guidance_slot] = HELP_GUIDANCE
     stable_parts.extend(_alibaba_identity_part(agent))
     # Pinned skills are per-agent constants (resolved once), so they live in the stable prefix.
     stable_parts.extend(_auto_load_parts(agent))

@@ -1397,6 +1397,7 @@ export interface GuardianSessionResult {
   revision?: string | null
   status: string
   title?: string | null
+  parent_conversation_id?: string | null
 }
 export interface GuardianSessionsResult {
   sessions: unknown[]
@@ -1441,6 +1442,64 @@ export interface GuardianEnrollParams {
 export interface GuardianEnrollResult {
   status: string
   device_id: string
+}
+export interface OpenParams {
+  conversation_id: string
+  title?: string
+  cwd?: string | null
+  require_existing?: boolean
+  messages?: tui_gateway_contracts_agrippa_SeedMessage[]
+}
+export interface tui_gateway_contracts_agrippa_SeedMessage {
+  role: 'user' | 'assistant' | 'system'
+  content: string
+}
+export interface OpenResult {
+  conversation_id: string
+  session_id: string
+  stored_session_id: string
+  status: 'ready'
+  parent_conversation_id?: string | null
+}
+export interface HatchParams {
+  operation_id: string
+  parent_conversation_id: string
+  anchor_id: string
+  child_conversation_id: string
+  title?: string
+}
+export interface OperationResult {
+  operation_id: string
+  kind: 'hatch' | 'submit' | 'summary.attach'
+  conversation_id: string
+  status: 'complete' | 'running' | 'unknown' | 'failed' | 'not_found' | 'cancel_requested'
+  text?: string | null
+  anchor_id?: string | null
+  purpose?: 'normal' | 'summary' | null
+  error?: string | null
+}
+export interface OperationParams {
+  operation_id: string
+}
+export interface SubmitParams {
+  operation_id: string
+  conversation_id: string
+  text: string
+  purpose?: 'normal' | 'summary'
+}
+export interface CancelParams {
+  operation_id: string
+  conversation_id: string
+}
+export interface SummaryAttachParams {
+  operation_id: string
+  parent_conversation_id: string
+  child_conversation_id: string
+  summary_operation_id: string
+}
+export interface SyncParams {
+  conversation_id: string
+  workspace_id?: string | null
 }
 export type PingParams = Record<string, never>
 export interface PingResult {
@@ -2514,7 +2573,7 @@ export interface SessionCreateParams {
   cols?: number | null
   source?: string | null
   cwd?: string | null
-  messages?: SeedMessage[] | null
+  messages?: tui_gateway_contracts_sessions_SeedMessage[] | null
   parent_session_id?: string | null
   title?: string | null
   model?: string | null
@@ -2527,7 +2586,7 @@ export interface SessionCreateParams {
   follow_profile_config?: boolean
 }
 /** One create-time transcript row (``session_history._coerce_seed_history``); ``text`` is the legacy alias of ``content``; only ``display_kind: "hidden"`` is accepted from the wire. Clients forward stored rows verbatim (``_row_id``, ``timestamp``, …) and the coercer drops what it does not use, so the row stays open. */
-export interface SeedMessage {
+export interface tui_gateway_contracts_sessions_SeedMessage {
   role: string
   content?: string | null
   text?: string | null
@@ -3961,6 +4020,7 @@ export interface MessageCompletePayload {
   recoverable?: boolean | null
   error_surface?: ErrorSurface | null
   partial?: boolean | null
+  agrippa?: AgrippaCompletion | null
 }
 /** ``prompt_turn._result_status``. */
 export type TurnStatus = 'complete' | 'error' | 'interrupted'
@@ -3982,6 +4042,12 @@ export interface ErrorSurface {
   provider?: string | null
   model?: string | null
   [key: string]: unknown
+}
+export interface AgrippaCompletion {
+  operation_id: string
+  conversation_id: string
+  purpose: 'normal' | 'summary'
+  anchor_id?: string | null
 }
 /** ``server._status_update`` and the direct emitters (goal / loop / heartbeat / process). */
 export interface StatusUpdatePayload {
@@ -4264,6 +4330,13 @@ export interface GuardianUpdatePayload {
 export interface RpcMethods {
   /** Registry-wide background process summary for ``/agents``. */
   'agents.list': { params: AgentsListParams; result: AgentsListResult }
+  'agrippa.conversation.cancel': { params: CancelParams; result: OperationResult }
+  'agrippa.conversation.hatch': { params: HatchParams; result: OperationResult }
+  'agrippa.conversation.open': { params: OpenParams; result: OpenResult }
+  'agrippa.conversation.operation': { params: OperationParams; result: OperationResult }
+  'agrippa.conversation.submit': { params: SubmitParams; result: OperationResult }
+  'agrippa.conversation.summary.attach': { params: SummaryAttachParams; result: OperationResult }
+  'agrippa.conversation.sync': { params: SyncParams; result: GuardianSessionResult }
   /** Replay the approvals still waiting on this session (reconnect / polling). */
   'approval.pending': { params: ApprovalPendingParams; result: ApprovalPendingResult }
   /** Tell the backend the card is on screen, so its timeout clock starts. */
@@ -4709,6 +4782,13 @@ export interface RpcMethods {
 export type RpcMethod = keyof RpcMethods
 export const RPC_METHODS = [
   'agents.list',
+  'agrippa.conversation.cancel',
+  'agrippa.conversation.hatch',
+  'agrippa.conversation.open',
+  'agrippa.conversation.operation',
+  'agrippa.conversation.submit',
+  'agrippa.conversation.summary.attach',
+  'agrippa.conversation.sync',
   'approval.pending',
   'approval.received',
   'approval.respond',

@@ -73,6 +73,9 @@ struct GuardianModeTests {
                 case "guardian.configure": finish(params)
                 case "guardian.disconnect": finish([:])
                 case "session.create": if !self.holdCreate { finish(["session_id": "runtime-" + String(self.requests.count)]) }
+                case "agrippa.conversation.open":
+                    if !self.holdCreate { finish(["conversation_id": params["conversation_id"]!, "session_id": "runtime-" + String(self.requests.count), "stored_session_id": "stored-fixture", "status": "ready"]) }
+                case "agrippa.conversation.submit": finish(["conversation_id": params["conversation_id"]!, "operation_id": params["operation_id"]!, "status": "running"])
                 case "prompt.submit": finish([:])
                 case "guardian.status": if !self.holdStatus { finish(["status": "connected", "sessions": [], "issues": [], "extensions": [:]]) }
                 default: finish(["error": "unsupported synthetic request"])
@@ -119,7 +122,12 @@ struct GuardianModeTests {
             wait("login identity") { !self.pending && self.owner.hasSuffix("|" + account) }
         }
         func finishTurn(_ local: String) {
-            runtime.gateway.enqueueFrameForTesting(event("message.complete", local, ["text": "synthetic response"]))
+            var payload: [String: Any] = ["text": "synthetic response"]
+            if let op = app.stateForTesting.conversationIntents.last(where: { $0.conversationID == local && $0.kind == .submit && $0.unresolved }) {
+                payload["status"] = "complete"
+                payload["agrippa"] = ["operation_id": op.id, "conversation_id": local, "purpose": op.purpose ?? "normal", "anchor_id": "fixture-anchor-" + op.id]
+            }
+            runtime.gateway.enqueueFrameForTesting(event("message.complete", local, payload))
             wait("turn finished") { self.app.stateForTesting.runtimeStatuses[local]?.active == false }
         }
     }
@@ -215,17 +223,71 @@ struct GuardianModeTests {
         require(missing.app.stateForTesting.runtimeStatuses[task]?.active == false && missing.reason == nil, "Missing-model retry remained busy")
     }
 
+    static func sideTaskContextInheritance() throws {
+        var disk = DesktopStore.defaultValue
+        let parent = disk.selectedSessionID
+        let parentIndex = disk.sessions.firstIndex(where: { $0.id == parent })!
+        let subject = "The selected subject is a private local rewriting model."
+        let unrelated = "UNRELATED-HERMES-CONVERSATION"
+        disk.sessions[parentIndex].messages = [
+            ChatMessage(role: "user", text: "Read the rewriting app site."),
+            ChatMessage(role: "assistant", text: subject),
+        ]
+        disk.sessions.append(Session(id: "unrelated", title: "Other conversation", pinned: false, archived: false,
+                                     messages: [ChatMessage(role: "assistant", text: unrelated)]))
+        let f = Fixture(model: true, store: disk)
+        f.action("task.start", ["title": "How is it trained?", "sessionID": parent])
+        let side = f.app.stateForTesting.sideTasks[0].id
+        wait("inherited side prompt") { f.runtime.requests.contains(where: { $0.0 == "prompt.submit" }) }
+        let create = f.runtime.requests.first(where: { $0.0 == "session.create" })!.1
+        let seed = create["messages"] as! [[String: String]]
+        let context = seed.map { $0["content"]! }.joined(separator: "\n")
+        require(create["source"] as? String == "guardian_side_task", "Child lost conversation isolation")
+        require(context.contains("user: Read the rewriting app site.") && context.contains("assistant: " + subject), "Selected parent context missing from actual child seed")
+        require(!context.contains(unrelated), "Unrelated conversation entered child seed")
+        require(f.runtime.requests.last(where: { $0.0 == "prompt.submit" })!.1["text"] as? String == "How is it trained?", "Side instruction was not submitted separately")
+        require(f.app.stateForTesting.sideTasks[0].sessionID == parent, "Child lost exact parent binding")
+        f.finishTurn(side)
+        require(f.app.stateForTesting.sessions[parentIndex].messages.map(\.text) == disk.sessions[parentIndex].messages.map(\.text), "Side reply modified parent history")
+
+        f.action("task.message", ["id": side, "text": "Which training details are known?"])
+        wait("warm side follow-up") { f.runtime.requests.filter { $0.0 == "prompt.submit" }.count == 2 }
+        require(f.runtime.requests.filter { $0.0 == "session.create" }.count == 1, "Warm continuation recreated the child")
+        let submits = f.runtime.requests.filter { $0.0 == "prompt.submit" }.map(\.1)
+        require(submits[0]["session_id"] as? String == submits[1]["session_id"] as? String, "Continuation lost inherited runtime")
+        f.finishTurn(side)
+
+        // Recreate a lost runtime from persisted child history, not the current
+        // parent selection or a later version of the parent's conversation.
+        var saved = try JSONDecoder().decode(DesktopStore.self, from: JSONEncoder().encode(f.app.stateForTesting))
+        saved.sessions[parentIndex].messages.append(ChatMessage(role: "user", text: "LATER-PARENT-MARKER"))
+        saved.selectedSessionID = "unrelated"
+        let restored = Fixture(model: true, store: saved)
+        restored.action("task.message", ["id": side, "text": "Continue after restart"])
+        barrier(restored.runtime.gateway); flushMain()
+        require(restored.runtime.requests.isEmpty, "Wrong selected parent allowed side continuation")
+        restored.action("task.select", ["id": side])
+        restored.action("task.message", ["id": side, "text": "Continue after restart"])
+        wait("restored side prompt") { restored.runtime.requests.contains(where: { $0.0 == "prompt.submit" }) }
+        let recreated = restored.runtime.requests.first(where: { $0.0 == "session.create" })!.1
+        let replay = (recreated["messages"] as! [[String: String]]).map { $0["content"]! }.joined(separator: "\n")
+        require(recreated["source"] as? String == "guardian_side_task" && replay.contains(subject), "Restored child lost isolated parent snapshot")
+        require(replay.contains("Which training details are known?") && replay.contains("synthetic response"), "Restored child lost its own exchange")
+        require(!replay.contains(unrelated) && !replay.contains("LATER-PARENT-MARKER"), "Restore imported unrelated or post-branch parent context")
+        restored.finishTurn(side)
+    }
+
     static func createApprovalAndSideTaskBarriers() {
         let f = Fixture(model: true)
         f.runtime.holdCreate = true
         let parent = f.app.stateForTesting.selectedSessionID
         f.action("message.send", ["text": "create session"])
-        wait("session create") { f.runtime.requests.contains(where: { $0.0 == "session.create" }) }
+        wait("session create") { f.runtime.requests.contains(where: { $0.0 == "agrippa.conversation.open" }) }
         f.switchMode("connected")
         require(f.mode == "localOnly" && f.reason != nil, "Session creation did not block switching")
-        let create = f.runtime.requests.first(where: { $0.0 == "session.create" })!
-        create.2(["session_id": "synthetic-runtime"])
-        wait("prompt submit") { f.runtime.requests.contains(where: { $0.0 == "prompt.submit" }) }
+        let create = f.runtime.requests.first(where: { $0.0 == "agrippa.conversation.open" })!
+        create.2(["conversation_id": parent, "session_id": "synthetic-runtime", "stored_session_id": "stored-fixture", "status": "ready"])
+        wait("prompt submit") { f.runtime.requests.contains(where: { $0.0 == "agrippa.conversation.submit" }) }
         f.runtime.gateway.enqueueFrameForTesting(["method": "approval", "id": "approval-1", "params": ["session_id": "synthetic-runtime", "command": "synthetic command"]])
         wait("approval delivery") { f.app.stateForTesting.pendingApprovals.count == 1 }
         f.switchMode("connected")
@@ -236,7 +298,7 @@ struct GuardianModeTests {
         f.runtime.holdCreate = false
         f.action("task.start", ["title": "side work", "sessionID": parent])
         let side = f.app.stateForTesting.sideTasks[0].id
-        wait("side prompt") { f.runtime.requests.filter { $0.0 == "prompt.submit" }.count == 2 }
+        wait("side prompt") { f.runtime.requests.filter { $0.0 == "prompt.submit" }.count == 1 }
         f.action("task.closePane"); f.action("session.new")
         f.switchMode("connected")
         require(f.mode == "localOnly", "Background side task did not block switch")
@@ -249,7 +311,7 @@ struct GuardianModeTests {
         stale.runtime.holdCreate = true
         let id = stale.app.stateForTesting.selectedSessionID
         stale.action("message.send", ["text": "current real operation"])
-        wait("stale callback fixture creation") { stale.runtime.requests.contains(where: { $0.0 == "session.create" }) }
+        wait("stale callback fixture creation") { stale.runtime.requests.contains(where: { $0.0 == "agrippa.conversation.open" }) }
         let originalMessages = stale.app.stateForTesting.sessions.first(where: { $0.id == id })!.messages.map(\.text)
         let originalStatus = stale.app.stateForTesting.runtimeStatuses[id]!.detail
         for frame in [event("message.delta", id, ["text": "stale-secret"]), event("status.update", id, ["text": "stale-status"]), event("message.complete", id, ["text": "stale-complete"]), event("error", id, ["message": "stale-error"]), ["method": "approval", "id": "stale-approval", "params": ["session_id": id]]] {
@@ -310,7 +372,7 @@ struct GuardianModeTests {
         f.connect()
         let id = f.app.stateForTesting.selectedSessionID
         f.action("message.send", ["text": "account turn"])
-        wait("account prompt") { f.runtime.requests.contains(where: { $0.0 == "prompt.submit" }) }
+        wait("account prompt") { f.runtime.requests.contains(where: { $0.0 == "agrippa.conversation.submit" }) }
         f.transport.state("synthetic-a", status: "disconnected"); flushMain()
         require(f.owner.hasSuffix("|synthetic-a") && f.app.stateForTesting.runtimeStatuses[id]?.active == true, "Offline terminated/rebound active account turn")
         let commands = f.transport.sent.count
@@ -344,11 +406,450 @@ struct GuardianModeTests {
         require((f.app.connectionForTesting["guardian"] as! [String: Any])["status"] as? String == "offline", "Stale refresh repopulated local-only metadata")
     }
 
+    static func modelCatalogRefresh() {
+        var store = DesktopStore.defaultValue
+        func provider(_ id: String, _ adapter: String, paused: Bool = false) -> ProviderConfig {
+            ProviderConfig(id: id, kind: adapter == "openai_codex" ? "subscription" : "api", adapter: adapter,
+                           title: id, endpoint: "https://example.invalid/v1", paused: paused,
+                           models: ["old"], lastRefresh: "Before")
+        }
+        store.providers = [provider("codex", "openai_codex"), provider("api", "openai_compatible"),
+                           provider("ollama", "ollama"), provider("paused", "ollama", paused: true)]
+        store.modelHierarchy = ["codex/old", "api/old"]
+        var secrets = ["codex": #"{"access_token":"synthetic-access","refresh_token":"synthetic-refresh"}"#,
+                       "api": "synthetic-api"]
+        var requests: [(URLRequest, (Data?, URLResponse?, Error?) -> Void)] = []
+        let app = AppDelegate(store: store, persist: { _ in }, modelCredential: { secrets[$0] },
+                              modelNetwork: { requests.append(($0, $1)) }, codexVersionNetwork: { request, completion in
+                                  completion(Data(#"{"tag_name":"rust-v0.174.0","draft":false,"prerelease":false}"#.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil), nil)
+                              })
+        func state(_ id: String) -> [String: String]? {
+            (app.connectionForTesting["modelRefresh"] as? [String: [String: String]])?[id]
+        }
+        func complete(_ index: Int, _ status: Int, _ body: String) {
+            let request = requests[index].0
+            let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+            requests[index].1(Data(body.utf8), response, nil)
+            flushMain()
+        }
+        func refreshCodex() { app.handleAction("provider.refresh", payload: ["id": "codex"]); flushMain() }
+        refreshCodex()
+        app.handleAction("models.refresh")
+        require(requests.count == 3 && state("paused") == nil, "Refresh all must skip paused providers")
+        require(requests[0].0.url?.query == "client_version=0.174.0", "Default refresh did not use the resolved official version")
+        require(state("codex")?["status"] == "pending", "Pending state missing")
+        require(requests[0].0.url?.host == "chatgpt.com" && requests[0].0.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic-access", "Codex must use stored access token")
+        require(requests[1].0.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic-api", "API credential missing")
+        refreshCodex()
+        require(requests.count == 3, "Duplicate refresh was not deduplicated")
+        complete(0, 200, #"{"models":[{"slug":"later","priority":3},{"slug":"early","priority":1},{"slug":"hidden","visibility":"hidden"},{"slug":"not-selectable","visibility":" Hide "},{"slug":"early","priority":2}]}"#)
+        require(app.stateForTesting.providers[0].models == ["early", "later"] && state("codex")?["status"] == "success", "Codex catalog was not normalized")
+        complete(1, 500, #"{"data":[]}"#)
+        require(app.stateForTesting.providers[1].models == ["old"] && state("api")?["status"] == "error", "HTTP failure destroyed catalog")
+        complete(2, 200, #"{"models":[]}"#)
+        require(app.stateForTesting.providers[2].models.isEmpty && state("ollama")?["status"] == "success", "Valid empty catalog not accepted")
+        require(app.stateForTesting.modelHierarchy == ["codex/old", "api/old"], "Refresh changed hierarchy")
+        refreshCodex()
+        complete(3, 401, #"{"models":[]}"#)
+        require(state("codex")?["message"]?.lowercased().contains("reconnect") == true && app.stateForTesting.providers[0].models == ["early", "later"], "Unauthorized response must preserve catalog and request reconnect")
+        secrets["codex"] = "legacy-access"
+        refreshCodex()
+        require(requests[4].0.value(forHTTPHeaderField: "Authorization") == "Bearer legacy-access", "Legacy raw token not used")
+        complete(4, 200, #"{"models":[{}]}"#)
+        require(state("codex")?["status"] == "error" && app.stateForTesting.providers[0].models == ["early", "later"], "Malformed catalog destroyed existing models")
+        secrets["codex"] = nil
+        refreshCodex()
+        require(requests.count == 5 && state("codex")?["status"] == "error" && state("codex")?["message"]?.contains("Reconnect") == true, "Missing credentials must complete with reconnect")
+        secrets["codex"] = "legacy-access"
+        refreshCodex()
+        complete(5, 403, "not a catalog")
+        require(state("codex")?["message"]?.lowercased().contains("reconnect") == true, "Forbidden response must request reconnect")
+        app.handleAction("provider.refresh", payload: ["id": "api"])
+        app.handleAction("provider.pause", payload: ["id": "api"])
+        app.handleAction("provider.pause", payload: ["id": "api"])
+        app.handleAction("provider.refresh", payload: ["id": "api"])
+        complete(6, 200, #"{"data":[{"id":"stale"}]}"#)
+        require(app.stateForTesting.providers[1].models == ["old"] && state("api")?["status"] == "pending", "Paused request applied after resume")
+        complete(7, 200, #"{"data":[{"id":"old"}]}"#)
+        require(state("api")?["status"] == "success", "Unchanged catalog did not complete")
+        app.handleAction("provider.refresh", payload: ["id": "api"])
+        app.handleAction("provider.delete", payload: ["id": "api"])
+        complete(8, 200, #"{"data":[{"id":"stale"}]}"#)
+        require(!app.stateForTesting.providers.contains(where: { $0.id == "api" }) && state("api") == nil, "Deleted provider returned")
+        refreshCodex()
+        app.suppressCodexSignInForTesting = true
+        app.handleAction("provider.connect", payload: ["id": "codex"])
+        refreshCodex()
+        complete(9, 200, #"{"models":[{"slug":"stale"}]}"#)
+        require(app.stateForTesting.providers[0].models == ["early", "later"] && state("codex")?["status"] == "pending", "Reconnect accepted stale refresh")
+        complete(10, 200, #"{"models":[{"slug":"current"}]}"#)
+        require(app.stateForTesting.providers[0].models == ["current"], "Refresh after reconnect did not complete")
+        refreshCodex()
+        requests[11].1(nil, nil, URLError(.cannotConnectToHost)); flushMain()
+        require(state("codex")?["status"] == "error" && app.stateForTesting.providers[0].models == ["current"], "Network failure destroyed catalog")
+        refreshCodex()
+        complete(12, 200, "not json")
+        require(state("codex")?["status"] == "error" && app.stateForTesting.providers[0].models == ["current"], "Invalid JSON destroyed catalog")
+        let visible = String(data: try! JSONSerialization.data(withJSONObject: app.connectionForTesting), encoding: .utf8)!
+        require(!visible.contains("synthetic-access") && !visible.contains("synthetic-refresh") && !visible.contains("example.invalid"), "Refresh state exposed sensitive data")
+    }
+
+    static func modelCatalogComparison() {
+        var store = DesktopStore.defaultValue
+        store.providers = [ProviderConfig(id: "codex", kind: "subscription", adapter: "openai_codex", title: "Codex", endpoint: "", paused: false, models: ["old"], lastRefresh: "Before")]
+        store.modelHierarchy = ["codex/old"]
+        store.preferences.approvalReviewerHierarchy = ["codex/old"]
+        var requests: [(URLRequest, (Data?, URLResponse?, Error?) -> Void)] = []
+        var saves = 0
+        var secret: String? = #"{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","account_id":"synthetic-account"}"#
+        let app = AppDelegate(store: store, persist: { _ in saves += 1 }, modelCredential: { _ in secret },
+                              modelNetwork: { requests.append(($0, $1)) })
+        func state() -> [String: Any]? { (app.connectionForTesting["modelComparison"] as? [String: [String: Any]])?["codex"] }
+        func side(_ name: String) -> [String: Any] { state()?[name] as? [String: Any] ?? [:] }
+        func compare(_ version: String = "0.166.0") { app.handleAction("provider.compareModels", payload: ["id": "codex", "version": version]) }
+        func complete(_ index: Int, _ status: Int, _ body: String) {
+            let response = HTTPURLResponse(url: requests[index].0.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+            requests[index].1(Data(body.utf8), response, nil); flushMain()
+        }
+        for version in ["", "0.0.0", "000.000.000", "1.2", "1.2.3&x=y", "1.2.3\n", "1234.1.2"] {
+            compare(version)
+            require(requests.isEmpty && state()?["status"] as? String == "error", "Invalid version sent a request")
+        }
+        compare()
+        require(requests.count == 2 && state()?["status"] as? String == "pending", "Comparison did not start two requests")
+        require(requests[0].0.url?.absoluteString == "https://chatgpt.com/backend-api/codex/models?client_version=0.0.0" && requests[1].0.url?.absoluteString == "https://chatgpt.com/backend-api/codex/models?client_version=0.166.0", "Comparison versions incorrect")
+        require(requests.allSatisfy { $0.0.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic-access" && $0.0.cachePolicy == .reloadIgnoringLocalCacheData && $0.0.value(forHTTPHeaderField: "Cache-Control") == "no-cache" }, "Comparison credentials/cache policy incorrect")
+        compare("0.167.0"); require(requests.count == 2, "Duplicate comparison not fenced")
+        complete(1, 200, #"{"models":[{"slug":"new"},{"slug":"common"},{"slug":"hidden","visibility":" Hide "},{"slug":"new"}],"account_id":"synthetic-account","token":"synthetic-access"}"#)
+        require(side("candidate")["models"] as? [String] == ["new", "common"] && side("baseline")["status"] as? String == "pending", "Out of order comparison did not preserve independent state")
+        complete(0, 200, #"{"models":[{"slug":"common","priority":1},{"slug":"old","priority":2}]}"#)
+        require(state()?["status"] as? String == "success" && side("baseline")["models"] as? [String] == ["common", "old"], "Comparison did not finish")
+        let compared = String(data: try! JSONSerialization.data(withJSONObject: app.connectionForTesting), encoding: .utf8)!
+        require(!compared.contains("synthetic-access") && !compared.contains("synthetic-refresh") && !compared.contains("synthetic-account") && !compared.contains("chatgpt.com"), "Successful comparison exposed sensitive metadata")
+        require((app.connectionForTesting["modelRefresh"] as? [String: [String: String]])?.isEmpty == true, "Comparison altered refresh status")
+        require(saves == 0 && app.stateForTesting.providers[0].models == ["old"] && app.stateForTesting.providers[0].lastRefresh == "Before" && app.stateForTesting.modelHierarchy == store.modelHierarchy && app.stateForTesting.preferences.approvalReviewerHierarchy == store.preferences.approvalReviewerHierarchy, "Comparison mutated persistent routing or catalog")
+        compare()
+        complete(2, 403, "synthetic-access synthetic-account")
+        complete(3, 200, #"{"models":[]}"#)
+        require(state()?["status"] as? String == "error" && (side("baseline")["message"] as? String)?.contains("Reconnect") == true && side("candidate")["status"] as? String == "success", "Partial auth failure/empty catalog not represented")
+        compare()
+        complete(4, 200, #"{"models":[{}]}"#)
+        requests[5].1(nil, nil, URLError(.timedOut)); flushMain()
+        require(side("baseline")["status"] as? String == "error" && side("candidate")["status"] as? String == "error", "Malformed/network failure not reported")
+        compare()
+        complete(6, 200, #"{"models":[{"slug":"synthetic-access"}]}"#)
+        complete(7, 200, #"{"models":[{"slug":"<script>"}]}"#)
+        require(side("baseline")["status"] as? String == "error" && side("candidate")["status"] as? String == "error", "Unsafe identifiers exposed")
+        compare()
+        app.handleAction("provider.pause", payload: ["id": "codex"])
+        complete(8, 200, #"{"models":[{"slug":"stale"}]}"#)
+        complete(9, 200, #"{"models":[]}"#)
+        require(state() == nil, "Paused comparison came back")
+        compare(); require(requests.count == 10, "Paused provider compared")
+        app.handleAction("provider.pause", payload: ["id": "codex"])
+        compare()
+        app.suppressCodexSignInForTesting = true
+        app.handleAction("provider.connect", payload: ["id": "codex"])
+        compare()
+        complete(10, 200, #"{"models":[{"slug":"stale"}]}"#)
+        complete(11, 200, #"{"models":[]}"#)
+        require(side("baseline")["status"] as? String == "pending", "Reconnect accepted stale comparison")
+        complete(12, 500, "private response")
+        complete(13, 200, "not json")
+        require(state()?["status"] as? String == "error", "HTTP/JSON errors did not finish")
+        secret = nil; compare()
+        require(requests.count == 14 && (state()?["message"] as? String)?.contains("Reconnect") == true, "Missing credential sent comparison")
+        secret = "legacy-access"; compare()
+        require(requests[14].0.value(forHTTPHeaderField: "Authorization") == "Bearer legacy-access", "Legacy comparison credential failed")
+        app.handleAction("provider.delete", payload: ["id": "codex"])
+        complete(14, 200, #"{"models":[]}"#); complete(15, 200, #"{"models":[]}"#)
+        require(state() == nil, "Deleted comparison returned")
+        let visible = String(data: try! JSONSerialization.data(withJSONObject: app.connectionForTesting), encoding: .utf8)!
+        require(!visible.contains("synthetic-access") && !visible.contains("synthetic-refresh") && !visible.contains("synthetic-account") && !visible.contains("private response"), "Comparison leaked sensitive data")
+        let claims = Data(#"{"https://api.openai.com/auth":{"chatgpt_account_id":"synthetic-account"}}"#.utf8).base64EncodedString().replacingOccurrences(of: "=", with: "").replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+        let token = "synthetic.\(claims).signature"
+        var authenticated: [URLRequest] = []
+        let jwtApp = AppDelegate(store: store, persist: { _ in }, modelCredential: { _ in token }, modelNetwork: { request, _ in authenticated.append(request) })
+        jwtApp.handleAction("provider.compareModels", payload: ["id": "codex", "version": "0.166.0"])
+        require(authenticated.count == 2 && authenticated.allSatisfy { $0.value(forHTTPHeaderField: "ChatGPT-Account-Id") == "synthetic-account" && $0.value(forHTTPHeaderField: "Authorization") == "Bearer \(token)" }, "Version comparison used different account context")
+        let jwtVisible = String(data: try! JSONSerialization.data(withJSONObject: jwtApp.connectionForTesting), encoding: .utf8)!
+        require(!jwtVisible.contains(token) && !jwtVisible.contains("synthetic-account"), "Comparison headers leaked to state")
+    }
+
+    typealias CatalogRequest = (request: URLRequest, complete: (Data?, URLResponse?, Error?) -> Void)
+
+    final class CodexVersionFixture {
+        let transport = Transport(), runtime = Runtime()
+        var releases: [CatalogRequest] = [], catalogs: [CatalogRequest] = []
+        var reads: [String] = [], saves = 0
+        var secrets: [String: String] = [:], tokens: [String: String] = [:]
+        var app: AppDelegate!
+        init() {
+            var store = DesktopStore.defaultValue
+            store.preferences.notifications = false
+            store.providers = ["version-a", "version-b"].map { id in
+                let claims = Data("{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"synthetic-account-\(id)\"}}".utf8)
+                    .base64EncodedString().replacingOccurrences(of: "=", with: "").replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+                let token = "synthetic.\(claims).signature"
+                tokens[id] = token
+                secrets[id] = String(data: try! JSONSerialization.data(withJSONObject: ["access_token": token, "refresh_token": "synthetic-refresh-\(id)"]), encoding: .utf8)!
+                return ProviderConfig(id: id, kind: "subscription", adapter: "openai_codex", title: id,
+                                      endpoint: "https://provider-fixture.invalid/private", paused: false,
+                                      models: ["old", "common"], lastRefresh: "Before version lookup")
+            }
+            store.modelHierarchy = ["version-b/common", "version-a/old", "version-b/old"]
+            store.preferences.approvalReviewerHierarchy = ["version-a/common", "version-b/old", "version-a/old"]
+            app = AppDelegate(store: store, gateway: runtime.gateway, agrippa: transport.connection,
+                              persist: { _ in self.saves += 1 },
+                              modelCredential: { self.reads.append($0); return self.secrets[$0] },
+                              modelNetwork: { self.catalogs.append(($0, $1)) },
+                              codexVersionNetwork: { self.releases.append(($0, $1)) })
+            app.suppressCodexSignInForTesting = true
+        }
+        func action(_ name: String, _ id: String = "version-a") { app.handleAction(name, payload: ["id": id]) }
+        var version: [String: String] { app.connectionForTesting["codexVersion"] as? [String: String] ?? [:] }
+        func refreshState(_ id: String = "version-a") -> [String: String]? {
+            (app.connectionForTesting["modelRefresh"] as? [String: [String: String]])?[id]
+        }
+        func snapshot() -> Data {
+            let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+            return try! encoder.encode(app.stateForTesting)
+        }
+        func replyRelease(_ index: Int, status: Int = 200, data: Data?, error: Error? = nil, flush: Bool = true) {
+            let response = HTTPURLResponse(url: releases[index].request.url!, statusCode: status, httpVersion: nil, headerFields: ["X-Fixture": "RAW-RELEASE-MARKER"])!
+            releases[index].complete(data, response, error)
+            if flush { flushMain() }
+        }
+        func replyCatalog(_ index: Int, status: Int = 200, body: String = #"{"models":[{"slug":"current"}]}"#) {
+            let response = HTTPURLResponse(url: catalogs[index].request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+            catalogs[index].complete(Data(body.utf8), response, nil); flushMain()
+        }
+        func requirePrivateState(_ context: String) {
+            let text = String(data: try! JSONSerialization.data(withJSONObject: app.connectionForTesting), encoding: .utf8)!
+            let sensitive = Array(tokens.values) + Array(secrets.values) + ["synthetic-account-", "synthetic-refresh-", "RAW-RELEASE-MARKER", "provider-fixture.invalid", "api.github.com", "chatgpt.com", "tag_name", "assets"]
+            require(sensitive.allSatisfy { !text.contains($0) }, context + ": version/refresh state leaked raw response, credential, account or endpoint")
+            require(Set(version.keys).isSubset(of: ["status", "message", "version"]), context + ": unexpected raw release state")
+            require(transport.reads == 0 && transport.writes == 0 && transport.receivers.isEmpty && runtime.starts.isEmpty, context + ": lookup touched transport credentials or launched a helper")
+        }
+    }
+
+    static func releaseMetadata(_ version: String = "0.174.0", padding: Int = 0) -> Data {
+        try! JSONSerialization.data(withJSONObject: ["tag_name": "rust-v" + version, "draft": false, "prerelease": false,
+            "body": "RAW-RELEASE-MARKER synthetic-refresh-version-a synthetic-account-version-a " + String(repeating: "x", count: padding),
+            "html_url": "https://provider-fixture.invalid/private", "assets": [["name": "ignored-synthetic-asset"]]])
+    }
+
+    static func codexVersionRequestAndCoalescing() {
+        let f = CodexVersionFixture()
+        let original = f.snapshot(), hierarchy = f.app.stateForTesting.modelHierarchy
+        let reviewers = f.app.stateForTesting.preferences.approvalReviewerHierarchy
+        require(f.version.isEmpty, "Version metadata must not be prepopulated from a cache")
+        f.action("codex.version.refresh")
+        require(f.releases.count == 1 && f.version["status"] == "pending" && f.version["version"] == nil, "Explicit metadata action did not publish pending state")
+        require(f.saves == 0 && f.snapshot() == original && f.reads.isEmpty && f.catalogs.isEmpty, "Metadata action mutated store or accessed provider credentials/catalog")
+        let request = f.releases[0].request
+        require(request.url?.absoluteString == "https://api.github.com/repos/openai/codex/releases/latest" && request.httpMethod == "GET" && request.httpBody == nil && request.httpBodyStream == nil, "Release lookup must be a fixed official unauthenticated GET")
+        require(request.cachePolicy == .reloadIgnoringLocalCacheData && request.timeoutInterval == 20, "Release lookup reused cache or lacked bounded timeout")
+        let headers = Dictionary((request.allHTTPHeaderFields ?? [:]).map { ($0.key.lowercased(), $0.value) }, uniquingKeysWith: { first, _ in first })
+        require(headers == ["accept": "application/vnd.github+json", "user-agent": "ModelCatalogClient", "cache-control": "no-cache"], "Release request included sensitive/provider headers or lost public request headers")
+        f.action("codex.version.refresh"); f.action("models.refresh"); f.action("provider.refresh"); f.action("codex.version.refresh")
+        require(f.releases.count == 1 && f.catalogs.isEmpty && f.reads.isEmpty && ["version-a", "version-b"].allSatisfy { f.refreshState($0)?["status"] == "pending" }, "Explicit/all-provider/duplicate refreshes did not share one in-flight release lookup")
+        let largeRelease = releaseMetadata(padding: 400_000)
+        require(largeRelease.count > 370_274 && largeRelease.count < 2_000_000, "Large official release fixture no longer exercises realistic asset payload size")
+        f.replyRelease(0, data: largeRelease)
+        require(f.version["status"] == "success" && f.version["version"] == "0.174.0" && f.catalogs.count == 2 && f.reads == ["version-a", "version-b"], "Coalesced release failed to deliver one catalog per active provider")
+        for (index, id) in ["version-a", "version-b"].enumerated() {
+            let catalog = f.catalogs[index].request
+            require(catalog.url?.absoluteString == "https://chatgpt.com/backend-api/codex/models?client_version=0.174.0" && catalog.httpMethod == "GET", "Catalog did not use the resolved version as its only query")
+            require(catalog.value(forHTTPHeaderField: "Authorization") == "Bearer " + f.tokens[id]! && catalog.value(forHTTPHeaderField: "ChatGPT-Account-Id") == "synthetic-account-" + id, "Version resolver lost provider-specific catalog credentials")
+            require(catalog.cachePolicy == .reloadIgnoringLocalCacheData && catalog.value(forHTTPHeaderField: "Cache-Control") == "no-cache", "Resolved catalog must bypass cache")
+            f.replyCatalog(index)
+        }
+        require(f.app.stateForTesting.modelHierarchy == hierarchy && f.app.stateForTesting.preferences.approvalReviewerHierarchy == reviewers, "Successful version-based refresh reordered execution/reviewer routes")
+        f.requirePrivateState("Coalesced success")
+
+        let saved = f.saves, reads = f.reads.count
+        f.action("codex.version.refresh")
+        require(f.releases.count == 2 && f.version["status"] == "pending" && f.version["version"] == nil, "Sequential metadata lookup reused a successful version")
+        f.replyRelease(0, data: releaseMetadata("9.9.9"))
+        require(f.version["status"] == "pending" && f.catalogs.count == 2, "An old release callback completed a new lookup")
+        f.replyRelease(1, data: releaseMetadata("0.175.0"))
+        require(f.version["version"] == "0.175.0" && f.saves == saved && f.reads.count == reads && f.catalogs.count == 2, "Metadata-only sequential lookup wrote persistently or refreshed a provider")
+        f.action("provider.refresh"); f.action("codex.version.refresh")
+        require(f.releases.count == 3 && f.catalogs.count == 2 && f.reads.count == reads, "Ordinary refresh reused metadata instead of resolving fresh before credential access")
+        f.replyRelease(2, data: releaseMetadata("0.176.0"))
+        require(f.catalogs.count == 3 && f.catalogs[2].request.url?.query == "client_version=0.176.0", "Fresh version did not reach the catalog query")
+        let retained = f.snapshot(), savesBeforeFailure = f.saves
+        f.replyCatalog(2, status: 500, body: "RAW-RELEASE-MARKER")
+        require(f.refreshState()?["status"] == "error" && f.snapshot() == retained && f.saves == savesBeforeFailure && f.catalogs.count == 3 && f.releases.count == 3, "Catalog failure changed routes/models or retried with a legacy version")
+        f.action("provider.refresh")
+        require(f.releases.count == 4 && f.catalogs.count == 3, "Catalog failure prevented a fresh subsequent release lookup")
+        f.replyRelease(3, data: releaseMetadata("0.177.0")); f.replyCatalog(3)
+        require(f.refreshState()?["status"] == "success" && f.catalogs[3].request.url?.query == "client_version=0.177.0", "Sequential ordinary refresh did not use a fresh version")
+        require(f.catalogs.allSatisfy { $0.request.url?.query != "client_version=0.0.0" }, "Ordinary refresh used the legacy sentinel version")
+        f.requirePrivateState("Fresh sequential lookup")
+    }
+
+    static func codexVersionValidationAndFailureRetention() {
+        var invalid: [(String, Data?)] = []
+        for tag in ["", "0.174.0", "v0.174.0", "Rust-v0.174.0", " rust-v0.174.0", "rust-v0.174.0 ",
+                    "rust-v0.0.0", "rust-v000.000.000", "rust-v1.2", "rust-v1.2.3.4", "rust-v1000.2.3",
+                    "rust-v1.1000.3", "rust-v1.2.1000", "rust-v-1.2.3", "rust-v+1.2.3", "rust-v１.2.3",
+                    "rust-v1.2.3-beta.1", "rust-v1.2.3+build", "rust-v1.2.3\n", "rust-v1.2.3?x=y", "rust-v1.2.3&x=y"] {
+            invalid.append(("tag " + tag.debugDescription, try! JSONSerialization.data(withJSONObject: ["tag_name": tag, "draft": false, "prerelease": false])))
+        }
+        for key in ["draft", "prerelease"] {
+            for flag in [true, 0, 1, 0.0, "false", NSNull(), [], [:]] as [Any] {
+                var object: [String: Any] = ["tag_name": "rust-v0.174.0", "draft": false, "prerelease": false]
+                object[key] = flag
+                invalid.append(("non-false-bool " + key + " " + String(describing: flag), try! JSONSerialization.data(withJSONObject: object)))
+            }
+            var missing: [String: Any] = ["tag_name": "rust-v0.174.0", "draft": false, "prerelease": false]
+            missing[key] = nil
+            invalid.append(("missing " + key, try! JSONSerialization.data(withJSONObject: missing)))
+        }
+        for tag in [174, false, NSNull(), [], [:]] as [Any] {
+            invalid.append(("non-string tag " + String(describing: tag), try! JSONSerialization.data(withJSONObject: ["tag_name": tag, "draft": false, "prerelease": false])))
+        }
+        invalid += [("missing tag", Data(#"{"draft":false,"prerelease":false}"#.utf8)),
+                    ("array", Data("[]".utf8)), ("null", Data("null".utf8)),
+                    ("malformed JSON", Data("RAW-RELEASE-MARKER <html>not JSON</html>".utf8)),
+                    ("invalid UTF-8", Data([0xff, 0xfe])), ("empty data", Data()), ("missing data", nil),
+                    ("oversized valid release", releaseMetadata(padding: 2_000_001))]
+        for (label, data) in invalid {
+            let f = CodexVersionFixture(), retained = f.snapshot()
+            // A prior successful metadata result must never become a fallback.
+            f.action("codex.version.refresh"); f.replyRelease(0, data: releaseMetadata("0.173.0"))
+            f.action("provider.refresh")
+            let saves = f.saves
+            f.replyRelease(1, data: data)
+            require(f.version["status"] == "error" && f.version["version"] == nil && f.refreshState()?["status"] == "error", label + ": invalid release did not complete both states as errors")
+            require(f.refreshState()?["message"]?.contains("kept") == true && f.version["message"]?.isEmpty == false, label + ": release failure missing actionable state")
+            require(f.reads.isEmpty && f.catalogs.isEmpty && f.releases.count == 2, label + ": invalid metadata read credentials or fell back to a catalog/sentinel")
+            require(f.snapshot() == retained && f.saves == saves, label + ": error changed catalog, last refresh or either hierarchy order")
+            f.requirePrivateState(label)
+        }
+        let networkError = NSError(domain: NSURLErrorDomain, code: URLError.timedOut.rawValue,
+                                   userInfo: [NSLocalizedDescriptionKey: "RAW-RELEASE-MARKER synthetic-refresh-version-a"])
+        let failures: [(String, Int?, Error?)] = [("redirect", 302, nil), ("unauthorized", 401, nil), ("forbidden", 403, nil),
+            ("not found", 404, nil), ("rate limited", 429, nil), ("server error", 500, nil), ("unavailable", 503, nil),
+            ("network error", nil, networkError), ("network error with HTTP success", 200, networkError), ("missing response", nil, nil)]
+        for (label, status, error) in failures {
+            let f = CodexVersionFixture(), retained = f.snapshot()
+            f.action("models.refresh"); f.action("codex.version.refresh")
+            let saves = f.saves
+            if let status { f.replyRelease(0, status: status, data: releaseMetadata(), error: error) }
+            else { f.releases[0].complete(releaseMetadata(), nil, error); flushMain() }
+            require(f.version["status"] == "error" && f.version["version"] == nil && ["version-a", "version-b"].allSatisfy { f.refreshState($0)?["status"] == "error" }, label + ": shared release failure did not settle every waiter")
+            if status == 403 || status == 429 { require(f.version["message"]?.contains("rate-limited") == true, label + ": missing rate-limit guidance") }
+            require(f.catalogs.isEmpty && f.reads.isEmpty && f.releases.count == 1 && f.snapshot() == retained && f.saves == saves, label + ": failed lookup used credentials, fallback or mutated catalog/routes")
+            f.requirePrivateState(label)
+            // Failure also releases coalescing, so retry starts a new request.
+            f.action("provider.refresh")
+            require(f.releases.count == 2 && f.refreshState()?["status"] == "pending", label + ": failure stranded refresh operation")
+            f.replyRelease(1, data: releaseMetadata("0.178.0")); f.replyCatalog(0)
+            require(f.refreshState()?["status"] == "success", label + ": retry did not recover")
+        }
+    }
+
+    static func codexVersionStaleResolutionFences() {
+        for mutation in ["pause", "delete", "reconnect"] {
+            for queued in [false, true] {
+                let f = CodexVersionFixture()
+                f.action("provider.refresh")
+                require(f.reads.isEmpty && f.catalogs.isEmpty && f.releases.count == 1, "Resolution must precede credential access")
+                if queued { f.replyRelease(0, data: releaseMetadata(), flush: false) }
+                f.action(mutation == "pause" ? "provider.pause" : mutation == "delete" ? "provider.delete" : "provider.connect")
+                let retained = f.snapshot(), saves = f.saves
+                if queued { flushMain() } else { f.replyRelease(0, data: releaseMetadata()) }
+                require(f.reads.isEmpty && f.catalogs.isEmpty && f.refreshState() == nil, mutation + ": stale release callback accessed credentials/catalog or resurrected refresh state")
+                require(f.snapshot() == retained && f.saves == saves, mutation + ": stale resolution changed persistent state")
+                f.requirePrivateState(mutation)
+            }
+        }
+        for mutation in ["pause/resume", "reconnect"] {
+            let f = CodexVersionFixture()
+            f.action("provider.refresh")
+            if mutation == "pause/resume" { f.action("provider.pause"); f.action("provider.pause") }
+            else { f.action("provider.connect") }
+            f.action("provider.refresh")
+            require(f.releases.count == 1 && f.reads.isEmpty && f.catalogs.isEmpty, mutation + ": replacement refresh did not join the pending public lookup")
+            f.replyRelease(0, data: releaseMetadata())
+            require(f.reads == ["version-a"] && f.catalogs.count == 1 && f.refreshState()?["status"] == "pending", mutation + ": stale refresh UUID read credentials or sent a second catalog")
+            f.replyCatalog(0)
+            require(f.refreshState()?["status"] == "success", mutation + ": current refresh failed after invalidating predecessor")
+        }
+        // Invalidating one subscriber must not cancel another provider's lookup.
+        let f = CodexVersionFixture()
+        f.action("models.refresh"); f.action("provider.delete")
+        f.replyRelease(0, data: releaseMetadata())
+        require(f.reads == ["version-b"] && f.catalogs.count == 1 && f.refreshState() == nil, "Deleted coalesced subscriber accessed credentials or blocked the remaining provider")
+        f.replyCatalog(0)
+        require(f.refreshState("version-b")?["status"] == "success", "Remaining coalesced provider did not complete")
+    }
+
+    static func codexVersionMetadataIsolation() {
+        let f = CodexVersionFixture()
+        let original = f.snapshot(), hierarchy = f.app.stateForTesting.modelHierarchy
+        let reviewers = f.app.stateForTesting.preferences.approvalReviewerHierarchy
+        for version in ["0.0.1", "1.2.3", "999.999.999"] {
+            let index = f.releases.count
+            f.action("codex.version.refresh")
+            require(f.version["status"] == "pending" && f.version["version"] == nil && f.saves == 0 && f.snapshot() == original, "Metadata pending state wrote persistently or retained an old version")
+            f.replyRelease(index, data: releaseMetadata(version))
+            require(f.version["status"] == "success" && f.version["version"] == version, "Valid numeric stable release rejected")
+            require(f.saves == 0 && f.reads.isEmpty && f.catalogs.isEmpty && f.snapshot() == original && f.refreshState() == nil, "Successful metadata action touched persistent catalog/routes or credentials")
+            f.requirePrivateState("Metadata success")
+        }
+        f.action("codex.version.refresh")
+        f.replyRelease(3, status: 429, data: Data("RAW-RELEASE-MARKER synthetic-refresh-version-a".utf8))
+        require(f.version["status"] == "error" && f.version["version"] == nil && f.saves == 0 && f.snapshot() == original && f.reads.isEmpty && f.catalogs.isEmpty, "Failed metadata action retained stale version or wrote persistent state")
+        require(f.app.stateForTesting.modelHierarchy == hierarchy && f.app.stateForTesting.preferences.approvalReviewerHierarchy == reviewers, "Metadata action changed either route order")
+        f.requirePrivateState("Metadata failure")
+
+        // The optional release seam defaults to the existing injected network,
+        // not URLSession/Keychain, so callers need not install a second boundary.
+        var requests: [CatalogRequest] = [], reads = 0, saves = 0
+        let app = AppDelegate(persist: { _ in saves += 1 }, modelCredential: { _ in reads += 1; return "synthetic-only" },
+                              modelNetwork: { requests.append(($0, $1)) })
+        app.handleAction("codex.version.refresh")
+        require(requests.count == 1 && requests[0].request.url?.host == "api.github.com" && reads == 0 && saves == 0, "Omitted release injection bypassed the existing network boundary")
+        requests[0].complete(releaseMetadata(), HTTPURLResponse(url: requests[0].request.url!, statusCode: 200, httpVersion: nil, headerFields: nil), nil); flushMain()
+        require((app.connectionForTesting["codexVersion"] as? [String: String])?["version"] == "0.174.0" && requests.count == 1 && saves == 0 && reads == 0, "Metadata lookup without providers did not remain isolated")
+    }
+
+    static func credentialMutationAndFailedLogout() {
+        let busy = Fixture(model: true)
+        busy.runtime.holdCreate = true
+        busy.action("message.send", ["text": "synthetic active work"])
+        wait("active credential guard") { busy.runtime.requests.contains(where: { $0.0 == "agrippa.conversation.open" }) }
+        let kept = busy.app.stateForTesting.providers
+        busy.action("provider.credentials", ["id": "fixture", "apiKey": "synthetic-blocked-key"])
+        require(busy.app.errorsForTesting.last?.1.contains("Finish running work") == true, "Busy credential replacement was allowed")
+        busy.action("provider.delete", ["id": "fixture"])
+        require(busy.app.stateForTesting.providers.map(\.id) == kept.map(\.id), "Busy provider deletion interrupted work")
+        let f = Fixture(); f.connect()
+        f.action("agrippa.logout")
+        wait("logout command") { f.transport.sent.contains(where: { $0["command"] as? String == "logout" }) }
+        f.transport.receivers.last?(["event": "credentials", "credentials": NSNull()])
+        f.transport.state(nil, status: "signed_out")
+        f.transport.reply("logout", ok: false)
+        wait("failed remote logout clears local identity") { !f.pending && f.owner == "connected:signed-out" }
+        require(f.transport.credential == nil, "Remote revocation error restored local credentials")
+    }
     static func main() throws {
+        credentialMutationAndFailedLogout()
+        codexVersionRequestAndCoalescing()
+        codexVersionValidationAndFailureRetention()
+        codexVersionStaleResolutionFences()
+        codexVersionMetadataIsolation()
+        modelCatalogComparison()
+        modelCatalogRefresh()
         try migrationAndPersistence()
         isolationAndCredentials()
         barriersAndNeedsModel()
         createApprovalAndSideTaskBarriers()
+        try sideTaskContextInheritance()
         staleCallbacksAndTimeouts()
         try recoveryAndOfflineRebinding()
         periodicRefreshIsNotBusy()

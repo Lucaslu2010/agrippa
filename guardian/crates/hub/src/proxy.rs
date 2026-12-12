@@ -105,7 +105,7 @@ impl ManagedMihomo {
     }
 }
 
-fn is_loopback_proxy_url(url: &str) -> bool {
+pub(crate) fn is_loopback_proxy_url(url: &str) -> bool {
     let trimmed = url.trim();
     let rest = ["http://", "https://", "socks5://", "socks5h://"]
         .iter()
@@ -121,6 +121,9 @@ fn is_loopback_proxy_url(url: &str) -> bool {
         host_port.split(':').next().unwrap_or("")
     };
     matches!(host, "localhost" | "127.0.0.1" | "::1")
+        && reqwest::Url::parse(trimmed).is_ok_and(|parsed| {
+            matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+        })
 }
 
 fn validate_local_proxy_config(config: &ProxyConfig) -> Result<()> {
@@ -131,7 +134,7 @@ fn validate_local_proxy_config(config: &ProxyConfig) -> Result<()> {
         );
     }
     if !is_loopback_proxy_url(&config.proxy_url) {
-        bail!("refusing non-loopback proxy url {}", config.proxy_url);
+        bail!("refusing invalid or non-loopback proxy URL");
     }
     Ok(())
 }

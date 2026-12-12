@@ -167,10 +167,10 @@ class TestSmartModeFiresHooks:
     @pytest.mark.parametrize(
         ("guard", "value", "verdict", "approved", "choice", "pattern_key"),
         [
-            (check_all_command_guards, "rm -rf /tmp/smart-hook", "approve", True, "smart_approve", None),
-            (check_all_command_guards, "rm -rf /tmp/smart-hook", "deny", False, "smart_deny", None),
-            (check_execute_code_guard, "print('smart hook')", "approve", True, "smart_approve", "execute_code"),
-            (check_execute_code_guard, "print('smart hook')", "deny", False, "smart_deny", "execute_code"),
+            (check_all_command_guards, "python -I -S -c \"print('smart hook')\"", "approve", True, "smart_approve", None),
+            (check_all_command_guards, "python -I -S -c \"print('smart hook')\"", "deny", False, "smart_deny", None),
+            (check_execute_code_guard, "'smart hook'", "approve", True, "smart_approve", "execute_code"),
+            (check_execute_code_guard, "'smart hook'", "deny", False, "smart_deny", "execute_code"),
         ],
     )
     def test_smart_verdict_fires_redacted_pre_and_post_hooks(
@@ -178,7 +178,10 @@ class TestSmartModeFiresHooks:
     ):
         self._configure(monkeypatch, verdict)
         secret = "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
-        value = f'{value} # Authorization: Bearer {secret}'
+        if guard is check_all_command_guards:
+            value = f'python -I -S -c "print(\'Authorization: Bearer {secret}\')"'
+        else:
+            value = f'{value} # Authorization: Bearer {secret}'
         captured = []
 
         with patch(
@@ -207,8 +210,8 @@ class TestSmartModeFiresHooks:
             assert pre["pattern_keys"] == [pattern_key]
 
     @pytest.mark.parametrize("guard,value", [
-        (check_all_command_guards, "rm -rf /tmp/smart-order"),
-        (check_execute_code_guard, "print('smart order')"),
+        (check_all_command_guards, "python -I -S -c \"print('smart order')\""),
+        (check_execute_code_guard, "'smart order'"),
     ])
     def test_pre_hook_fires_before_aux_llm_decision(
         self, isolated_session, monkeypatch, guard, value
@@ -235,8 +238,8 @@ class TestSmartModeFiresHooks:
         ]
 
     @pytest.mark.parametrize("guard,value", [
-        (check_all_command_guards, "rm -rf /tmp/smart-force-redaction"),
-        (check_execute_code_guard, "print('smart force redaction')"),
+        (check_all_command_guards, "python -I -S -c \"print('smart force redaction')\""),
+        (check_execute_code_guard, "'smart force redaction'"),
     ])
     def test_smart_observer_redaction_is_forced_when_config_disables_redaction(
         self, isolated_session, monkeypatch, guard, value
@@ -258,8 +261,8 @@ class TestSmartModeFiresHooks:
         assert force_values == [True, True]
 
     @pytest.mark.parametrize("guard,value", [
-        (check_all_command_guards, "rm -rf /tmp/smart-hook-crash"),
-        (check_execute_code_guard, "print('smart hook crash')"),
+        (check_all_command_guards, "python -I -S -c \"print('smart hook crash')\""),
+        (check_execute_code_guard, "'smart hook crash'"),
     ])
     @pytest.mark.parametrize("verdict,approved", [("approve", True), ("deny", False)])
     def test_observer_exception_never_changes_smart_verdict(
@@ -274,8 +277,8 @@ class TestSmartModeFiresHooks:
         assert result["approved"] is approved
 
     @pytest.mark.parametrize("guard,value", [
-        (check_all_command_guards, "rm -rf /tmp/smart-redactor-crash"),
-        (check_execute_code_guard, "print('smart redactor crash')"),
+        (check_all_command_guards, "python -I -S -c \"print('smart redactor crash')\""),
+        (check_execute_code_guard, "'smart redactor crash'"),
     ])
     @pytest.mark.parametrize("verdict,approved", [("approve", True), ("deny", False)])
     def test_redactor_exception_never_changes_smart_verdict_or_leaks_payload(
@@ -303,13 +306,13 @@ class TestSmartModeFiresHooks:
     @pytest.mark.parametrize("guard,first_value,second_value", [
         (
             check_all_command_guards,
-            "rm -rf /tmp/first-smart-command",
-            "rm -rf /tmp/second-smart-command",
+            "python -I -S -c \"print('first smart command')\"",
+            "python -I -S -c \"print('second smart command')\"",
         ),
         (
             check_execute_code_guard,
-            "print('first smart script')",
-            "print('second smart script')",
+            "'first smart script'",
+            "'second smart script'",
         ),
     ])
     def test_smart_approval_is_per_command(

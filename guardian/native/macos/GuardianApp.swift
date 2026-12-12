@@ -1,168 +1,21 @@
 import AppKit
 import Foundation
-import LocalAuthentication
-import Security
 import WebKit
 import UserNotifications
 
-struct ChatMessage: Codable { let role: String; let text: String }
-
-struct Session: Codable, Identifiable {
-    var id: String
-    var title: String
-    var pinned: Bool
-    var archived: Bool
-    var messages: [ChatMessage]
-    var syncAccountID: String? = nil
-    var logicalSessionID: String? = nil
-    var workspacePath: String? = nil
-    var workspaceID: String? = nil
-    var repairTicketID: String? = nil
-    // Legacy unsynchronized conversations belong to the signed-out local profile.
-    var runtimeOwner: String? = nil
-}
-
-struct SideTask: Codable, Identifiable {
-    var id: String
-    var sessionID: String
-    var title: String
-    var state: String
-    var transcript: [ChatMessage]
-}
-
-struct ProviderConfig: Codable, Identifiable {
-    var id: String
-    var kind: String
-    var adapter: String
-    var title: String
-    var endpoint: String
-    var paused: Bool
-    var models: [String]
-    var lastRefresh: String
-    var authCode: String?
-    var authURL: String?
-}
-
-struct PendingCommandApproval: Codable, Identifiable {
-    var id: String
-    var command: String
-    var context: String
-    var reason: String
-    var reviewerFailure: String?
-    var gatewaySessionID: String?
-    var gatewayRequestID: String?
-    var gatewayRPCID: String?
-}
-
-struct AgentMemory: Codable, Identifiable {
-    var id: String
-    var text: String
-    var createdAt: String
-}
-
-/// A durable, human-editable instruction. Skills are data, never executable code:
-/// they only become model context when enabled and still cannot bypass approvals.
-struct AgentSkill: Codable, Identifiable {
-    var id: String
-    var name: String
-    var content: String
-    var enabled: Bool
-    var usageCount: Int
-    var updatedAt: String
-}
-
-struct AgentCapabilities: Codable {
-    var files: Bool = true
-    var terminal: Bool = true
-    var memory: Bool = true
-    var skills: Bool = true
-}
-
-struct AgentActivity: Codable, Identifiable {
-    var id: String
-    var tool: String
-    var summary: String
-    var state: String
-    var createdAt: String
-}
-
-/// A session-local harness status rendered beneath the latest model output.
-/// It is keyed by Guardian's local session/side-task ID, never a runtime ID.
-struct ModelRuntimeStatus: Codable {
-    var phase: String
-    var detail: String
-    var active: Bool
-    var updatedAt: String
-    var startedAt: String? = nil
-    var steps: [ModelProcessStep]? = nil
-}
-
-struct ModelProcessStep: Codable, Identifiable {
-    var id: String
-    var phase: String
-    var detail: String
-    var active: Bool
-    var createdAt: String
-}
-
-struct DesktopStore: Codable {
-    var sessions: [Session]
-    var selectedSessionID: String
-    var openSessionIDs: [String]
-    var sideTasks: [SideTask]
-    var selectedSideTaskID: String?
-    var providers: [ProviderConfig]
-    var modelHierarchy: [String]
-    var preferences: AppPreferences
-    var memories: [AgentMemory]
-    var skills: [AgentSkill]
-    var capabilities: AgentCapabilities
-    var activities: [AgentActivity]
-    var pendingApprovals: [PendingCommandApproval]
-    var runtimeStatuses: [String: ModelRuntimeStatus]
-
-    private enum CodingKeys: String, CodingKey { case sessions, selectedSessionID, openSessionIDs, sideTasks, selectedSideTaskID, providers, modelHierarchy, preferences, memories, skills, capabilities, activities, pendingApprovals, runtimeStatuses }
-    init(sessions: [Session], selectedSessionID: String, openSessionIDs: [String], sideTasks: [SideTask], selectedSideTaskID: String?, providers: [ProviderConfig], modelHierarchy: [String], preferences: AppPreferences, memories: [AgentMemory] = [], skills: [AgentSkill] = [], capabilities: AgentCapabilities = AgentCapabilities(), activities: [AgentActivity] = [], pendingApprovals: [PendingCommandApproval] = [], runtimeStatuses: [String: ModelRuntimeStatus] = [:]) {
-        self.sessions = sessions; self.selectedSessionID = selectedSessionID; self.openSessionIDs = openSessionIDs; self.sideTasks = sideTasks; self.selectedSideTaskID = selectedSideTaskID; self.providers = providers; self.modelHierarchy = modelHierarchy; self.preferences = preferences; self.memories = memories; self.skills = skills; self.capabilities = capabilities; self.activities = activities; self.pendingApprovals = pendingApprovals; self.runtimeStatuses = runtimeStatuses
-    }
-    init(from decoder: Decoder) throws {
-        let values = try decoder.container(keyedBy: CodingKeys.self)
-        let decodedSessions = try values.decodeIfPresent([Session].self, forKey: .sessions) ?? DesktopStore.defaultValue.sessions
-        sessions = decodedSessions
-        selectedSessionID = try values.decodeIfPresent(String.self, forKey: .selectedSessionID) ?? decodedSessions.first?.id ?? "main"
-        openSessionIDs = try values.decodeIfPresent([String].self, forKey: .openSessionIDs) ?? [selectedSessionID]
-        let availableSessionIDs = Set(decodedSessions.filter { !$0.archived }.map(\.id))
-        openSessionIDs = openSessionIDs.filter { availableSessionIDs.contains($0) }
-        if openSessionIDs.isEmpty { openSessionIDs = [selectedSessionID] }
-        sideTasks = try values.decodeIfPresent([SideTask].self, forKey: .sideTasks) ?? []
-        selectedSideTaskID = try values.decodeIfPresent(String.self, forKey: .selectedSideTaskID)
-        providers = try values.decodeIfPresent([ProviderConfig].self, forKey: .providers) ?? []
-        modelHierarchy = try values.decodeIfPresent([String].self, forKey: .modelHierarchy) ?? []
-        preferences = try values.decodeIfPresent(AppPreferences.self, forKey: .preferences) ?? AppPreferences()
-        if preferences.approvalReviewerHierarchy.isEmpty,
-           let legacyReviewer = preferences.commandReviewerModel,
-           !legacyReviewer.isEmpty {
-            preferences.approvalReviewerHierarchy = [legacyReviewer]
-        }
-        memories = try values.decodeIfPresent([AgentMemory].self, forKey: .memories) ?? []
-        skills = try values.decodeIfPresent([AgentSkill].self, forKey: .skills) ?? []
-        capabilities = try values.decodeIfPresent(AgentCapabilities.self, forKey: .capabilities) ?? AgentCapabilities()
-        activities = try values.decodeIfPresent([AgentActivity].self, forKey: .activities) ?? []
-        pendingApprovals = try values.decodeIfPresent([PendingCommandApproval].self, forKey: .pendingApprovals) ?? []
-        runtimeStatuses = try values.decodeIfPresent([String: ModelRuntimeStatus].self, forKey: .runtimeStatuses) ?? [:]
-    }
-}
-
 final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, UNUserNotificationCenterDelegate {
-    private let keychainService = "dev.guardian.desktop"
+    private let credentialVault: CredentialVault
     private var window: NSWindow!
     private var webView: WKWebView!
     private var bundledUIURL: URL?
     private var store = DesktopStore.defaultValue
+    private var storeLoadingFailed = false
+    private var codexSignInOperations: [String: UUID] = [:]
     private var codexDeviceSessions: [String: (deviceAuthID: String, userCode: String, interval: TimeInterval)] = [:]
-    // Keychain access is deliberately kept off the send path. Unsigned development
-    // builds can otherwise trigger an authorization sheet for every message.
+    // Filled only after durable vault writes or successful silent reads. Never
+    // prompt for system authorization on a send/refresh/background path.
     private var providerSecrets: [String: String] = [:]
+    private var providerCredentialEpochs: [String: String] = [:]
     private let hermesGateway: HermesGateway
     private let agrippaConnection: AgrippaConnection
     private let persistBoundary: ((DesktopStore) throws -> Void)?
@@ -170,21 +23,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private let modelNetworkBoundary: (URLRequest, @escaping (Data?, URLResponse?, Error?) -> Void) -> Void
     private var modelRefreshOperations: [String: UUID] = [:]
     private var modelRefreshState: [String: [String: String]] = [:]
+    private var modelComparisonOperations: [String: UUID] = [:]
+    private var modelComparisonState: [String: [String: Any]] = [:]
+    private let codexVersionNetworkBoundary: (URLRequest, @escaping (Data?, URLResponse?, Error?) -> Void) -> Void
+    private var codexVersionOperation: UUID?
+    private var codexVersionWaiters: [(String?) -> Void] = []
+    private var codexVersionState: [String: String] = [:]
     private let modePolicy = GuardianModePolicy()
     private let transportFence = GuardianCallbackFence()
     private var turnOperations: [String: UUID] = [:]
     private var transportWasOnline = false
     private var transportIdentity = ""
     private var actionErrors: [(String, String)] = []
+    private lazy var conversations = ManagedConversationCoordinator(
+        read: { [unowned self] in self.store },
+        publish: { [unowned self] in self.store = $0 },
+        persist: { [unowned self] in
+            let ok = self.persistStore($0)
+            if !ok { self.storeLoadingFailed = true }
+            return ok
+        }, owner: { [unowned self] in self.runtimeOwner },
+        allowed: { [unowned self] action in self.mayStartTurn(action) },
+        call: { [unowned self] method, params, completion in
+            guard let environment = self.secretEnvironment(action: "conversation") else { completion(["error": "Credentials unavailable.", "not_dispatched": true]); return }
+            let targets = Set(["conversation_id", "parent_conversation_id", "child_conversation_id"].compactMap { params[$0] as? String })
+            let synchronized = self.store.sessions.contains { targets.contains($0.id) && $0.syncAccountID != nil }
+            self.hermesGateway.conversationCall(method, params: params,
+                configuration: HermesHarnessConfiguration.yaml(store: self.store), environment: environment,
+                requiresConfiguration: synchronized, completion: completion)
+        }, bind: { [unowned self] in self.hermesGateway.bind(localID: $0, runtimeID: $1) },
+        busy: { [unowned self] in self.sessionHasWork($0) },
+        stateChanged: { [unowned self] in self.pushState() },
+        error: { [unowned self] in self.reportActionError(action: $0, message: $1) },
+        turnStarted: { [unowned self] id in
+            self.trackTurn(id); self.setRuntimeStatus(sessionID: id, phase: "thinking", detail: "Thinking")
+            self.pushState()
+        }, turnFinished: { [unowned self] id in
+            self.hermesGateway.endManagedTurn(id)
+            self.finishTurn(id); self.setRuntimeStatus(sessionID: id, phase: "ready", detail: "Operation ended; see saved result", active: false)
+            self.saveStore(); self.pushState(); self.accountChanged()
+        })
     init(store: DesktopStore = .defaultValue, gateway: HermesGateway = HermesGateway(),
-         agrippa: AgrippaConnection = AgrippaConnection(), persist: ((DesktopStore) throws -> Void)? = nil,
+         agrippa: AgrippaConnection? = nil, credentialVault: CredentialVault = .shared,
+         persist: ((DesktopStore) throws -> Void)? = nil,
          modelCredential: ((String) -> String?)? = nil,
          modelNetwork: @escaping (URLRequest, @escaping (Data?, URLResponse?, Error?) -> Void) -> Void = { request, completion in
-             URLSession.shared.dataTask(with: request, completionHandler: completion).resume()
-         }) {
-        self.store = store; self.hermesGateway = gateway; self.agrippaConnection = agrippa
+             let configuration = URLSessionConfiguration.ephemeral
+             configuration.urlCache = nil
+             configuration.httpCookieStorage = nil
+             configuration.urlCredentialStorage = nil
+             configuration.timeoutIntervalForResource = 25
+             let session = URLSession(configuration: configuration)
+             session.dataTask(with: request) { data, response, error in
+                 completion(data, response, error)
+                 session.finishTasksAndInvalidate()
+             }.resume()
+         }, codexVersionNetwork: ((URLRequest, @escaping (Data?, URLResponse?, Error?) -> Void) -> Void)? = nil) {
+        self.store = store; self.hermesGateway = gateway
+        self.credentialVault = credentialVault
+        self.agrippaConnection = agrippa ?? AgrippaConnection(credentialVault: credentialVault)
         self.persistBoundary = persist
         self.modelCredentialBoundary = modelCredential; self.modelNetworkBoundary = modelNetwork
+        self.codexVersionNetworkBoundary = codexVersionNetwork ?? modelNetwork
         super.init()
     }
     private var guardianAccount: String?
@@ -193,14 +93,95 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private var notifiedTickets = Set<String>()
     private var syncTimer: Timer?
 
+    #if GUARDIAN_UI_ACCEPTANCE
+    // Compiled only into the separate synthetic acceptance target, never release.
+    var acceptanceActionGate: ((String) -> Bool)?
+    var acceptanceDidLoad: (() -> Void)?
+    var acceptanceFocusObserverSource: String?
+    var acceptanceFocusEvent: (([String: Any]) -> Void)?
+    private var acceptanceEventMonitor: Any?
+    private var acceptanceWindowObservers: [NSObjectProtocol] = []
+
+    func acceptanceNativeFocusState() -> [String: Any] {
+        let responder = window?.firstResponder
+        let responderView = responder as? NSView
+        return ["applicationActive": NSApp.isActive,
+                "windowKey": window?.isKeyWindow ?? false,
+                "windowMain": window?.isMainWindow ?? false,
+                "windowVisible": window?.isVisible ?? false,
+                "windowMiniaturized": window?.isMiniaturized ?? false,
+                "windowOcclusionVisible": window?.occlusionState.contains(.visible) ?? false,
+                "windowNumber": window?.windowNumber ?? -1,
+                "backingScale": window?.backingScaleFactor ?? 0,
+                "firstResponder": responder.map { NSStringFromClass(type(of: $0)) } ?? "none",
+                "responderInWebView": responder === webView || (responderView?.isDescendant(of: webView) ?? false)]
+    }
+
+    func acceptanceFocusSnapshot(_ source: String, completion: @escaping ([String: Any]) -> Void) {
+        let before = acceptanceNativeFocusState()
+        webView.evaluateJavaScript(source) { [weak self] result, error in
+            guard let self else { return }
+            var record: [String: Any] = ["nativeBefore": before, "nativeAfter": self.acceptanceNativeFocusState()]
+            if let text = result as? String, let data = text.data(using: .utf8),
+               let dom = try? JSONSerialization.jsonObject(with: data) { record["dom"] = dom }
+            if let error { record["error"] = error.localizedDescription }
+            completion(record)
+        }
+    }
+
+    private func acceptanceInstallFocusDiagnostics() {
+        guard acceptanceFocusEvent != nil else { return }
+        // App-local observation only: no global input capture, text, or event changes.
+        acceptanceEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown]) { [weak self] event in
+            if let self, event.window === self.window {
+                self.acceptanceFocusEvent?(["source": "appkit-input", "type": String(describing: event.type),
+                    "native": self.acceptanceNativeFocusState()])
+            }
+            return event
+        }
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+                     NSWindow.didBecomeMainNotification, NSWindow.didResignMainNotification] {
+            acceptanceWindowObservers.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] note in
+                guard let self else { return }
+                self.acceptanceFocusEvent?(["source": "appkit-window", "type": note.name.rawValue,
+                    "native": self.acceptanceNativeFocusState()])
+            })
+        }
+    }
+
+    func acceptanceSnapshot(_ completion: @escaping (Any?, Error?) -> Void) {
+        // Read-only smoke evidence, not user-interaction or computer-use proof.
+        webView.evaluateJavaScript("JSON.stringify({title:document.title,prompt:!!document.getElementById('prompt'),sendDisabled:document.querySelector('button.send')?.disabled,guidance:document.querySelector('.composer-block')?.textContent,sessionCount:state.sessions.length})", completionHandler: completion)
+    }
+    #endif
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        loadStore()
+        #if GUARDIAN_UI_ACCEPTANCE
+        precondition(persistBoundary != nil && acceptanceActionGate != nil,
+                     "Acceptance requires injected persistence and an action allowlist")
+        #else
+        guard loadStore() else {
+            let alert = NSAlert()
+            alert.messageText = localized("Cannot safely open desktop conversations", "无法安全打开本机对话")
+            alert.informativeText = localized("The session file could not be read or migrated. It has not been replaced with an empty store. Check local storage or reopen it with a compatible Guardian version.", "无法读取或迁移会话文件。原文件仍然保留。请检查本机存储，或使用兼容的 Guardian 版本打开。")
+            alert.addButton(withTitle: localized("Quit", "退出"))
+            alert.runModal(); NSApp.terminate(nil); return
+        }
+        prepareSavedProviderCredentials()
+        #endif
         configureHermesGateway()
         normalizeSelection()
         installMainMenu()
         let controller = WKUserContentController()
         controller.add(self, name: "guardian")
         let config = WKWebViewConfiguration()
+        #if GUARDIAN_UI_ACCEPTANCE
+        config.websiteDataStore = .nonPersistent()
+        if let source = acceptanceFocusObserverSource, acceptanceFocusEvent != nil {
+            controller.add(self, name: "guardianAcceptanceFocus")
+            controller.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        }
+        #endif
         config.userContentController = controller
         webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = self
@@ -211,20 +192,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
+        #if GUARDIAN_UI_ACCEPTANCE
+        window.title = "Guardian Acceptance — SYNTHETIC / OFFLINE"
+        #else
         window.title = "Guardian"
+        #endif
         window.minSize = NSSize(width: 720, height: 500)
         window.contentView = webView
         window.center()
         window.makeKeyAndOrderFront(nil)
+        #if GUARDIAN_UI_ACCEPTANCE
+        acceptanceInstallFocusDiagnostics()
+        #endif
         guard let url = Bundle.main.url(forResource: "GuardianUI", withExtension: "html") else { return }
         bundledUIURL = url.standardizedFileURL
         webView.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
+        #if !GUARDIAN_UI_ACCEPTANCE
         UNUserNotificationCenter.current().delegate = self
         syncTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in self?.refreshGuardian(start: false) }
         startConnectionServices()
+        #endif
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        #if GUARDIAN_UI_ACCEPTANCE
+        if let monitor = acceptanceEventMonitor { NSEvent.removeMonitor(monitor) }
+        acceptanceWindowObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        #endif
         agrippaConnection.stop()
         hermesGateway.stop()
     }
@@ -235,8 +229,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func openExternalIfAllowed(_ url: URL?) {
+        #if GUARDIAN_UI_ACCEPTANCE
+        return // Acceptance never launches another application or an external URL.
+        #else
         guard let url, let scheme = url.scheme?.lowercased(), ["http", "https", "mailto"].contains(scheme) else { return }
         NSWorkspace.shared.open(url)
+        #endif
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
@@ -260,15 +258,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         return nil
     }
 
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { pushState() }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        pushState()
+        #if GUARDIAN_UI_ACCEPTANCE
+        acceptanceDidLoad?()
+        #endif
+    }
 
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
         let alert = NSAlert()
         alert.messageText = "Guardian"
         alert.informativeText = message
-        alert.addButton(withTitle: "Confirm")
-        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: localized("Confirm", "确认"))
+        alert.addButton(withTitle: localized("Cancel", "取消"))
         completionHandler(alert.runModal() == .alertFirstButtonReturn)
     }
 
@@ -281,12 +284,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
         field.stringValue = defaultText ?? ""
         alert.accessoryView = field
-        alert.addButton(withTitle: "Save")
-        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: localized("Save", "保存"))
+        alert.addButton(withTitle: localized("Cancel", "取消"))
         completionHandler(alert.runModal() == .alertFirstButtonReturn ? field.stringValue : nil)
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        #if GUARDIAN_UI_ACCEPTANCE
+        if message.name == "guardianAcceptanceFocus" {
+            guard message.frameInfo.isMainFrame, isBundledUIURL(message.frameInfo.request.url),
+                  let body = message.body as? [String: Any], acceptanceFocusObserverSource != nil else { return }
+            // Diagnostic messages cannot dispatch actions or alter focus/state.
+            acceptanceFocusEvent?(["source": "dom", "observation": body, "native": acceptanceNativeFocusState()])
+            return
+        }
+        #endif
         guard message.name == "guardian",
               message.frameInfo.isMainFrame,
               isBundledUIURL(message.frameInfo.request.url),
@@ -299,6 +311,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     // The WebKit origin/frame gate stays above this shared production dispatcher.
     func handleAction(_ action: String, payload: [String: Any] = [:]) {
         dispatchPrecondition(condition: .onQueue(.main))
+        #if GUARDIAN_UI_ACCEPTANCE
+        guard acceptanceActionGate?(action) == true else {
+            reportActionError(action: action, message: "Disabled in the synthetic offline acceptance build.")
+            return
+        }
+        #endif
+        guard !storeLoadingFailed else {
+            reportActionError(action: action, message: "Desktop storage is unavailable. Restart after resolving the session-file error; no further changes will be saved."); return
+        }
         if action == "connection.setMode" { setConnectionMode(payload["mode"] as? String); return }
         if action.hasPrefix("agrippa.") {
             performTransportAction(String(action.dropFirst("agrippa.".count)), payload: payload); return
@@ -308,6 +329,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             reportActionError(action: action, message: modePolicy.busyReason ?? "Connection change in progress."); return
         }
         switch action {
+        case "credentialVault.authorize":
+            do { try credentialVault.authorize() }
+            catch { reportActionError(action: action, message: CredentialVault.message(for: error)) }
+            pushState()
+            return
         case "guardian.enableSync":
             enableSync()
         case "guardian.notifications":
@@ -322,6 +348,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             openRepair(string(payload, "ticket_id"))
         case "guardian.enroll":
             enrollDevice(string(payload, "device_id"))
+        case "session.export":
+            exportConversation(string(payload, "id"))
+            return
         case "session.new":
             createNewSession()
         case "session.select":
@@ -357,7 +386,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         case "app.quit":
             NSApp.terminate(nil)
         case "message.send":
-            sendMainMessage(string(payload, "text"))
+            let id = string(payload, "sessionID", fallback: store.selectedSessionID)
+            guard let session = store.sessions.first(where: { $0.id == id && mayUseRuntime($0) && !$0.archived }), id == store.selectedSessionID else {
+                reportActionError(action: action, message: "The conversation changed. Check the selected conversation before sending.")
+                return
+            }
+            if session.repairTicketID != nil || (session.logicalSessionID != nil && session.canonicalBinding == nil) {
+                sendMainMessage(string(payload, "text")); return
+            } else if activeModel() == nil {
+                reportActionError(action: action, message: "Configure an execution model in Settings before sending.")
+            } else { conversations.submit(id, text: string(payload, "text")) }
+        case "conversation.workspace":
+            chooseConversationWorkspace(string(payload, "sessionID")); return
+        case "conversation.hatch":
+            conversations.hatch(HatchRequest(operationID: string(payload, "operationID"), parentSessionID: string(payload, "parentSessionID"),
+                parentMessageID: string(payload, "parentMessageID"), expectedRevision: string(payload, "expectedRevision"), title: string(payload, "title")))
+            return
+        case "conversation.reconcile":
+            conversations.reconcile(string(payload, "operationID")); return
+        case "conversation.cancel":
+            conversations.cancel(string(payload, "sessionID"), operationID: string(payload, "operationID")); return
+        case "conversation.summary.generate":
+            guard activeModel() != nil else { return }
+            conversations.generateSummary(string(payload, "sessionID")); return
+        case "conversation.summary.attach":
+            conversations.attachSummary(childID: string(payload, "sessionID"), summaryID: string(payload, "summaryOperationID"), operationID: string(payload, "operationID")); return
+
         case "command.approve":
             resolveCommandApproval(id: string(payload, "id"), approved: true)
         case "command.reject":
@@ -388,7 +442,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             default: break
             }
         case "task.start":
-            startSideTask(string(payload, "title"), sessionID: string(payload, "sessionID"))
+            startSideTask(string(payload, "title"), sessionID: string(payload, "sessionID")); return
         case "task.select":
             if let id = payload["id"] as? String,
                let task = store.sideTasks.first(where: { $0.id == id }),
@@ -416,33 +470,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             let id = string(payload, "id")
             updateProvider(payload) { $0.paused.toggle() }
             invalidateModelRefresh(id)
+            codexSignInOperations[id] = nil; codexDeviceSessions[id] = nil
+            updateProvider(payload) { $0.authCode = nil; $0.authURL = nil }
         case "provider.delete":
             deleteProvider(string(payload, "id"))
         case "provider.refresh":
             refreshLocalModels(id: string(payload, "id"))
         case "models.refresh":
             refreshLocalModels()
+        case "codex.version.refresh":
+            if codexVersionOperation == nil { resolveLatestCodexVersion { _ in } }
+            return
+        case "provider.compareModels":
+            compareModelCatalogs(id: string(payload, "id"), version: string(payload, "version"))
+            pushState()
+            return
+        case "provider.credentials":
+            guard connectionBusyReason == nil else {
+                reportActionError(action: action, message: "Finish running work before replacing model credentials."); return
+            }
+            let id = string(payload, "id"), secret = string(payload, "apiKey")
+            guard let provider = store.providers.first(where: { $0.id == id && $0.adapter != "openai_codex" }),
+                  !secret.isEmpty, secret.utf8.count <= 131_072,
+                  prepareCredentialStorage(action: action) else { return }
+            do {
+                try saveProviderSecret(id: id, secret: secret)
+                updateProvider(payload) { $0.hasCredential = true }
+                hermesGateway.stop() // The next turn must launch with the replacement key.
+                invalidateModelRefresh(id)
+                refresh(provider: provider)
+            } catch { reportActionError(action: action, message: CredentialVault.message(for: error)) }
         case "provider.connect":
             startCodexDeviceCode(providerID: string(payload, "id"))
-        case "model.enable":
-            enableModel(string(payload, "model"), at: payload["index"] as? Int)
-        case "model.disable":
-            store.modelHierarchy.removeAll { $0 == string(payload, "model") }
-        case "model.reorder":
-            reorderModel(from: payload["from"] as? Int, to: payload["to"] as? Int)
-        case "approvalReviewer.enable":
-            enableApprovalReviewer(string(payload, "model"), at: payload["index"] as? Int)
-        case "approvalReviewer.disable":
-            store.preferences.approvalReviewerHierarchy.removeAll { $0 == string(payload, "model") }
-        case "approvalReviewer.reorder":
-            reorderApprovalReviewer(from: payload["from"] as? Int, to: payload["to"] as? Int)
+        case "model.select", "model.enable", "model.disable", "model.reorder",
+             "approvalReviewer.enable", "approvalReviewer.disable", "approvalReviewer.reorder":
+            editRoutes(action, payload); return
         case "preference.update":
-            updatePreferences(payload)
+            if payload["commandReviewerModel"] is String || payload["autoMode"] is Bool {
+                editRoutes(action, payload); return
+            }
+            updatePreferences(payload, in: &store.preferences)
+            if payload["language"] != nil, window != nil { installMainMenu() }
         default:
             if !action.isEmpty { reportActionError(action: action, message: "Unsupported action") }
         }
         saveStore()
         pushState()
+    }
+
+    private func localized(_ english: String, _ chinese: String) -> String {
+        store.preferences.usesChinese ? chinese : english
     }
 
     private func installMainMenu() {
@@ -451,25 +528,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let appItem = NSMenuItem()
         menuBar.addItem(appItem)
         let appMenu = NSMenu(title: "Guardian")
-        appMenu.addItem(withTitle: "Quit Guardian", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: localized("Quit Guardian", "退出 Guardian"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
 
         let fileItem = NSMenuItem()
         menuBar.addItem(fileItem)
-        let fileMenu = NSMenu(title: "File")
-        let newSession = NSMenuItem(title: "New Session", action: #selector(createNewSessionFromMenu(_:)), keyEquivalent: "n")
+        let fileMenu = NSMenu(title: localized("File", "文件"))
+        let newSession = NSMenuItem(title: localized("New Session", "新建对话"), action: #selector(createNewSessionFromMenu(_:)), keyEquivalent: "n")
         newSession.target = self
         fileMenu.addItem(newSession)
-        fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        fileMenu.addItem(withTitle: localized("Close Window", "关闭窗口"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         fileItem.submenu = fileMenu
 
         let editItem = NSMenuItem()
         menuBar.addItem(editItem)
-        let editMenu = NSMenu(title: "Edit")
-        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let editMenu = NSMenu(title: localized("Edit", "编辑"))
+        editMenu.addItem(withTitle: localized("Cut", "剪切"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: localized("Copy", "复制"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: localized("Paste", "粘贴"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: localized("Select All", "全选"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editItem.submenu = editMenu
         NSApp.mainMenu = menuBar
     }
@@ -488,11 +565,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         pushState()
     }
 
+    private func exportConversation(_ id: String) {
+        guard let window, let session = store.sessions.first(where: { $0.id == id && mayUseRuntime($0) }) else { return }
+        let owner = runtimeOwner, chinese = store.preferences.usesChinese
+        let panel = NSSavePanel()
+        panel.title = chinese ? "导出对话" : "Export conversation"
+        let title = session.title.components(separatedBy: CharacterSet(charactersIn: "/:").union(.controlCharacters)).joined(separator: "-")
+        panel.nameFieldStringValue = String(title.prefix(60)) + ".md"
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .OK, let url = panel.url, self.runtimeOwner == owner else { return }
+            do {
+                try session.markdownExport(chinese: chinese).write(to: url, atomically: true, encoding: .utf8)
+            } catch {
+                self.reportActionError(action: "session.export", message: chinese ? "无法保存对话，请检查文件夹权限和剩余空间。" : "Could not save the conversation. Check folder permissions and free space.")
+            }
+        }
+    }
+
     private func createNewSession() {
-        guard modePolicy.transition == nil else { return }
+        guard !storeLoadingFailed, modePolicy.transition == nil else { return }
         // One blank, non-archived conversation is enough: New session and ⌘N
         // both return to it instead of accumulating empty tabs.
-        if let empty = store.sessions.first(where: { !$0.archived && $0.messages.isEmpty && $0.syncAccountID == nil && $0.repairTicketID == nil && mayUseRuntime($0) }) {
+        if let empty = store.sessions.first(where: { !$0.archived && $0.messages.isEmpty && $0.fork == nil && $0.syncAccountID == nil && $0.repairTicketID == nil && mayUseRuntime($0) }) {
             store.selectedSessionID = empty.id
             if !store.openSessionIDs.contains(empty.id) { store.openSessionIDs.append(empty.id) }
             store.selectedSideTaskID = nil
@@ -516,8 +610,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         return owner == runtimeOwner
     }
 
+    @discardableResult private func commitDesktopChange(_ candidate: DesktopStore) -> Bool {
+        guard persistStore(candidate) else { pushState(); return false }
+        store = candidate
+        pushState()
+        return true
+    }
+
     private func sendMainMessage(_ text: String) {
-        guard mayStartTurn("message.send") else { return }
+        guard mayStartTurn("message.send"), let environment = secretEnvironment(action: "message.send") else { return }
         guard !text.isEmpty, let index = selectedSessionIndex else { return }
         guard mayUseRuntime(store.sessions[index]) else {
             reportActionError(action: "message.send", message: "This conversation belongs to another runtime profile. Switch accounts or start a new conversation."); return
@@ -525,32 +626,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         guard store.runtimeStatuses[store.sessions[index].id]?.active != true else {
             reportActionError(action: "message.send", message: "Wait for this conversation's current turn to finish."); return
         }
-        store.sessions[index].runtimeOwner = runtimeOwner
         if let owner = store.sessions[index].syncAccountID, owner != guardianAccount {
             reportActionError(action: "message.send", message: "Sign in to the account that owns this session."); return
         }
-        store.sessions[index].messages.append(ChatMessage(role: "user", text: text))
+        var candidate = store
+        candidate.sessions[index].runtimeOwner = runtimeOwner
+        candidate.sessions[index].messages.append(ChatMessage(role: "user", text: text))
         guard activeModel() != nil else {
-            store.sessions[index].messages.append(ChatMessage(role: "assistant", text: "Add a provider account or API endpoint in Settings → Providers, refresh its models, then add one to the model hierarchy."))
+            candidate.sessions[index].messages.append(ChatMessage(role: "assistant", text: "Add a provider account or API endpoint in Settings → Providers, refresh its models, then add one to the model hierarchy."))
+            commitDesktopChange(candidate)
             return
         }
-        let sessionID = store.sessions[index].id
-        setRuntimeStatus(sessionID: sessionID, phase: "thinking", detail: "Thinking")
-        saveStore(); pushState()
-        let history = Array(store.sessions[index].messages.dropLast())
-        let selected = store.sessions[index]
+        let selected = candidate.sessions[index]
+        let sessionID = selected.id
+        let history = Array(selected.messages.dropLast())
         let sync: HermesGateway.SyncSession? = {
             guard selected.repairTicketID == nil, let account = selected.syncAccountID,
                   let logical = selected.logicalSessionID, let cwd = selected.workspacePath else { return nil }
             return HermesGateway.SyncSession(accountID: account, logicalID: logical, cwd: cwd, workspaceID: selected.workspaceID)
         }()
         guard selected.syncAccountID == nil || selected.repairTicketID != nil || sync != nil else {
-            setRuntimeStatus(sessionID: sessionID, phase: "error", detail: "Synchronized workspace mapping is incomplete; recovery is required.", active: false)
-            saveStore(); pushState(); return
+            candidate.runtimeStatuses[sessionID] = runtimeStatus(sessionID: sessionID, phase: "error", detail: "Synchronized workspace mapping is incomplete; recovery is required.", active: false)
+            commitDesktopChange(candidate); return
         }
+        candidate.runtimeStatuses[sessionID] = runtimeStatus(sessionID: sessionID, phase: "thinking", detail: "Thinking")
+        guard commitDesktopChange(candidate) else { return }
         trackTurn(sessionID)
         hermesGateway.submit(localSessionID: sessionID, title: selected.title, priorMessages: history, prompt: text,
-                            configuration: HermesHarnessConfiguration.yaml(store: store), environment: hermesSecretEnvironment(),
+                            configuration: HermesHarnessConfiguration.yaml(store: store), environment: environment,
                             sync: sync, requiresExistingRuntime: selected.repairTicketID != nil)
     }
 
@@ -566,11 +669,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func startSideTask(_ title: String, sessionID: String) {
-        guard mayStartTurn("task.start") else { return }
+        guard mayStartTurn("task.start"), let environment = secretEnvironment(action: "task.start") else { return }
         guard !title.isEmpty, sessionID == store.selectedSessionID,
-              let session = store.sessions.first(where: { $0.id == sessionID && !$0.archived }), mayUseRuntime(session) else { return }
-        if let index = store.sessions.firstIndex(where: { $0.id == sessionID }) {
-            store.sessions[index].runtimeOwner = runtimeOwner
+              let session = store.sessions.first(where: { $0.id == sessionID && !$0.archived }), mayUseRuntime(session) else {
+            reportActionError(action: "task.start", message: "The conversation changed. Check the selected conversation before sending.")
+            return
+        }
+        guard session.fork == nil else {
+            reportActionError(action: "task.start", message: "Use Continue in hatched conversation to preserve this child's canonical context; legacy Side tasks cannot branch a canonical hatch."); return
+        }
+        var candidate = store
+        if let index = candidate.sessions.firstIndex(where: { $0.id == sessionID }) {
+            candidate.sessions[index].runtimeOwner = runtimeOwner
         }
         // A side task is independent at execution time, but it starts with a
         // bounded snapshot of the main conversation so it can use the current
@@ -581,28 +691,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             ChatMessage(role: "system", text: "Main-conversation context snapshot:\n\(recentContext.isEmpty ? "No prior messages." : recentContext)"),
             ChatMessage(role: "user", text: title)
         ])
-        store.sideTasks.insert(task, at: 0)
-        store.selectedSideTaskID = task.id
-        setRuntimeStatus(sessionID: task.id, phase: "thinking", detail: "Thinking")
+        candidate.sideTasks.insert(task, at: 0)
+        candidate.selectedSideTaskID = task.id
         guard activeModel() != nil else {
-            if let index = store.sideTasks.firstIndex(where: { $0.id == task.id }) {
-                store.sideTasks[index].state = "needs model"
-                setRuntimeStatus(sessionID: task.id, phase: "needs model", detail: "Configure a model to continue", active: false)
-                store.sideTasks[index].transcript.append(ChatMessage(role: "system", text: "No active model is available. Add a provider model to the hierarchy, then message this side task to continue."))
-            }
+            candidate.sideTasks[0].state = "needs model"
+            candidate.runtimeStatuses[task.id] = runtimeStatus(sessionID: task.id, phase: "needs model", detail: "Configure a model to continue", active: false)
+            candidate.sideTasks[0].transcript.append(ChatMessage(role: "system", text: "No active model is available. Add a provider model to the hierarchy, then message this side task to continue."))
+            commitDesktopChange(candidate)
             return
         }
+        candidate.runtimeStatuses[task.id] = runtimeStatus(sessionID: task.id, phase: "thinking", detail: "Thinking")
+        guard commitDesktopChange(candidate) else { return }
         trackTurn(task.id)
         hermesGateway.submit(localSessionID: task.id, title: task.title, priorMessages: Array(task.transcript.dropLast()), prompt: task.transcript.last?.text ?? task.title,
-                            configuration: HermesHarnessConfiguration.yaml(store: store), environment: hermesSecretEnvironment(), isolatedToConversation: true)
+                            configuration: HermesHarnessConfiguration.yaml(store: store), environment: environment, isolatedToConversation: true)
     }
 
     private func sendTaskMessage(id: String, text: String) {
-        guard mayStartTurn("task.message") else { return }
-        guard !text.isEmpty, let index = store.sideTasks.firstIndex(where: { $0.id == id }) else { return }
-        guard store.sideTasks[index].sessionID == store.selectedSessionID,
+        guard mayStartTurn("task.message"), let environment = secretEnvironment(action: "task.message") else { return }
+        guard !text.isEmpty, let index = store.sideTasks.firstIndex(where: { $0.id == id }),
+              store.sideTasks[index].sessionID == store.selectedSessionID,
               store.sessions.contains(where: { $0.id == store.selectedSessionID && !$0.archived && mayUseRuntime($0) }),
-              !["running", "intervened", "ending", "summarizing", "merged"].contains(store.sideTasks[index].state) else { return }
+              !["running", "intervened", "ending", "summarizing", "merged"].contains(store.sideTasks[index].state) else {
+            reportActionError(action: "task.message", message: "This task cannot accept a message right now. Check its status.")
+            return
+        }
         store.sideTasks[index].transcript.append(ChatMessage(role: "user", text: text))
         store.sideTasks[index].state = "running"
         setRuntimeStatus(sessionID: id, phase: "thinking", detail: "Thinking")
@@ -614,7 +727,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
         trackTurn(id)
         hermesGateway.submit(localSessionID: id, title: store.sideTasks[index].title, priorMessages: Array(store.sideTasks[index].transcript.dropLast()), prompt: text,
-                            configuration: HermesHarnessConfiguration.yaml(store: store), environment: hermesSecretEnvironment(), isolatedToConversation: true)
+                            configuration: HermesHarnessConfiguration.yaml(store: store), environment: environment, isolatedToConversation: true)
     }
 
     private func interveneTask(_ id: String) {
@@ -646,7 +759,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func beginSideTaskHandoff(_ id: String) {
-        guard mayStartTurn("task.end") else { return }
+        guard mayStartTurn("task.end"), let environment = secretEnvironment(action: "task.end") else { return }
         guard let taskIndex = store.sideTasks.firstIndex(where: { $0.id == id }),
               store.sessions.contains(where: { $0.id == store.sideTasks[taskIndex].sessionID && !$0.archived && mayUseRuntime($0) }) else { return }
         let task = store.sideTasks[taskIndex]
@@ -670,7 +783,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         """
         trackTurn(id)
         hermesGateway.submit(localSessionID: id, title: "Handoff: \(task.title)", priorMessages: store.sideTasks[taskIndex].transcript, prompt: handoffPrompt,
-                            configuration: HermesHarnessConfiguration.yaml(store: store), environment: hermesSecretEnvironment(), isolatedToConversation: true)
+                            configuration: HermesHarnessConfiguration.yaml(store: store), environment: environment, isolatedToConversation: true)
     }
 
     private func boundedSideTaskContext(from messages: [ChatMessage]) -> String {
@@ -707,25 +820,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private func deleteSession(_ id: String?) {
         guard let id, store.sessions.contains(where: { $0.id == id && mayUseRuntime($0) }), !sessionHasWork(id) else { return }
-        store.sessions.removeAll { $0.id == id }
-        store.sideTasks.removeAll { $0.sessionID == id }
-        if !store.sideTasks.contains(where: { $0.id == store.selectedSideTaskID }) { store.selectedSideTaskID = nil }
-        store.openSessionIDs.removeAll { openID in
-            openID == id || !store.sessions.contains(where: { $0.id == openID && !$0.archived && mayUseRuntime($0) })
+        do {
+            let candidate = try store.removingConversation(id, owner: runtimeOwner)
+            // A child deletion and its receipt tombstone are one atomic candidate.
+            guard persistStore(candidate) else { storeLoadingFailed = true; return }
+            store = candidate
+        } catch {
+            reportActionError(action: "session.delete", message: error.localizedDescription)
         }
-        if store.sessions.isEmpty { createNewSession(); return }
-        if !store.sessions.contains(where: { $0.id == store.selectedSessionID && !$0.archived && mayUseRuntime($0) }) {
-            if let next = store.openSessionIDs.first ?? store.sessions.first(where: { !$0.archived && mayUseRuntime($0) })?.id {
-                store.selectedSessionID = next
-                store.selectedSideTaskID = nil
-            } else { createNewSession(); return }
-        }
-        if store.openSessionIDs.isEmpty { store.openSessionIDs = [store.selectedSessionID] }
     }
 
     private func duplicateSession(_ id: String) {
-        guard let source = store.sessions.first(where: { $0.id == id && mayUseRuntime($0) }) else { return }
-        let copy = Session(id: shortID(), title: source.title + " copy", pinned: false, archived: false, messages: source.messages, runtimeOwner: source.runtimeOwner ?? source.syncAccountID.map { "https://agrippa.wh1spered.com|" + $0 } ?? "local")
+        guard let source = store.sessions.first(where: { $0.id == id && $0.fork == nil && mayUseRuntime($0) }) else { return }
+        let copiedMessages = source.messages.map { message -> ChatMessage in
+            var copy = message; copy.canonicalAnchor = nil; return copy
+        }
+        let copy = Session(id: shortID(), title: source.title + " copy", pinned: false, archived: false, messages: copiedMessages, runtimeOwner: source.runtimeOwner ?? source.syncAccountID.map { "https://agrippa.wh1spered.com|" + $0 } ?? "local")
         store.sessions.insert(copy, at: 0)
         store.openSessionIDs.append(copy.id)
         store.selectedSessionID = copy.id
@@ -751,8 +861,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let title = string(payload, "title", fallback: "Local runtime")
         let endpoint = string(payload, "endpoint")
         let id = shortID()
-        if let apiKey = payload["apiKey"] as? String, !apiKey.isEmpty { saveProviderSecret(id: id, secret: apiKey) }
-        let provider = ProviderConfig(id: id, kind: kind, adapter: adapter, title: title, endpoint: endpoint, paused: false, models: [], lastRefresh: kind == "subscription" ? "Awaiting sign-in" : "Not refreshed")
+        if adapter == "openai_codex", !prepareCredentialStorage(action: "provider.create") { return nil }
+        if let apiKey = payload["apiKey"] as? String, !apiKey.isEmpty {
+            guard apiKey.utf8.count <= 131_072, prepareCredentialStorage(action: "provider.create") else { return nil }
+            do { try saveProviderSecret(id: id, secret: apiKey) }
+            catch { reportActionError(action: "provider.create", message: CredentialVault.message(for: error)); return nil }
+        }
+        let provider = ProviderConfig(id: id, kind: kind, adapter: adapter, title: title, endpoint: endpoint, paused: false, models: [], lastRefresh: kind == "subscription" ? "Awaiting sign-in" : "Not refreshed", hasCredential: (payload["apiKey"] as? String)?.isEmpty == false ? true : nil)
         store.providers.append(provider)
         return provider
     }
@@ -763,15 +878,177 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func deleteProvider(_ id: String) {
+        guard let provider = store.providers.first(where: { $0.id == id }) else { return }
+        guard connectionBusyReason == nil else {
+            reportActionError(action: "provider.delete", message: "Finish running work before removing a model account."); return
+        }
+        if modelCredentialBoundary == nil && (provider.kind != "local" || provider.hasCredential == true) {
+            do { try deleteProviderSecret(id: id) }
+            catch { reportActionError(action: "provider.delete", message: CredentialVault.message(for: error)); return }
+        }
         invalidateModelRefresh(id)
+        codexDeviceSessions[id] = nil
+        codexSignInOperations[id] = nil
+        providerCredentialEpochs[id] = nil
+        providerSecrets[id] = nil
         store.providers.removeAll { $0.id == id }
+        hermesGateway.stop()
+        if store.preferences.singleModel?.hasPrefix("\(id)/") == true { store.preferences.singleModel = nil }
         store.modelHierarchy.removeAll { $0.hasPrefix("\(id)/") }
-        if modelCredentialBoundary == nil { deleteProviderSecret(id: id) }
+        store.preferences.approvalReviewerHierarchy.removeAll { $0.hasPrefix("\(id)/") }
     }
 
     private func invalidateModelRefresh(_ id: String) {
         modelRefreshOperations[id] = nil
         modelRefreshState[id] = nil
+        modelComparisonOperations[id] = nil
+        modelComparisonState[id] = nil
+    }
+
+    private func codexAccessToken(_ secret: String?) -> String? {
+        guard let secret, !secret.isEmpty else { return nil }
+        let token: String?
+        if let data = secret.data(using: .utf8), let json = try? JSONSerialization.jsonObject(with: data) {
+            token = (json as? [String: Any])?["access_token"] as? String
+        } else if secret.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") {
+            token = nil
+        } else { token = secret }
+        guard let token, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return token
+    }
+
+    private static func visibleCodexModels(_ entries: [[String: Any]]) -> [String]? {
+        guard entries.allSatisfy({ ($0["slug"] as? String)?.isEmpty == false }) else { return nil }
+        let selected = entries.filter { !["hide", "hidden"].contains(($0["visibility"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
+            .sorted { (($0["priority"] as? NSNumber)?.intValue ?? 10_000) < (($1["priority"] as? NSNumber)?.intValue ?? 10_000) }
+        var seen = Set<String>()
+        return selected.compactMap { $0["slug"] as? String }.filter { seen.insert($0).inserted }
+    }
+
+    private static func validCodexVersion(_ version: String) -> Bool {
+        version.count <= 11 && version.split(separator: ".").contains(where: { (Int($0) ?? 0) != 0 }) &&
+            version.range(of: #"\A[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\z"#, options: .regularExpression) != nil
+    }
+
+    private func resolveLatestCodexVersion(_ completion: @escaping (String?) -> Void) {
+        codexVersionWaiters.append(completion)
+        guard codexVersionOperation == nil else { return }
+        let operation = UUID()
+        codexVersionOperation = operation
+        codexVersionState = ["status": "pending", "message": "Checking the official Codex stable release…"]
+        pushState()
+        let url = URL(string: "https://api.github.com/repos/openai/codex/releases/latest")!
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("ModelCatalogClient", forHTTPHeaderField: "User-Agent")
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        codexVersionNetworkBoundary(request) { [weak self] data, response, error in
+            let status = (response as? HTTPURLResponse)?.statusCode
+            var version: String?
+            var message = "Could not retrieve the official Codex version. Try again."
+            if status == 403 || status == 429 {
+                message = "Official Codex version lookup was rate-limited. Try again later."
+            } else if error == nil, let status, (200..<300).contains(status) {
+                message = "Invalid official Codex release metadata. Try again."
+                if let data, data.count <= 2_000_000,
+                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   ["draft", "prerelease"].allSatisfy({ key in
+                       guard let flag = object[key] as? NSNumber else { return false }
+                       return CFGetTypeID(flag) == CFBooleanGetTypeID() && !flag.boolValue
+                   }),
+                   let tag = object["tag_name"] as? String, tag.hasPrefix("rust-v"), tag.count <= 17 {
+                    let candidate = String(tag.dropFirst(6))
+                    if Self.validCodexVersion(candidate) {
+                        version = candidate
+                        message = "Latest official stable Codex version: \(candidate)."
+                    }
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self, self.codexVersionOperation == operation else { return }
+                self.codexVersionOperation = nil
+                self.codexVersionState = ["status": version == nil ? "error" : "success", "message": message]
+                if let version { self.codexVersionState["version"] = version }
+                let waiters = self.codexVersionWaiters
+                self.codexVersionWaiters.removeAll()
+                self.pushState()
+                waiters.forEach { $0(version) }
+            }
+        }
+    }
+
+    private func compareModelCatalogs(id: String, version: String) {
+        guard let provider = store.providers.first(where: { $0.id == id && !$0.paused && $0.adapter == "openai_codex" }),
+              modelComparisonOperations[id] == nil else { return }
+        guard Self.validCodexVersion(version) else {
+            modelComparisonState[id] = ["status": "error", "message": "Enter the Codex client's version as major.minor.patch (not 0.0.0)."]
+            return
+        }
+        let secret: String?
+        do { secret = try loadProviderSecret(id: id) }
+        catch {
+            modelComparisonState[id] = ["status": "error", "message": CredentialVault.message(for: error)]
+            return
+        }
+        guard let token = codexAccessToken(secret) else {
+            modelComparisonState[id] = ["status": "error", "message": "Reconnect your account to compare models."]
+            return
+        }
+        let operation = UUID()
+        modelComparisonOperations[id] = operation
+        modelComparisonState[id] = ["status": "pending",
+            "baseline": ["version": "0.0.0", "status": "pending", "message": "Requesting catalog…"],
+            "candidate": ["version": version, "status": "pending", "message": "Requesting catalog…"]]
+        pushState()
+        let accountID = codexAccountID(from: token)
+        var sensitive = [token]
+        if let accountID { sensitive.append(accountID) }
+        if let data = secret?.data(using: .utf8), let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            sensitive.append(contentsOf: object.values.compactMap { $0 as? String }.filter { !$0.isEmpty })
+        }
+        for (side, clientVersion) in [("baseline", "0.0.0"), ("candidate", version)] {
+            let url = URL(string: "https://chatgpt.com/backend-api/codex/models?client_version=\(clientVersion)")!
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+            request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            if let accountID { request.setValue(accountID, forHTTPHeaderField: "ChatGPT-Account-Id") }
+            modelNetworkBoundary(request) { [weak self] data, response, error in
+                let status = (response as? HTTPURLResponse)?.statusCode
+                var models: [String]?
+                var message = "Catalog request failed. Try again."
+                if status == 401 || status == 403 {
+                    message = "Authorization failed. Reconnect your account."
+                } else if error != nil {
+                    message = "Catalog request could not connect or timed out. Try again."
+                } else if let status, !(200..<300).contains(status) {
+                    message = "Catalog request failed (HTTP \(status)). Try again."
+                } else if let status, (200..<300).contains(status) {
+                    message = "Invalid model catalog response."
+                    if let data, data.count <= 2_000_000,
+                       let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let entries = object["models"] as? [[String: Any]], entries.count <= 2_000,
+                       let slugs = Self.visibleCodexModels(entries), slugs.allSatisfy({ slug in
+                           slug.count <= 200 && slug.range(of: #"\A[A-Za-z0-9][A-Za-z0-9._:/-]*\z"#, options: .regularExpression) != nil &&
+                           !sensitive.contains(where: { slug.contains($0) })
+                       }) {
+                        models = slugs
+                        message = slugs.isEmpty ? "No visible models returned." : "Catalog received."
+                    }
+                }
+                DispatchQueue.main.async {
+                    guard let self, self.modelComparisonOperations[id] == operation,
+                          self.store.providers.contains(where: { $0.id == id && !$0.paused && $0.adapter == provider.adapter && $0.endpoint == provider.endpoint }),
+                          var comparison = self.modelComparisonState[id] else { return }
+                    comparison[side] = ["version": clientVersion, "status": models == nil ? "error" : "success", "message": message, "models": models ?? []] as [String: Any]
+                    let sides = ["baseline", "candidate"].compactMap { comparison[$0] as? [String: Any] }
+                    let pending = sides.contains { $0["status"] as? String == "pending" }
+                    comparison["status"] = pending ? "pending" : (sides.allSatisfy { $0["status"] as? String == "success" } ? "success" : "error")
+                    self.modelComparisonState[id] = comparison
+                    if !pending { self.modelComparisonOperations[id] = nil }
+                    self.pushState()
+                }
+            }
+        }
     }
 
     private func refreshLocalModels(id: String? = nil) {
@@ -785,28 +1062,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         modelRefreshState[provider.id] = ["status": "pending", "message": "Refreshing models…"]
         pushState()
 
-        let secret = modelCredentialBoundary?(provider.id) ?? (modelCredentialBoundary == nil ? loadProviderSecret(id: provider.id) : nil)
+        if provider.adapter == "openai_codex" {
+            resolveLatestCodexVersion { [weak self] version in
+                guard let self, self.isCurrentModelRefresh(provider: provider, operation: operation) else { return }
+                guard let version else {
+                    self.finishModelRefresh(provider: provider, operation: operation, models: nil, message: "Could not determine the latest Codex version. Existing models were kept. Retry the refresh.")
+                    return
+                }
+                self.requestModelCatalog(provider: provider, operation: operation, codexVersion: version)
+            }
+        } else { requestModelCatalog(provider: provider, operation: operation) }
+    }
+
+    private func isCurrentModelRefresh(provider: ProviderConfig, operation: UUID) -> Bool {
+        modelRefreshOperations[provider.id] == operation && store.providers.contains {
+            $0.id == provider.id && !$0.paused && $0.adapter == provider.adapter && $0.endpoint == provider.endpoint
+        }
+    }
+
+    private func requestModelCatalog(provider: ProviderConfig, operation: UUID, codexVersion: String = "") {
+        guard isCurrentModelRefresh(provider: provider, operation: operation) else { return }
+        let secret: String?
+        do { secret = provider.kind == "local" && provider.hasCredential != true ? nil : try loadProviderSecret(id: provider.id) }
+        catch {
+            finishModelRefresh(provider: provider, operation: operation, models: nil, message: CredentialVault.message(for: error))
+            return
+        }
         let isCodex = provider.adapter == "openai_codex"
-        let address = isCodex ? "https://chatgpt.com/backend-api/codex/models?client_version=0.0.0" :
+        let address = isCodex ? "https://chatgpt.com/backend-api/codex/models?client_version=\(codexVersion)" :
             provider.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + (provider.adapter == "ollama" ? "/api/tags" : "/models")
         guard let url = URL(string: address), let scheme = url.scheme?.lowercased(),
               ["http", "https"].contains(scheme), url.host != nil else {
             finishModelRefresh(provider: provider, operation: operation, models: nil, message: "Invalid provider endpoint.")
             return
         }
-        var request = URLRequest(url: url); request.timeoutInterval = 20
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         if isCodex {
-            guard let secret, !secret.isEmpty else {
-                finishModelRefresh(provider: provider, operation: operation, models: nil, message: "Reconnect your account to refresh models.")
-                return
-            }
-            let token: String?
-            if let data = secret.data(using: .utf8), let json = try? JSONSerialization.jsonObject(with: data) {
-                token = (json as? [String: Any])?["access_token"] as? String
-            } else if secret.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") {
-                token = nil
-            } else { token = secret }
-            guard let token, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            guard let token = codexAccessToken(secret) else {
                 finishModelRefresh(provider: provider, operation: operation, models: nil, message: "Reconnect your account to refresh models.")
                 return
             }
@@ -830,11 +1123,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                 let name = isCodex ? "slug" : (provider.adapter == "ollama" ? "name" : "id")
                 if let entries = object[key] as? [[String: Any]],
                    entries.allSatisfy({ ($0[name] as? String)?.isEmpty == false }) {
-                    let selected = isCodex ? entries.filter { !(($0["visibility"] as? String ?? "").lowercased().contains("hidden")) }
-                        .sorted { (($0["priority"] as? NSNumber)?.intValue ?? 10_000) < (($1["priority"] as? NSNumber)?.intValue ?? 10_000) } : entries
-                    var seen = Set<String>()
-                    models = selected.compactMap { $0[name] as? String }.filter { seen.insert($0).inserted }
+                    if isCodex { models = Self.visibleCodexModels(entries) }
+                    else {
+                        var seen = Set<String>()
+                        models = entries.compactMap { $0[name] as? String }.filter { seen.insert($0).inserted }
+                    }
                     message = models!.isEmpty ? "No models returned." : "Models refreshed."
+                    if isCodex { message += " Codex client version: \(codexVersion)." }
                 } else { message = "Invalid model catalog response." }
             }
             DispatchQueue.main.async {
@@ -857,14 +1152,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func activeModel() -> (provider: ProviderConfig, model: String)? {
-        for key in store.modelHierarchy {
-            let parts = key.split(separator: "/", maxSplits: 1).map(String.init)
-            guard parts.count == 2,
-                  let provider = store.providers.first(where: { $0.id == parts[0] && !$0.paused }),
-                  provider.models.contains(parts[1]) else { continue }
-            return (provider, parts[1])
-        }
-        return nil
+        guard let route = HermesHarnessConfiguration.executionRoutes(store: store).first else { return nil }
+        return (route.provider, route.model)
     }
 
     private func remember(_ text: String) {
@@ -897,6 +1186,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func setRuntimeStatus(sessionID: String, phase: String, detail: String, active: Bool = true) {
+        store.runtimeStatuses[sessionID] = runtimeStatus(sessionID: sessionID, phase: phase, detail: detail, active: active)
+    }
+
+    private func runtimeStatus(sessionID: String, phase: String, detail: String, active: Bool = true) -> ModelRuntimeStatus {
         let now = ISO8601DateFormatter().string(from: Date())
         let clipped = String(detail.prefix(1_200))
         let prior = store.runtimeStatuses[sessionID]
@@ -912,7 +1205,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             steps.append(ModelProcessStep(id: shortID(), phase: phase, detail: clipped, active: active, createdAt: now))
             if steps.count > 16 { steps.removeFirst(steps.count - 16) }
         }
-        store.runtimeStatuses[sessionID] = ModelRuntimeStatus(
+        return ModelRuntimeStatus(
             phase: phase, detail: clipped, active: active, updatedAt: now,
             startedAt: prior?.startedAt ?? now, steps: steps
         )
@@ -943,26 +1236,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
     }
 
-    // Hermes-compatible Codex account flow. This deliberately starts a new
-    // device-code grant and keeps it in Guardian's Keychain; it never reads
-    // ~/.codex or any existing Codex CLI credential.
+    // A fresh Guardian-owned grant; never reads another application's credentials.
     private func startCodexDeviceCode(providerID: String) {
-        guard store.providers.contains(where: { $0.id == providerID && $0.adapter == "openai_codex" }),
-              let url = URL(string: "https://auth.openai.com/api/accounts/deviceauth/usercode") else { return }
+        guard store.providers.contains(where: { $0.id == providerID && !$0.paused && $0.adapter == "openai_codex" }) else { return }
         invalidateModelRefresh(providerID)
-        var request = URLRequest(url: url); request.httpMethod = "POST"; request.timeoutInterval = 20
+        codexSignInOperations[providerID] = nil
+        codexDeviceSessions[providerID] = nil
+        if let index = store.providers.firstIndex(where: { $0.id == providerID }) {
+            store.providers[index].authCode = nil; store.providers[index].authURL = nil
+        }
+        #if GUARDIAN_MODE_TESTS
+        if suppressCodexSignInForTesting { return }
+        #endif
+        guard prepareCredentialStorage(action: "provider.connect") else { return }
+        let operation = UUID()
+        codexSignInOperations[providerID] = operation
+        var request = URLRequest(url: URL(string: "https://auth.openai.com/api/accounts/deviceauth/usercode")!)
+        request.httpMethod = "POST"; request.timeoutInterval = 20
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: ["client_id": "app_EMoamEEZ73f0CkXaXp7hrann"])
-        URLSession.shared.dataTask(with: request) { [weak self] data, _, error in
-            guard let self, let data,
-                  let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let userCode = body["user_code"] as? String,
-                  let deviceAuthID = body["device_auth_id"] as? String else {
-                DispatchQueue.main.async { self?.appendToSession(self?.store.selectedSessionID ?? "main", role: "system", text: "Could not start the Codex sign-in: \(error?.localizedDescription ?? "invalid response")") }
-                return
-            }
-            let seconds = max(3, Double((body["interval"] as? NSNumber)?.doubleValue ?? 5))
+        modelNetworkBoundary(request) { [weak self] data, response, error in
             DispatchQueue.main.async {
+                guard let self, self.currentCodexSignIn(providerID, operation) else { return }
+                guard error == nil, (response as? HTTPURLResponse)?.statusCode == 200,
+                      let data, data.count <= 131_072,
+                      let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let userCode = body["user_code"] as? String, !userCode.isEmpty, userCode.count <= 100,
+                      let deviceAuthID = body["device_auth_id"] as? String, !deviceAuthID.isEmpty else {
+                    self.finishCodexDeviceCode(providerID: providerID, operation: operation, error: "Could not start Codex sign-in."); return
+                }
+                let interval = (body["interval"] as? NSNumber)?.doubleValue ?? Double(body["interval"] as? String ?? "") ?? 5
+                let seconds = interval.isFinite ? min(60, max(3, interval)) : 5
                 self.codexDeviceSessions[providerID] = (deviceAuthID, userCode, seconds)
                 if let index = self.store.providers.firstIndex(where: { $0.id == providerID }) {
                     self.store.providers[index].lastRefresh = "Waiting for approval"
@@ -971,66 +1275,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                 }
                 self.saveStore(); self.pushState()
                 NSWorkspace.shared.open(URL(string: "https://auth.openai.com/codex/device")!)
-                self.pollCodexDeviceCode(providerID: providerID)
+                self.pollCodexDeviceCode(providerID: providerID, operation: operation)
             }
-        }.resume()
-    }
-
-    private func pollCodexDeviceCode(providerID: String) {
-        guard let session = codexDeviceSessions[providerID],
-              let url = URL(string: "https://auth.openai.com/api/accounts/deviceauth/token") else { return }
-        DispatchQueue.global().asyncAfter(deadline: .now() + session.interval) { [weak self] in
-            guard let self, let current = self.codexDeviceSessions[providerID] else { return }
-            var request = URLRequest(url: url); request.httpMethod = "POST"; request.timeoutInterval = 20
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try? JSONSerialization.data(withJSONObject: ["device_auth_id": current.deviceAuthID, "user_code": current.userCode])
-            URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
-                guard let self else { return }
-                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                if status == 403 || status == 404 { DispatchQueue.main.async { self.pollCodexDeviceCode(providerID: providerID) }; return }
-                guard status == 200, let data,
-                      let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let code = body["authorization_code"] as? String,
-                      let verifier = body["code_verifier"] as? String else {
-                    DispatchQueue.main.async { self.finishCodexDeviceCode(providerID: providerID, error: "Sign-in expired or was rejected.") }
-                    return
-                }
-                self.exchangeCodexCode(providerID: providerID, authorizationCode: code, verifier: verifier)
-            }.resume()
         }
     }
 
-    private func exchangeCodexCode(providerID: String, authorizationCode: String, verifier: String) {
-        guard let url = URL(string: "https://auth.openai.com/oauth/token") else { return }
-        var request = URLRequest(url: url); request.httpMethod = "POST"; request.timeoutInterval = 20
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        let fields = ["grant_type": "authorization_code", "code": authorizationCode, "redirect_uri": "https://auth.openai.com/deviceauth/callback", "client_id": "app_EMoamEEZ73f0CkXaXp7hrann", "code_verifier": verifier]
-        let form = fields.map { pair -> String in
-            let encoded = pair.value.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-            return "\(pair.key)=\(encoded)"
-        }.joined(separator: "&")
-        request.httpBody = form.data(using: .utf8)
-        URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
-            guard let self, let data,
-                  (response as? HTTPURLResponse)?.statusCode == 200,
-                  let tokens = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let access = tokens["access_token"] as? String else { DispatchQueue.main.async { self?.finishCodexDeviceCode(providerID: providerID, error: "Token exchange failed.") }; return }
-            self.saveProviderSecret(id: providerID, secret: String(data: (try? JSONSerialization.data(withJSONObject: tokens)) ?? Data(access.utf8), encoding: .utf8) ?? access)
-            DispatchQueue.main.async {
-                self.invalidateModelRefresh(providerID)
-                self.finishCodexDeviceCode(providerID: providerID, error: nil)
-                self.refreshLocalModels(id: providerID)
-            }
-        }.resume()
+    private func currentCodexSignIn(_ id: String, _ operation: UUID) -> Bool {
+        codexSignInOperations[id] == operation && store.providers.contains { $0.id == id && !$0.paused && $0.adapter == "openai_codex" }
     }
 
-    private func finishCodexDeviceCode(providerID: String, error: String?) {
+    private func pollCodexDeviceCode(providerID: String, operation: UUID) {
+        guard currentCodexSignIn(providerID, operation), let session = codexDeviceSessions[providerID] else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + session.interval) { [weak self] in
+            guard let self, self.currentCodexSignIn(providerID, operation), let current = self.codexDeviceSessions[providerID] else { return }
+            var request = URLRequest(url: URL(string: "https://auth.openai.com/api/accounts/deviceauth/token")!)
+            request.httpMethod = "POST"; request.timeoutInterval = 20
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try? JSONSerialization.data(withJSONObject: ["device_auth_id": current.deviceAuthID, "user_code": current.userCode])
+            self.modelNetworkBoundary(request) { [weak self] data, response, _ in
+                DispatchQueue.main.async {
+                    guard let self, self.currentCodexSignIn(providerID, operation) else { return }
+                    let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                    if status == 403 || status == 404 { self.pollCodexDeviceCode(providerID: providerID, operation: operation); return }
+                    guard status == 200, let data, data.count <= 131_072,
+                          let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let code = body["authorization_code"] as? String,
+                          let verifier = body["code_verifier"] as? String else {
+                        self.finishCodexDeviceCode(providerID: providerID, operation: operation, error: "Sign-in expired or was rejected."); return
+                    }
+                    self.exchangeCodexCode(providerID: providerID, operation: operation, authorizationCode: code, verifier: verifier)
+                }
+            }
+        }
+    }
+
+    private func exchangeCodexCode(providerID: String, operation: UUID, authorizationCode: String, verifier: String) {
+        guard currentCodexSignIn(providerID, operation) else { return }
+        var request = URLRequest(url: URL(string: "https://auth.openai.com/oauth/token")!)
+        request.httpMethod = "POST"; request.timeoutInterval = 20
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        let fields = ["grant_type": "authorization_code", "code": authorizationCode, "redirect_uri": "https://auth.openai.com/deviceauth/callback", "client_id": "app_EMoamEEZ73f0CkXaXp7hrann", "code_verifier": verifier]
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        request.httpBody = fields.map { "\($0.key)=\($0.value.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")" }.joined(separator: "&").data(using: .utf8)
+        modelNetworkBoundary(request) { [weak self] data, response, _ in
+            DispatchQueue.main.async {
+                guard let self, self.currentCodexSignIn(providerID, operation) else { return }
+                guard let data, data.count <= 131_072, (response as? HTTPURLResponse)?.statusCode == 200,
+                      let tokens = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let access = tokens["access_token"] as? String, !access.isEmpty,
+                      let secret = String(data: data, encoding: .utf8) else {
+                    self.finishCodexDeviceCode(providerID: providerID, operation: operation, error: "Token exchange failed."); return
+                }
+                do {
+                    guard self.connectionBusyReason == nil else {
+                        self.finishCodexDeviceCode(providerID: providerID, operation: operation, error: "Finish running work before reconnecting this account, then retry sign-in."); return
+                    }
+                    try self.saveProviderSecret(id: providerID, secret: secret)
+                    self.hermesGateway.stop()
+                    if let index = self.store.providers.firstIndex(where: { $0.id == providerID }) { self.store.providers[index].hasCredential = true }
+                    self.invalidateModelRefresh(providerID)
+                    self.finishCodexDeviceCode(providerID: providerID, operation: operation, error: nil)
+                    self.refreshLocalModels(id: providerID)
+                } catch {
+                    self.finishCodexDeviceCode(providerID: providerID, operation: operation, error: CredentialVault.message(for: error))
+                }
+            }
+        }
+    }
+
+    private func finishCodexDeviceCode(providerID: String, operation: UUID, error: String?) {
+        guard currentCodexSignIn(providerID, operation) else { return }
         codexDeviceSessions[providerID] = nil
+        codexSignInOperations[providerID] = nil
         guard let index = store.providers.firstIndex(where: { $0.id == providerID }) else { return }
         store.providers[index].lastRefresh = error ?? "Connected"
         store.providers[index].authCode = nil
         store.providers[index].authURL = nil
-        if let error { appendToSession(store.selectedSessionID, role: "system", text: "Codex sign-in: \(error)") }
+        if let error { reportActionError(action: "provider.connect", message: error) }
         saveStore(); pushState()
     }
 
@@ -1045,79 +1366,121 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         return auth["chatgpt_account_id"] as? String
     }
 
-    private func enableModel(_ model: String, at index: Int?) {
-        guard !model.isEmpty, !store.modelHierarchy.contains(model) else { return }
-        if let index, index >= 0, index <= store.modelHierarchy.count { store.modelHierarchy.insert(model, at: index) }
-        else { store.modelHierarchy.append(model) }
-    }
-
-    private func enableApprovalReviewer(_ model: String, at index: Int?) {
-        guard !model.isEmpty, !store.preferences.approvalReviewerHierarchy.contains(model) else { return }
-        if let index, index >= 0, index <= store.preferences.approvalReviewerHierarchy.count {
-            store.preferences.approvalReviewerHierarchy.insert(model, at: index)
-        } else {
-            store.preferences.approvalReviewerHierarchy.append(model)
+    private func editRoutes(_ action: String, _ payload: [String: Any]) {
+        let busy = "Wait for active work and approvals to finish and reconcile pending operations before changing model routes."
+        guard connectionBusyReason == nil, let token = modePolicy.reserveTransition() else {
+            reportActionError(action: action, message: busy); pushState(); return
+        }
+        let execution = store.modelHierarchy, reviewers = store.preferences.approvalReviewerHierarchy
+        hermesGateway.checkIdle(forRouteChange: true) { [weak self] idle in
+            guard let self, self.modePolicy.transition == token else { return }
+            defer { self.modePolicy.finishTransition(token); self.accountChanged() }
+            guard idle, self.runtimeBusyReason == nil, self.store.modelHierarchy == execution,
+                  self.store.preferences.approvalReviewerHierarchy == reviewers else {
+                self.reportActionError(action: action, message: busy); return
+            }
+            var candidate = self.store
+            if action == "model.select" {
+                guard let single = payload["single"] as? Bool else { return }
+                let previous = candidate.preferences.singleModel
+                let first = HermesHarnessConfiguration.executionRoutes(store: candidate).first?.key
+                candidate.preferences.singleModelMode = single
+                if single {
+                    let requested = payload["model"] as? String
+                    candidate.preferences.singleModel = requested ?? previous ?? first
+                    if HermesHarnessConfiguration.executionRoutes(store: candidate).isEmpty {
+                        if requested != nil {
+                            self.reportActionError(action: action, message: "This model is unavailable. Refresh the model list.")
+                            return
+                        }
+                        candidate.preferences.singleModel = first
+                    }
+                }
+            } else if action == "preference.update" {
+                self.updatePreferences(payload, in: &candidate.preferences)
+            } else {
+                let reviewer = action.hasPrefix("approvalReviewer.")
+                var routes = reviewer ? reviewers : execution
+                let model = self.string(payload, "model")
+                switch action {
+                case "model.enable", "approvalReviewer.enable":
+                    guard !model.isEmpty, !routes.contains(model) else { return }
+                    let index = payload["index"] as? Int ?? routes.count
+                    routes.insert(model, at: routes.indices.contains(index) ? index : routes.count)
+                case "model.disable", "approvalReviewer.disable": routes.removeAll { $0 == model }
+                case "model.reorder", "approvalReviewer.reorder":
+                    guard let from = payload["from"] as? Int, let to = payload["to"] as? Int,
+                          routes.indices.contains(from), routes.indices.contains(to) else { return }
+                    let moved = routes.remove(at: from); routes.insert(moved, at: to)
+                default: return
+                }
+                if reviewer { candidate.preferences.approvalReviewerHierarchy = routes }
+                else { candidate.modelHierarchy = routes }
+            }
+            let changed = HermesHarnessConfiguration.yaml(store: candidate) != HermesHarnessConfiguration.yaml(store: self.store)
+            guard self.persistStore(candidate) else { return }
+            self.store = candidate
+            if changed { self.hermesGateway.stop() }
         }
     }
 
-    private func reorderApprovalReviewer(from: Int?, to: Int?) {
-        guard let from, let to,
-              from >= 0, from < store.preferences.approvalReviewerHierarchy.count,
-              to >= 0, to < store.preferences.approvalReviewerHierarchy.count else { return }
-        let reviewer = store.preferences.approvalReviewerHierarchy.remove(at: from)
-        store.preferences.approvalReviewerHierarchy.insert(reviewer, at: to)
-    }
-
-    private func reorderModel(from: Int?, to: Int?) {
-        guard let from, let to, from >= 0, from < store.modelHierarchy.count, to >= 0, to < store.modelHierarchy.count else { return }
-        let model = store.modelHierarchy.remove(at: from)
-        store.modelHierarchy.insert(model, at: to)
-    }
-
-    private func updatePreferences(_ payload: [String: Any]) {
-        if let value = payload["appearance"] as? String { store.preferences.appearance = value }
-        if let value = payload["language"] as? String { store.preferences.language = value }
-        if let value = payload["density"] as? String { store.preferences.density = value }
-        if let value = payload["reducedMotion"] as? Bool { store.preferences.reducedMotion = value }
-        if let value = payload["notifications"] as? Bool { store.preferences.notifications = value }
-        if let value = payload["autoMode"] as? Bool { store.preferences.autoMode = value }
+    private func updatePreferences(_ payload: [String: Any], in preferences: inout AppPreferences) {
+        if let value = payload["appearance"] as? String { preferences.appearance = value }
+        if let value = payload["language"] as? String { preferences.language = value }
+        if let value = payload["density"] as? String { preferences.density = value }
+        if let value = payload["reducedMotion"] as? Bool { preferences.reducedMotion = value }
+        if let value = payload["notifications"] as? Bool { preferences.notifications = value }
+        if let value = payload["autoMode"] as? Bool { preferences.autoMode = value }
         if let value = payload["commandReviewerModel"] as? String {
             // Compatibility with the old picker. New UI uses the ordered list.
-            store.preferences.commandReviewerModel = value.isEmpty ? nil : value
-            store.preferences.approvalReviewerHierarchy = value.isEmpty ? [] : [value]
+            preferences.commandReviewerModel = value.isEmpty ? nil : value
+            preferences.approvalReviewerHierarchy = value.isEmpty ? [] : [value]
         }
     }
 
     private var selectedSessionIndex: Int? { store.sessions.firstIndex(where: { $0.id == store.selectedSessionID }) }
     private func shortID() -> String { String(UUID().uuidString.prefix(8)).lowercased() }
     private func string(_ payload: [String: Any], _ key: String, fallback: String = "") -> String { payload[key] as? String ?? fallback }
-    private var storeURL: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".guardian/desktop-sessions.json") }
-    private func loadStore() {
-        guard let data = try? Data(contentsOf: storeURL), let decoded = try? JSONDecoder().decode(DesktopStore.self, from: data) else { return }
-        restoreLoadedStore(decoded)
+    private var storeURL: URL {
+        #if GUARDIAN_UI_ACCEPTANCE
+        preconditionFailure("Real profile storage is unavailable in the acceptance target")
+        #else
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".guardian/desktop-sessions.json")
+        #endif
+    }
+    private func loadStore() -> Bool {
+        do { return installStoreData(try Data(contentsOf: storeURL)) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return true }
+        catch { storeLoadingFailed = true; return false }
+    }
+
+    private func installStoreData(_ data: Data) -> Bool {
+        guard !storeLoadingFailed else { return false }
+        do {
+            let loaded = try DesktopStore.loading(data)
+            // Persist assigned identities/recovery before any UI or runtime can
+            // observe them. A failed migration must not expose a fresh identity
+            // on each launch, or allow a later save to clobber unreadable data.
+            if loaded.requiresWriteback, !persistStore(loaded.value) { storeLoadingFailed = true; return false }
+            restoreLoadedStore(loaded.value)
+            return true
+        } catch {
+            storeLoadingFailed = true
+            reportActionError(action: "store.load", message: "Desktop conversations could not be safely decoded. The saved file was not replaced.")
+            return false
+        }
     }
 
     private func restoreLoadedStore(_ decoded: DesktopStore) {
         store = decoded
+        store.recoverAfterRestart()
         normalizeSelection()
-        for index in store.sideTasks.indices where ["running", "intervened", "ending", "summarizing"].contains(store.sideTasks[index].state) {
-            if store.sideTasks[index].state == "summarizing",
-               store.sideTasks[index].transcript.last?.role == "assistant" {
-                store.sideTasks[index].transcript.removeLast()
-            }
-            store.sideTasks[index].state = "completed"
-        }
-        // The bundled harness is terminated with the app, so an active status
-        // recovered from disk cannot still be live after relaunch.
-        for (id, status) in store.runtimeStatuses where status.active {
-            store.runtimeStatuses[id] = ModelRuntimeStatus(phase: "error", detail: "Previous run was interrupted", active: false, updatedAt: status.updatedAt)
-        }
-        // Gateway approval requests from a previous launch cannot be resolved safely.
-        store.pendingApprovals = []
     }
     private func saveStore() { _ = persistStore(store) }
     @discardableResult private func persistStore(_ value: DesktopStore) -> Bool {
+        guard !storeLoadingFailed else { return false }
         do {
+            let data = try JSONEncoder().encode(value)
             if let persistBoundary { try persistBoundary(value); return true }
             let manager = FileManager.default
             let directory = storeURL.deletingLastPathComponent()
@@ -1126,7 +1489,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             // Restrict an existing directory too, before Foundation creates its
             // atomic-write temporary file containing conversation history.
             try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-            let data = try JSONEncoder().encode(value)
             try data.write(to: storeURL, options: .atomic)
             try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storeURL.path)
             return true
@@ -1141,7 +1503,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private var connectionBusyReason: String? {
-        if let reason = modePolicy.busyReason { return reason }
+        modePolicy.busyReason ?? runtimeBusyReason
+    }
+
+    private var runtimeBusyReason: String? {
+        if store.conversationIntents.contains(where: { $0.owner == runtimeOwner && $0.unresolved }) { return "Reconcile saved conversation operations before changing profiles." }
         if !store.pendingApprovals.isEmpty { return "Resolve pending approvals before changing connection mode." }
         if store.runtimeStatuses.values.contains(where: { $0.active }) ||
             store.sideTasks.contains(where: { ["running", "intervened", "ending", "summarizing"].contains($0.state) }) {
@@ -1152,7 +1518,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private func sessionHasWork(_ id: String) -> Bool {
         let ids = Set([id] + store.sideTasks.filter { $0.sessionID == id }.map(\.id))
-        return ids.contains(where: { turnOperations[$0] != nil || store.runtimeStatuses[$0]?.active == true }) ||
+        return store.conversationIntents.contains(where: { $0.owner == runtimeOwner && $0.unresolved && ($0.conversationID == id || $0.parentID == id) }) || ids.contains(where: { turnOperations[$0] != nil || store.runtimeStatuses[$0]?.active == true }) ||
             store.pendingApprovals.contains(where: { ids.contains($0.gatewaySessionID ?? "") })
     }
 
@@ -1244,7 +1610,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                     self.reportActionError(action: action, message: "Wait for runtime work before changing accounts."); self.pushState(); return
                 }
                 let finish: ([String: Any]) -> Void = { [weak self] result in
-                    self?.completeIdentityChange(token, clearAccount: command == "logout" && result["ok"] as? Bool == true)
+                    guard let self else { return }
+                    let locallySignedOut = self.agrippaConnection.snapshot["status"] as? String == "signed_out"
+                    self.completeIdentityChange(token, clearAccount: command == "logout" && (result["ok"] as? Bool == true || locallySignedOut))
                 }
                 if command == "restore" { self.agrippaConnection.restore(completion: finish) }
                 else { self.agrippaConnection.perform(command: command, payload: payload, completion: finish) }
@@ -1329,6 +1697,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func mayStartTurn(_ action: String) -> Bool {
+        guard !storeLoadingFailed else { return false }
+        if let selected = store.sessions.first(where: { $0.id == store.selectedSessionID }), selected.fork != nil && selected.canonicalBinding == nil {
+            reportActionError(action: action, message: "This hatch contains display provenance only. An Agrippa runtime must attach its execution context before it can run."); return false
+        }
         guard !modePolicy.blocksNewTurns else {
             reportActionError(action: action, message: modePolicy.busyReason ?? "Connection change in progress."); return false
         }
@@ -1361,20 +1733,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         store.pendingApprovals.removeAll { $0.gatewaySessionID == id }
     }
 
+    private func chooseConversationWorkspace(_ id: String) {
+        guard mayStartTurn("conversation.workspace"), id == store.selectedSessionID,
+              let selected = store.sessions.first(where: { $0.id == id && mayUseRuntime($0) && !$0.archived }),
+              selected.messages.isEmpty, selected.fork == nil, selected.canonicalBinding == nil,
+              selected.logicalSessionID == nil, !sessionHasWork(id),
+              let token = modePolicy.begin("Finish workspace selection before changing profiles.", blocksTurns: true) else { return }
+        defer { modePolicy.finish(token); accountChanged() }
+        let expectedOwner = runtimeOwner
+        let panel = NSOpenPanel(); panel.canChooseFiles = false; panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false; panel.message = localized("Choose a project folder before the first turn. Your home folder and its ancestors cannot be synchronized.", "请在首次发送前选择项目文件夹。不能同步个人目录或其上级目录。")
+        guard panel.runModal() == .OK, let url = panel.url?.resolvingSymlinksInPath().standardizedFileURL,
+              expectedOwner == runtimeOwner, let index = store.sessions.firstIndex(where: { $0.id == id && mayUseRuntime($0) && $0.messages.isEmpty && $0.canonicalBinding == nil }) else { return }
+        guard ManagedConversationCoordinator.scopedWorkspace(url.path) else {
+            reportActionError(action: "conversation.workspace", message: "Choose a scoped project folder, not your home folder or one of its ancestors."); return
+        }
+        var candidate = store
+        candidate.sessions[index].workspacePath = url.path
+        candidate.sessions[index].workspaceID = UUID().uuidString
+        guard persistStore(candidate) else { storeLoadingFailed = true; return }
+        store = candidate; pushState()
+    }
+
     private func enableSync() {
+        if let selected = store.sessions.first(where: { $0.id == store.selectedSessionID }), selected.canonicalBinding != nil {
+            guard let workspace = selected.workspacePath, ManagedConversationCoordinator.scopedWorkspace(workspace) else {
+                reportActionError(action: "guardian.enableSync", message: "This conversation began without an explicitly selected project workspace. Home-directory synchronization is blocked. Choose a workspace before the first turn of a new conversation."); return
+            }
+            guard requireConnected("guardian.enableSync"), let account = guardianAccount else { return }
+            conversations.synchronize(selected.id, account: account); return
+        }
         guard requireConnected("guardian.enableSync"), connectionBusyReason == nil,
               let operation = modePolicy.begin("Finish choosing a workspace before changing connection mode.", blocksTurns: true) else { return }
         defer { modePolicy.finish(operation); accountChanged() }
         guard let account = guardianAccount, guardianDevice != nil, let index = selectedSessionIndex else {
             reportActionError(action: "guardian", message: "Sign in to Agrippa before enabling sync."); return
         }
-        guard mayUseRuntime(store.sessions[index]), store.sessions[index].syncAccountID == nil, store.sessions[index].repairTicketID == nil,
+        guard mayUseRuntime(store.sessions[index]), store.sessions[index].fork == nil, store.sessions[index].syncAccountID == nil, store.sessions[index].repairTicketID == nil,
               store.runtimeStatuses[store.sessions[index].id]?.active != true else {
             reportActionError(action: "guardian", message: "Choose an idle local conversation without sync enabled."); return
         }
         let sessionID = store.sessions[index].id
         let panel = NSOpenPanel(); panel.canChooseFiles = false; panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false; panel.message = "Select the one local workspace to synchronize."
+        panel.allowsMultipleSelection = false; panel.message = localized("Select the one local workspace to synchronize.", "选择要同步的本地工作区。")
         guard panel.runModal() == .OK, let url = panel.url, guardianAccount == account, connectionReady,
               let index = store.sessions.firstIndex(where: { $0.id == sessionID && mayUseRuntime($0) && !$0.archived && $0.syncAccountID == nil }) else { return }
         store.sessions[index].syncAccountID = account
@@ -1473,9 +1874,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func guardianRequest(_ method: String, params: [String: Any], completion: @escaping ([String: Any]) -> Void) {
-        guard requireConnected(method), let token = modePolicy.begin("Wait for the synchronization operation to finish.", blocksTurns: ["guardian.takeover", "guardian.repair"].contains(method)) else { return }
+        guard requireConnected(method), let environment = secretEnvironment(action: method),
+              let token = modePolicy.begin("Wait for the synchronization operation to finish.", blocksTurns: ["guardian.takeover", "guardian.repair"].contains(method)) else { return }
         let epoch = modePolicy.generation
-        hermesGateway.guardianCall(method, params: params, start: true, configuration: HermesHarnessConfiguration.yaml(store: store), environment: hermesSecretEnvironment()) { [weak self] result in
+        hermesGateway.guardianCall(method, params: params, start: true, configuration: HermesHarnessConfiguration.yaml(store: store), environment: environment) { [weak self] result in
             let valid = self?.hermesGateway.currentCallbackValidator() ?? { false }
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -1498,7 +1900,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
               metadata["runtime_version"] as? String == "guardian-hermes-snapshot-1" else {
             reportActionError(action: "guardian.takeover", message: "Session unavailable, or this executor cannot be automatically resumed."); return
         }
-        let panel = NSSavePanel(); panel.message = "Choose a new, non-existing destination folder for recovery."
+        let panel = NSSavePanel(); panel.message = localized("Choose a new, non-existing destination folder for recovery.", "请为恢复的文件指定一个尚不存在的新文件夹。")
         panel.nameFieldStringValue = "Guardian Recovery"
         guard panel.runModal() == .OK, let destination = panel.url?.standardizedFileURL,
               !FileManager.default.fileExists(atPath: destination.path), guardianAccount == account else { return }
@@ -1507,11 +1909,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             guard let runtime = result["session_id"] as? String, !runtime.isEmpty else {
                 self.reportActionError(action: "guardian.takeover", message: "Recovery did not complete; the previous active version is unchanged."); return
             }
-            let id = self.store.sessions.first(where: { $0.logicalSessionID == logicalID && $0.syncAccountID == account })?.id ?? self.shortID()
-            let old = self.store.sessions.first(where: { $0.id == id })
-            let session = Session(id: id, title: metadata["title"] as? String ?? "Recovered session", pinned: old?.pinned ?? false, archived: false, messages: old?.messages ?? [], syncAccountID: account, logicalSessionID: logicalID, workspacePath: destination.path, workspaceID: metadata["workspace_id"] as? String)
-            if let index = self.store.sessions.firstIndex(where: { $0.id == id }) { self.store.sessions[index] = session }
-            else { self.store.sessions.insert(session, at: 0) }
+            // Takeover adopts a canonical mapping under its logical identity.
+            // Do not invent a frozen display prefix on another device.
+            let id = logicalID
+            guard !self.store.sessions.contains(where: { $0.id == id && !self.mayUseRuntime($0) }) else {
+                self.reportActionError(action: "guardian.takeover", message: "This canonical identity conflicts with another local profile. No local history was replaced."); return
+            }
+            let old = self.store.sessions.first(where: { $0.id == id && $0.syncAccountID == account })
+            let session = Session(id: id, title: metadata["title"] as? String ?? "Recovered session", pinned: old?.pinned ?? false, archived: false, messages: old?.messages ?? [], syncAccountID: account, logicalSessionID: logicalID, workspacePath: destination.path, workspaceID: metadata["workspace_id"] as? String, runtimeOwner: self.runtimeOwner,
+                fork: old?.fork, canonicalBinding: CanonicalBinding(storedSessionID: nil), canonicalParentID: result["parent_conversation_id"] as? String)
+            var candidate = self.store
+            if let index = candidate.sessions.firstIndex(where: { $0.id == id }) { candidate.sessions[index] = session }
+            else { candidate.sessions.insert(session, at: 0) }
+            guard self.persistStore(candidate) else { self.storeLoadingFailed = true; return }
+            self.store = candidate
             self.hermesGateway.bind(localID: id, runtimeID: runtime)
             self.showSession(id); self.saveStore(); self.pushState(); self.refreshGuardian(start: false)
         }
@@ -1549,9 +1960,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         defer { modePolicy.finish(operation); accountChanged() }
         guard let account = guardianAccount, let devices = agrippaConnection.snapshot["devices"] as? [[String: Any]],
               devices.contains(where: { $0["id"] as? String == id }), id != guardianDevice else { return }
-        let alert = NSAlert(); alert.messageText = "Approve device recovery keys?"
-        alert.informativeText = "This authorizes the selected account device to recover encrypted Guardian data."
-        alert.addButton(withTitle: "Approve"); alert.addButton(withTitle: "Cancel")
+        let alert = NSAlert(); alert.messageText = localized("Approve device recovery keys?", "批准此设备的恢复密钥？")
+        alert.informativeText = localized("This authorizes the selected account device to recover encrypted Guardian data.", "允许选中的账户设备恢复加密的 Guardian 数据。")
+        alert.addButton(withTitle: localized("Approve", "批准")); alert.addButton(withTitle: localized("Cancel", "取消"))
         guard alert.runModal() == .alertFirstButtonReturn, guardianAccount == account else { return }
         guardianRequest("guardian.enroll", params: ["device_id": id]) { [weak self] result in
             guard let self, self.guardianAccount == account else { return }
@@ -1561,6 +1972,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func configureHermesGateway() {
+        hermesGateway.onManagedComplete = { [weak self] metadata, text in self?.hermesGateway.deliverToMain {
+            self?.conversations.completed(metadata, text: text)
+        }}
+        hermesGateway.onRequestCancelled = { [weak self] sessionID, rpcID in self?.hermesGateway.deliverToMain {
+            guard let self else { return }
+            self.store.pendingApprovals.removeAll { $0.gatewaySessionID == sessionID && $0.gatewayRPCID == rpcID }
+            self.saveStore(); self.pushState()
+        }}
+        hermesGateway.onPrivateCredentials = { [weak self] id, epoch, tokens in
+            self?.hermesGateway.deliverToMain { [weak self] in
+                self?.acceptRuntimeCredentials(id: id, epoch: epoch, tokens: tokens)
+            }
+        }
         hermesGateway.onSyncRequest = { [weak self] account, device, operation, payload, completion in
             let epoch = self?.transportFence.current
             self?.hermesGateway.deliverToMain {
@@ -1589,24 +2013,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             guard let self, self.mayReceiveRuntimeEvent(sessionID) else { return }
             self.setRuntimeStatus(sessionID: sessionID, phase: "writing", detail: "Writing response")
             if let index = self.store.sessions.firstIndex(where: { $0.id == sessionID }) {
-                if self.store.sessions[index].messages.last?.role != "assistant" { self.store.sessions[index].messages.append(ChatMessage(role: "assistant", text: text)) }
-                else { self.store.sessions[index].messages[self.store.sessions[index].messages.count - 1] = ChatMessage(role: "assistant", text: self.store.sessions[index].messages.last!.text + text) }
+                DesktopTranscript.receive(&self.store.sessions[index].messages, text: text, delta: true)
             } else if let index = self.store.sideTasks.firstIndex(where: { $0.id == sessionID }) {
-                if self.store.sideTasks[index].transcript.last?.role != "assistant" { self.store.sideTasks[index].transcript.append(ChatMessage(role: "assistant", text: text)) }
-                else { self.store.sideTasks[index].transcript[self.store.sideTasks[index].transcript.count - 1] = ChatMessage(role: "assistant", text: self.store.sideTasks[index].transcript.last!.text + text) }
+                DesktopTranscript.receive(&self.store.sideTasks[index].transcript, text: text, delta: true)
             }
             self.pushState()
         }}
         hermesGateway.onComplete = { [weak self] sessionID, text in self?.hermesGateway.deliverToMain {
             guard let self, self.mayReceiveRuntimeEvent(sessionID) else { return }
+            if self.conversations.isManagedTurn(sessionID) { self.conversations.unknownTurn(sessionID); return }
             self.finishTurn(sessionID)
             self.setRuntimeStatus(sessionID: sessionID, phase: "ready", detail: "Response complete", active: false)
             if let index = self.store.sessions.firstIndex(where: { $0.id == sessionID }) {
-                if self.store.sessions[index].messages.last?.role == "assistant" { self.store.sessions[index].messages[self.store.sessions[index].messages.count - 1] = ChatMessage(role: "assistant", text: text) }
-                else { self.store.sessions[index].messages.append(ChatMessage(role: "assistant", text: text)) }
+                DesktopTranscript.receive(&self.store.sessions[index].messages, text: text, delta: false)
             } else if let index = self.store.sideTasks.firstIndex(where: { $0.id == sessionID }) {
-                if self.store.sideTasks[index].transcript.last?.role == "assistant" { self.store.sideTasks[index].transcript[self.store.sideTasks[index].transcript.count - 1] = ChatMessage(role: "assistant", text: text) }
-                else { self.store.sideTasks[index].transcript.append(ChatMessage(role: "assistant", text: text)) }
+                DesktopTranscript.receive(&self.store.sideTasks[index].transcript, text: text, delta: false)
                 if self.store.sideTasks[index].state == "summarizing" {
                     if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                        self.store.sessions.contains(where: { $0.id == self.store.sideTasks[index].sessionID && !$0.archived }) {
@@ -1644,9 +2065,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }}
         hermesGateway.onFailure = { [weak self] sessionID, message in self?.hermesGateway.deliverToMain {
             guard let self, self.mayReceiveRuntimeEvent(sessionID) else { return }
+            if self.conversations.isManagedTurn(sessionID) {
+                self.conversations.unknownTurn(sessionID)
+                self.setRuntimeStatus(sessionID: sessionID, phase: "error", detail: "Outcome unresolved. Check saved operation status; do not resend.", active: false)
+                self.pushState(); return
+            }
             self.finishTurn(sessionID)
             self.setRuntimeStatus(sessionID: sessionID, phase: "error", detail: message, active: false)
+            if let index = self.store.sessions.firstIndex(where: { $0.id == sessionID }) {
+                DesktopTranscript.interrupt(&self.store.sessions[index].messages)
+            }
             if let taskIndex = self.store.sideTasks.firstIndex(where: { $0.id == sessionID }) {
+                DesktopTranscript.interrupt(&self.store.sideTasks[taskIndex].transcript)
                 // A failed handoff remains retryable rather than stranding the
                 // side task in its disabled “summarizing” state.
                 if self.store.sideTasks[taskIndex].state == "summarizing",
@@ -1665,36 +2095,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             guard let self, self.mayReceiveRuntimeEvent(approval.sessionID) else { return }
             let id = self.shortID()
             self.setRuntimeStatus(sessionID: approval.sessionID, phase: "waiting", detail: approval.command.isEmpty ? "Waiting for your approval" : approval.command)
-            self.store.pendingApprovals.append(PendingCommandApproval(id: id, command: approval.command, context: "Requested by Hermes agent session \(approval.sessionID).", reason: approval.description, reviewerFailure: nil, gatewaySessionID: approval.sessionID, gatewayRequestID: approval.requestID, gatewayRPCID: approval.rpcID))
-            self.recordActivity(tool: "approval", summary: "Hermes requires approval: \(approval.command)", state: "waiting")
+            self.store.pendingApprovals.append(PendingCommandApproval(id: id, command: approval.command, context: "Requested by Agrippa session \(approval.sessionID).", reason: approval.description, reviewerFailure: nil, gatewaySessionID: approval.sessionID, gatewayRequestID: approval.requestID, gatewayRPCID: approval.rpcID))
+            self.recordActivity(tool: "approval", summary: "Agrippa requires approval: \(approval.command)", state: "waiting")
             self.saveStore(); self.pushState()
         }}
     }
 
-    private func hermesSecretEnvironment() -> [String: String] {
+    private func secretEnvironment(action: String) -> [String: String]? {
+        do { return try hermesSecretEnvironment() }
+        catch {
+            let message: String
+            if error is ConflictingCodexAccounts {
+                message = "This runtime supports one Codex account at a time. Use the same Codex account across execution and approval-reviewer routes. Your saved routing was not changed."
+            } else if error is MissingProviderCredential {
+                message = "Reconnect the model account or re-enter its API key in Settings → Providers. Existing models and routing were kept."
+            } else { message = CredentialVault.message(for: error) }
+            reportActionError(action: action, message: message)
+            pushState(); return nil
+        }
+    }
+
+    private func hermesSecretEnvironment() throws -> [String: String] {
         var environment: [String: String] = [:]
-        // The vendored Codex transport has one isolated auth store per harness
-        // process. Select its account from Guardian's explicit routing order,
-        // including approval reviewers; a Codex fallback/reviewer must not be
-        // silently unauthenticated just because it is not the primary worker.
-        let activeCodexProviderID = (
-            HermesHarnessConfiguration.executionRoutes(store: store)
-                + HermesHarnessConfiguration.approvalRoutes(store: store)
-        ).first(where: { $0.provider.adapter == "openai_codex" })?.provider.id
-        for provider in store.providers {
-            if let secret = loadProviderSecret(id: provider.id), !secret.isEmpty {
-                if provider.id == activeCodexProviderID, provider.adapter == "openai_codex" {
+        let routes = HermesHarnessConfiguration.executionRoutes(store: store) + HermesHarnessConfiguration.approvalRoutes(store: store)
+        // One Codex auth context per child. Never silently run another account's
+        // fallback/reviewer with the first account's credentials.
+        let codexIDs = Set(routes.filter { $0.provider.adapter == "openai_codex" }.map { $0.provider.id })
+        guard codexIDs.count <= 1 else { throw ConflictingCodexAccounts() }
+        var seen = Set<String>()
+        for provider in routes.map(\.provider) where (provider.kind != "local" || provider.hasCredential == true) && seen.insert(provider.id).inserted {
+            if let secret = try loadProviderSecret(id: provider.id), !secret.isEmpty {
+                if provider.adapter == "openai_codex" {
+                    let epoch = providerCredentialEpochs[provider.id] ?? UUID().uuidString
+                    providerCredentialEpochs[provider.id] = epoch
                     environment["GUARDIAN_HARNESS_CODEX_TOKENS"] = secret
+                    environment["GUARDIAN_HARNESS_CODEX_PROVIDER_ID"] = provider.id
+                    environment["GUARDIAN_HARNESS_CODEX_CREDENTIAL_EPOCH"] = epoch
                 } else {
                     environment[HermesHarnessConfiguration.keyEnvironmentName(for: provider.id)] = secret
                 }
+            } else if provider.adapter == "openai_codex" || provider.hasCredential == true {
+                throw MissingProviderCredential()
             }
         }
         return environment
     }
+    private struct MissingProviderCredential: Error {}
+    private struct ConflictingCodexAccounts: Error {}
+
+    private func acceptRuntimeCredentials(id: String, epoch: String, tokens: [String: Any]) {
+        guard providerCredentialEpochs[id] == epoch,
+              store.providers.contains(where: { $0.id == id && $0.adapter == "openai_codex" }),
+              let access = tokens["access_token"] as? String, !access.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: tokens), data.count <= 65_536,
+              let secret = String(data: data, encoding: .utf8) else { return }
+        do {
+            // Retain this process's epoch across rotations, but publish cache
+            // only after the encrypted atomic write succeeds.
+            try credentialVault.saveProvider(id, secret: secret)
+            providerSecrets[id] = secret
+        } catch {
+            providerCredentialEpochs[id] = nil
+            hermesGateway.stop()
+            reportActionError(action: "provider.credentials", message: "Refreshed model credentials could not be saved securely. The runtime was stopped. Check secure storage and reconnect the account before continuing.")
+            pushState()
+        }
+    }
     private func visibleStore() -> DesktopStore {
         var visible = store
         visible.sessions = store.sessions.filter { mayUseRuntime($0) }
+        visible.hatchReceipts = store.hatchReceipts.filter { $0.owner == runtimeOwner }
+        visible.conversationIntents = store.conversationIntents.filter { $0.owner == runtimeOwner }
         let visibleIDs = Set(visible.sessions.map(\.id))
         visible.sideTasks = store.sideTasks.filter { visibleIDs.contains($0.sessionID) }
         let allowedIDs = visibleIDs.union(visible.sideTasks.map(\.id))
@@ -1714,7 +2185,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         if let reason = connectionBusyReason { transition["busyReason"] = reason }
         return ["mode": store.preferences.connectionMode.rawValue, "transition": transition,
                 "runtimeOwner": runtimeOwner, "agrippa": agrippaConnection.snapshot, "guardian": syncMetadata,
-                "modelRefresh": modelRefreshState]
+                "credentialVault": credentialVault.snapshot,
+                "modelRefresh": modelRefreshState, "modelComparison": modelComparisonState, "codexVersion": codexVersionState]
     }
 
     private func pushState() {
@@ -1731,49 +2203,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         precondition(persistBoundary != nil)
         restoreLoadedStore(store); configureHermesGateway(); startConnectionServices()
     }
+    var suppressCodexSignInForTesting = false
     var stateForTesting: DesktopStore { store }
     var visibleForTesting: DesktopStore { visibleStore() }
     var connectionForTesting: [String: Any] { connectionState }
     var errorsForTesting: [(String, String)] { actionErrors }
     func refreshForTesting() { refreshGuardian(start: false) }
     func seedProviderSecretForTesting(_ id: String) { providerSecrets[id] = "synthetic-provider-secret" }
+    func prepareCredentialsForTesting() { precondition(persistBoundary != nil); prepareSavedProviderCredentials() }
+    func runtimeSecretsForTesting() -> [String: String]? { precondition(persistBoundary != nil); return secretEnvironment(action: "test.runtime") }
+    func configureRuntimeCallbacksForTesting() { precondition(persistBoundary != nil); configureHermesGateway() }
+    func loadStoreDataForTesting(_ data: Data) -> Bool {
+        precondition(persistBoundary != nil)
+        return installStoreData(data)
+    }
+    func exchangeCodexForTesting(_ id: String) {
+        precondition(persistBoundary != nil)
+        let operation = UUID(); codexSignInOperations[id] = operation
+        exchangeCodexCode(providerID: id, operation: operation, authorizationCode: "synthetic-code", verifier: "synthetic-verifier")
+    }
     #endif
 
-    private func nonInteractiveKeychainContext() -> LAContext {
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        return context
-    }
-    private func providerQuery(_ id: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "\(keychainService).provider", kSecAttrAccount as String: id]
-    }
-    private func saveProviderSecret(id: String, secret: String) {
+    private func saveProviderSecret(id: String, secret: String) throws {
+        try credentialVault.saveProvider(id, secret: secret)
         providerSecrets[id] = secret
-        var query = providerQuery(id)
-        query[kSecUseAuthenticationContext as String] = nonInteractiveKeychainContext()
-        let data = Data(secret.utf8)
-        if SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary) == errSecItemNotFound {
-            var add = query
-            add[kSecValueData as String] = data
-            add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-            _ = SecItemAdd(add as CFDictionary, nil)
-        }
+        providerCredentialEpochs[id] = UUID().uuidString
     }
-    private func deleteProviderSecret(id: String) { providerSecrets[id] = nil; SecItemDelete(providerQuery(id) as CFDictionary) }
-    private func loadProviderSecret(id: String) -> String? {
+    private func deleteProviderSecret(id: String) throws {
+        try credentialVault.deleteProvider(id)
+        providerSecrets[id] = nil
+        providerCredentialEpochs[id] = nil
+    }
+    private func loadProviderSecret(id: String) throws -> String? {
+        if let boundary = modelCredentialBoundary { return boundary(id) }
         if let secret = providerSecrets[id] { return secret }
-        var query = providerQuery(id)
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        query[kSecUseAuthenticationContext as String] = nonInteractiveKeychainContext()
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else { return nil }
-        let secret = String(data: data, encoding: .utf8)
+        let secret = try credentialVault.readProvider(id)
         if let secret { providerSecrets[id] = secret }
         return secret
     }
-}
+    private func prepareSavedProviderCredentials() {
+        guard store.providers.contains(where: { $0.kind != "local" || $0.hasCredential == true }) else { return }
+        // Silent probe only: first-use creation/interactive consent is exclusively
+        // the explicit authorize action. Failure is shown in the settings notice.
+        do { try credentialVault.prepare() } catch { }
+    }
 
-extension DesktopStore {
-    static let defaultValue = DesktopStore(sessions: [Session(id: "main", title: "Untitled", pinned: true, archived: false, messages: [])], selectedSessionID: "main", openSessionIDs: ["main"], sideTasks: [], selectedSideTaskID: nil, providers: [], modelHierarchy: [], preferences: AppPreferences())
+    private func prepareCredentialStorage(action: String) -> Bool {
+        do { try credentialVault.prepare(); return true }
+        catch {
+            reportActionError(action: action, message: CredentialVault.message(for: error))
+            pushState(); return false
+        }
+    }
 }

@@ -485,7 +485,25 @@ def _persist_session_row_for_submit(rid, session):
     return error
 
 
+def _settle_agrippa_admission(session):
+    if session.get('_agrippa_operation'):
+        from guardian_harness.conversations import completed
+        from tui_gateway import server
+        completed(server, session, 'error', '', before_run=True)
+
+
 def _run_after_agent_ready(rid, sid, session, text, display_kind, hosted_terminal_callback, turn_author=None):
+    handed_off = False
+    try:
+        handed_off = _run_after_agent_ready_inner(
+            rid, sid, session, text, display_kind, hosted_terminal_callback, turn_author)
+    finally:
+        if not handed_off:
+            # Never settle under history_lock: cancel takes the manager lock first.
+            _settle_agrippa_admission(session)
+
+
+def _run_after_agent_ready_inner(rid, sid, session, text, display_kind, hosted_terminal_callback, turn_author=None):
     """Turn thread body: patient wait for a deferred build (a slow build must not eat the
     accepted in-flight message), then run."""
     # The wait delivers the prompt when the still-running build completes, honors a cancel promptly, notices
@@ -493,6 +511,7 @@ def _run_after_agent_ready(rid, sid, session, text, display_kind, hosted_termina
     # expires. See #63078.
     err = _wait_agent_for_prompt(session, rid, sid)
     if err:
+        _settle_agrippa_admission(session)
         # Terminal frame + retained snapshot (not a bare "error" event): the snapshot is
         # the only way resume shows this to a disconnected client.
         _emit_terminal_turn_error(
@@ -504,16 +523,19 @@ def _run_after_agent_ready(rid, sid, session, text, display_kind, hosted_termina
         _emit("session.info", sid, _session_info(session.get("agent"), session))
         return
     with session["history_lock"]:
-        if session.get("_turn_cancel_requested") or not session.get("running"):
+        cancelled = session.get("_turn_cancel_requested") or not session.get("running")
+        if cancelled:
             session["running"] = False
             _clear_inflight_turn(session)
-            # Without this emit the turn vanishes silently after {"status": "streaming"}.
-            _emit("error", sid, {"message": (
-                "Turn cancelled before the agent was ready"
-                if session.get("_turn_cancel_requested")
-                else "Session no longer running before the agent was ready")})
-            return
-    _run_prompt_submit(
+    if cancelled:
+        _settle_agrippa_admission(session)
+        # Without this emit the turn vanishes silently after {"status": "streaming"}.
+        _emit("error", sid, {"message": (
+            "Turn cancelled before the agent was ready"
+            if session.get("_turn_cancel_requested")
+            else "Session no longer running before the agent was ready")})
+        return False
+    return _run_prompt_submit(
         rid, sid, session, text, display_kind=display_kind,
         terminal_callback=hosted_terminal_callback, turn_author=turn_author)
 

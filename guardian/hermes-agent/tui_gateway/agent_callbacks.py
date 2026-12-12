@@ -79,6 +79,7 @@ def _mirror_subagent_to_child(event_type: str, payload: dict) -> None:
 
 
 def _agent_cbs(sid: str) -> dict:
+    agrippa = os.environ.get('GUARDIAN_HARNESS') == '1'
     def _read_block(method: str, timeout: int):
         # read_terminal / read_preview (desktop GUI): server request like clarify; the preview
         # read gets longer since a URL tab extracts text from a live page.
@@ -92,9 +93,11 @@ def _agent_cbs(sid: str) -> dict:
         "tool_progress_callback": lambda event_type, name=None, preview=None, args=None, **kwargs: _on_tool_progress(
             sid, event_type, name, preview, args, **kwargs),
         "tool_gen_callback": lambda name: _tool_progress_enabled(sid) and _emit("tool.generating", sid, {"name": name}),
-        "thinking_callback": lambda text: _emit("thinking.delta", sid, {"text": text}),
-        # Affection reaction (ily / <3 / good bot) → hearts; core-detected so TUI/desktop share it.
-        "reaction_callback": lambda kind: _emit("reaction", sid, {"kind": kind}),
+        # This channel is the synthetic spinner label, not model reasoning.
+        # Keep the empty clear signal; never filter user/model/tool text.
+        "thinking_callback": lambda text: _emit("thinking.delta", sid, {"text": ('Thinking' if text else '') if agrippa else text}),
+        # Agrippa has no decorative affection overlay. Other clients retain it.
+        "reaction_callback": None if agrippa else lambda kind: _emit("reaction", sid, {"kind": kind}),
         "reasoning_callback": lambda text: _emit(
             "reasoning.delta", sid, {"text": text, **({"verbose": True} if _session_verbose(sid) else {})}),
         "status_callback": lambda kind, text=None: _status_update(sid, str(kind), None if text is None else str(text)),

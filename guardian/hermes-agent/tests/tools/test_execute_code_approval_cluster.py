@@ -267,8 +267,12 @@ def test_guard_smart_mode(gw_session, monkeypatch):
     monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "smart")
 
     monkeypatch.setattr(approval_smart, "_smart_approve", lambda c, d: "approve")
-    res = A.check_execute_code_guard("import os", "local")
+    res = A.check_execute_code_guard("'inert literal'", "local")
     assert res["approved"] is True and res.get("smart_approved") is True
+
+    # Arbitrary code still needs the human even when the reviewer says APPROVE.
+    res = A.check_execute_code_guard("import os", "local")
+    assert res["approved"] is False and res["status"] == "pending_approval"
 
     # Smart DENY on an interactive surface now asks the owner. With no bound
     # notifier it remains pending rather than being hard-denied.

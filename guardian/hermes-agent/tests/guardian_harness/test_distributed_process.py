@@ -13,6 +13,7 @@ import secrets
 import shutil
 import socket
 import sqlite3
+import sys
 import threading
 import time
 from http.server import HTTPServer
@@ -29,6 +30,13 @@ ROOT = SOURCE.parent
 class LocalModel(_MockHandler):
     captured_requests = []
     response_queue = []
+
+    def do_GET(self):
+        body = json.dumps({'fixture-registry': {'id': 'fixture-registry', 'name': 'Fixture', 'models': {}}}).encode()
+        self.send_response(200 if self.path == '/catalog' else 404)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers(); self.wfile.write(body)
 
     def do_POST(self):
         if self.path.endswith('/api/show'):
@@ -189,7 +197,11 @@ def test_real_distributed_takeover(tmp_path, guardian_bundle):
     asyncio.run(_run_distributed_takeover(tmp_path, guardian_bundle))
 
 
-async def _run_distributed_takeover(tmp_path, guardian_bundle=None):
+def test_canonical_child_distributed_takeover(tmp_path):
+    asyncio.run(_run_distributed_takeover(tmp_path, canonical_hatch=True))
+
+
+async def _run_distributed_takeover(tmp_path, guardian_bundle=None, *, canonical_hatch=False):
     LocalModel.captured_requests = []
     LocalModel.response_queue = []
     provider = HTTPServer(("127.0.0.1", 0), LocalModel)
@@ -201,7 +213,8 @@ async def _run_distributed_takeover(tmp_path, guardian_bundle=None):
     homes = [tmp_path / "home-a", tmp_path / "home-b"]
     for home in homes:
         home.mkdir(mode=0o700)
-        config = {"model": {"default": "synthetic-model", "provider": "custom:synthetic"},
+        config = {"model": {"default": "synthetic-model", "provider": "custom:synthetic", "context_length": 128000},
+                  "models_dev": {"url": f"http://127.0.0.1:{provider.server_address[1]}/catalog"},
                   "approvals": {"mode": "manual"},
                   "auxiliary": {"title_generation": {"enabled": False}},
                   "custom_providers": [{"name": "synthetic", "base_url": f"http://127.0.0.1:{provider.server_address[1]}/v1",
@@ -235,14 +248,19 @@ async def _run_distributed_takeover(tmp_path, guardian_bundle=None):
         assert a.credentials and b.credentials and a.credentials["account_id"] == b.credentials["account_id"]
         for home, helper in zip(homes, helpers):
             port = _port()
-            env = _environment(home) | {"HERMES_DASHBOARD_SESSION_TOKEN": secrets.token_urlsafe(32)}
+            env = _environment(home) | {"AGRIPPA_RUNTIME_TOKEN": secrets.token_urlsafe(32)}
             log = home / "server.log"
+            if canonical_hatch:
+                env.update({'GUARDIAN_HARNESS': '1', 'PYTHONPATH': str(SOURCE), 'AGRIPPA_FIXTURE_TRACE': '1'})
+                command = [sys.executable, str(Path(__file__).with_name('agrippa_runtime_worker.py'))]
+            else:
+                command = [str(bundle / 'guardian-harness')]
             with log.open("wb") as output:
-                process = await asyncio.create_subprocess_exec(str(bundle / "guardian-harness"), "serve", "--isolated", "--host", "127.0.0.1", "--port", str(port),
+                process = await asyncio.create_subprocess_exec(*command, "runtime", "--parent-pid", str(os.getpid()), "--port", str(port),
                           env=env, cwd=str(tmp_path), stdout=output, stderr=output)
             processes.append(process)
             await _wait_port(port, process, log)
-            ws = await connect(f"ws://127.0.0.1:{port}/api/ws?token={env['HERMES_DASHBOARD_SESSION_TOKEN']}")
+            ws = await connect(f"ws://127.0.0.1:{port}/api/ws?token={env['AGRIPPA_RUNTIME_TOKEN']}")
             gateway = Gateway(ws, helper)
             gateways.append(gateway)
             credentials = helper.credentials
@@ -252,14 +270,33 @@ async def _run_distributed_takeover(tmp_path, guardian_bundle=None):
                 raise AssertionError(f"{exc}; gateway log={log.read_text(errors='replace')[-8000:]}") from exc
         ga, gb = gateways
         await ga.call("guardian.enroll", {"device_id": b.credentials["device_id"]})
-        created = await ga.call("guardian.session.create", {"logical_session_id": "synthetic-session", "workspace_id": "synthetic-workspace", "cwd": str(source_workspace), "title": "Synthetic"})
+        logical = 'synthetic-child' if canonical_hatch else 'synthetic-session'
+        if canonical_hatch:
+            created = await ga.call('agrippa.conversation.open', {'conversation_id': 'synthetic-parent', 'cwd': str(source_workspace), 'title': 'Synthetic parent'})
+        else:
+            created = await ga.call("guardian.session.create", {"logical_session_id": logical, "workspace_id": "synthetic-workspace", "cwd": str(source_workspace), "title": "Synthetic"})
         LocalModel.response_queue = [_tc_resp("read_file", json.dumps({"path": str(sample)})), _text_resp("first complete")]
         await ga.call("prompt.submit", {"session_id": created["session_id"], "text": "Remember synthetic old context.",
                                         "surface": "voice-live", "voice_context": "SYNTHETIC SPOKEN CONTEXT"})
         completion = await ga.until_event("message.complete")
-        baseline = await _revision(a, "synthetic-session")
+        if canonical_hatch:
+            await ga.until_event('session.info')
+            LocalModel.response_queue = [_text_resp('portable anchor complete')]
+            await ga.call('agrippa.conversation.submit', {'conversation_id': 'synthetic-parent', 'operation_id': 'anchor-turn', 'text': 'Finish this boundary.'})
+            anchor_completion = await ga.until_event('message.complete')
+            await ga.until_event('session.info')
+            anchor = anchor_completion['params']['payload']['agrippa']['anchor_id']
+            await ga.call('agrippa.conversation.hatch', {'operation_id': 'fork-child', 'parent_conversation_id': 'synthetic-parent',
+                          'anchor_id': anchor, 'child_conversation_id': logical, 'title': 'Portable child'})
+            try:
+                adopted = await ga.call('agrippa.conversation.sync', {'conversation_id': logical, 'workspace_id': 'synthetic-workspace'})
+            except AssertionError as exc:
+                diagnostic = homes[0] / 'fixture-errors.log'
+                raise AssertionError(f'{exc}; synthetic diagnostics={diagnostic.read_text()[-4000:] if diagnostic.exists() else "none"}') from exc
+            assert adopted['logical_session_id'] == logical and adopted['revision']
+        baseline = await _revision(a, logical)
         sample.write_text("synthetic changed file\n")
-        latest = await _revision(a, "synthetic-session", baseline["revision"])
+        latest = await _revision(a, logical, baseline["revision"])
         assert latest["revision"] != baseline["revision"]
         first_requests = list(LocalModel.captured_requests)
         assert any("synthetic original file" in str(m.get("content")) for req in first_requests for m in req.get("messages", []) if m.get("role") == "tool"), f"completion={completion}; requests={[(list(req), [m.get('role') for m in req.get('messages', [])]) for req in first_requests]}; log={(homes[0] / 'server.log').read_text(errors='replace')[-4000:]}"
@@ -275,7 +312,9 @@ async def _run_distributed_takeover(tmp_path, guardian_bundle=None):
         await a.stop()
         helpers.remove(a)
         # The watcher may have renewed after the last publication.
-        latest = await b.command("sync", operation="session.get", payload={"session_id": "synthetic-session"})
+        latest = await b.command("sync", operation="session.get", payload={"session_id": logical})
+        if canonical_hatch:
+            assert not (homes[0] / 'fixture-violations.log').exists()
         shutil.rmtree(source_workspace)
         shutil.rmtree(homes[0])
         # Wait for central's actual lease expiry, not a mocked clock or release.
@@ -283,7 +322,7 @@ async def _run_distributed_takeover(tmp_path, guardian_bundle=None):
             await asyncio.sleep(.25)
         target = tmp_path / "workspace-b"
         try:
-            recovered = await gb.call("guardian.takeover", {"logical_session_id": "synthetic-session", "cwd": str(target)}, timeout=120)
+            recovered = await gb.call("guardian.takeover", {"logical_session_id": logical, "cwd": str(target)}, timeout=120)
         except AssertionError as exc:
             raise AssertionError(f"{exc}; log={(homes[1] / 'server.log').read_text(errors='replace')[-8000:]}") from exc
         assert (target / "sample.txt").read_text() == "synthetic changed file\n"
@@ -292,7 +331,13 @@ async def _run_distributed_takeover(tmp_path, guardian_bundle=None):
         assert any(row in restored_sidecars for row in sidecar_rows if row[1] and "SYNTHETIC SPOKEN CONTEXT" in row[1])
         LocalModel.captured_requests = []
         LocalModel.response_queue = [_text_resp("second complete")]
-        await gb.call("prompt.submit", {"session_id": recovered["session_id"], "text": "Continue the prior work."})
+        if canonical_hatch:
+            assert recovered['parent_conversation_id'] == 'synthetic-parent'
+            reopened = await gb.call('agrippa.conversation.open', {'conversation_id': logical, 'require_existing': True})
+            assert reopened['parent_conversation_id'] == 'synthetic-parent'
+            await gb.call('agrippa.conversation.submit', {'conversation_id': logical, 'operation_id': 'child-on-b', 'text': 'Continue the prior work.'})
+        else:
+            await gb.call("prompt.submit", {"session_id": recovered["session_id"], "text": "Continue the prior work."})
         second_completion = await gb.until_event("message.complete")
         requests = [req for req in LocalModel.captured_requests if req.get("messages")]
         assert len(requests) == 1, f"completed tool must not run again; completion={second_completion}; log={(homes[1] / 'server.log').read_text(errors='replace')[-4000:]}"
@@ -306,6 +351,8 @@ async def _run_distributed_takeover(tmp_path, guardian_bundle=None):
         first_system = next(m for req in first_requests for m in req.get("messages", []) if m.get("role") == "system")
         assert next(m for m in messages if m.get("role") == "user") == first_user
         assert next(m for m in messages if m.get("role") == "system") == first_system
+        if canonical_hatch:
+            assert not (homes[1] / 'fixture-violations.log').exists()
         first_model_request = next(req for req in first_requests if req.get("messages"))
         assert [tool["function"]["name"] for tool in requests[0].get("tools", [])] == [
             tool["function"]["name"] for tool in first_model_request.get("tools", [])

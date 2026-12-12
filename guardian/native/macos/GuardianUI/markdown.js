@@ -78,7 +78,7 @@ function guardianFence(lines, index) {
   }
   return {
     next: i,
-    html: `<section class="code-block"><div class="code-block-head">${esc(language || 'text')}</div><pre><code>${esc(body.join('\n'))}</code></pre></section>`,
+    html: `<section class="code-block"><div class="code-block-head">${esc(language || 'text')}${uiButton(tr('Copy code'), 'copyCode', [], 'copy-code')}</div><pre><code>${esc(body.join('\n'))}</code></pre></section>`,
   };
 }
 function guardianIsBlockStart(lines, index) {

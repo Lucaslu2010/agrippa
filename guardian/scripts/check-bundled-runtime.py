@@ -7,12 +7,18 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 
 def check(app: Path, source: Path, development_python: Path):
     app = app.resolve()
     harness = app / 'Contents/Resources/GuardianHarness'
+    # Fingerprints cover executable trees/skills, not every support resource.
+    # Check the actual rsync projection too: missing docs/catalogs/scripts and
+    # accidentally reintroduced frontends must not pass fingerprint parity.
+    subprocess.run([sys.executable, '-I', str(Path(__file__).with_name('bundle-harness-source.py')),
+                    'check', str(source), str(harness / 'source')], check=True, timeout=120)
     runtime = harness / 'python-runtime'
     executable = runtime / 'bin/python3'
     assert executable.is_file(), 'embedded interpreter missing'

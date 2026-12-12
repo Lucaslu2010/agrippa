@@ -19,13 +19,17 @@ cargo test --locked --workspace
 if command -v node >/dev/null 2>&1; then
   echo "== Guardian UI tests =="
   node scripts/test-guardian-ui.cjs
+  node --test native/macos/tests/ui/user-journey-probes.cjs
   python3 -I scripts/test-ui-resources.py
+  python3 -I scripts/test-macos-signing.py
   python3 -I scripts/check-ui-resources.py native/macos
 fi
 
 if command -v swiftc >/dev/null 2>&1 && [[ "$(uname -s)" == "Darwin" ]]; then
   echo "== macOS Swift typecheck =="
-  swiftc -typecheck -framework AppKit -framework Security -framework WebKit -framework UserNotifications native/macos/GuardianMode.swift native/macos/GuardianApp.swift native/macos/HermesHarness.swift native/macos/HermesGateway.swift native/macos/AgrippaConnection.swift native/macos/main.swift
+  swiftc -typecheck -framework AppKit -framework Security -framework WebKit -framework UserNotifications native/macos/GuardianMode.swift native/macos/ConversationStore.swift native/macos/DesktopStore.swift native/macos/ManagedConversation.swift native/macos/CredentialVault.swift native/macos/GuardianApp.swift native/macos/HermesHarness.swift native/macos/HermesGateway.swift native/macos/AgrippaConnection.swift native/macos/main.swift
+  echo "== Conversation migrations and native regressions =="
+  bash scripts/test-conversation-store.sh
 else
   echo "== macOS Swift typecheck skipped (non-macOS or swiftc unavailable) =="
 fi

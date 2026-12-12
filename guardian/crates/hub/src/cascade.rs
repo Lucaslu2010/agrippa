@@ -102,7 +102,12 @@ struct Health {
     benched_until: Option<Instant>,
 }
 
+#[cfg(test)]
+type SyntheticReply = fn(&Provider, &str, usize) -> Result<(String, Option<u64>)>;
+
 pub struct Cascade {
+    #[cfg(test)]
+    synthetic_reply: Option<SyntheticReply>,
     providers: Vec<Provider>,
     /// Global strict ranking, not provider-grouped order.
     hierarchy: Mutex<Vec<(usize, String)>>,
@@ -120,6 +125,21 @@ pub struct ModelAttempt {
     pub latency_ms: u64,
     pub known_tokens: Option<u64>,
     pub fallback: bool,
+}
+
+impl ModelAttempt {
+    pub fn record(self, store: &mut crate::models::ModelStore) -> Result<()> {
+        store.record(
+            &ModelPreference {
+                provider_id: self.provider_id,
+                model_id: self.model_id,
+            },
+            self.success,
+            self.latency_ms,
+            self.known_tokens,
+            self.fallback,
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -244,6 +264,8 @@ impl Cascade {
             .map(|_| Mutex::new(Health::default()))
             .collect();
         Self {
+            #[cfg(test)]
+            synthetic_reply: None,
             providers,
             hierarchy: Mutex::new(hierarchy),
             health,
@@ -293,18 +315,21 @@ impl Cascade {
         self
     }
 
-    pub fn with_fallback_proxy(self, proxy_url: Option<&str>) -> Self {
+    pub fn with_fallback_proxy(self, proxy_url: Option<&str>) -> Result<Self> {
         let Some(proxy_url) = proxy_url else {
-            return self;
+            return Ok(self);
         };
-        if let Ok(proxy) = reqwest::Proxy::all(proxy_url)
-            && let Ok(client) = crate::endpoint::client(Duration::from_secs(120))
-                .proxy(proxy)
-                .build()
-        {
-            *self.fallback_http.lock().unwrap() = Some(client);
+        if !crate::proxy::is_loopback_proxy_url(proxy_url) {
+            bail!("invalid or unsupported local fallback proxy URL");
         }
-        self
+        let proxy = reqwest::Proxy::all(proxy_url.trim())
+            .map_err(|_| anyhow::anyhow!("could not configure fallback proxy"))?;
+        let client = crate::endpoint::client(Duration::from_secs(120))
+            .proxy(proxy)
+            .build()
+            .map_err(|_| anyhow::anyhow!("could not build fallback proxy client"))?;
+        *self.fallback_http.lock().unwrap() = Some(client);
+        Ok(self)
     }
 
     /// Ask the first provider that answers. Errors only if every provider fails.
@@ -314,6 +339,7 @@ impl Cascade {
 
         let mut provider_failed = vec![false; self.providers.len()];
         let hierarchy = self.hierarchy.lock().unwrap().clone();
+        let mut fallback = false;
         for (i, model) in &hierarchy {
             if provider_failed[*i] {
                 continue;
@@ -333,7 +359,7 @@ impl Cascade {
                             success: true,
                             latency_ms: started.elapsed().as_millis() as u64,
                             known_tokens: tokens,
-                            fallback: *i > 0,
+                            fallback,
                         });
                         self.record_ok(*i);
                         return Ok(text);
@@ -345,7 +371,7 @@ impl Cascade {
                             success: false,
                             latency_ms: started.elapsed().as_millis() as u64,
                             known_tokens: None,
-                            fallback: *i > 0,
+                            fallback,
                         });
                         let msg = e.to_string();
                         let class = classify(&msg);
@@ -382,6 +408,7 @@ impl Cascade {
             // A failure of this model affects provider health but does not
             // rewrite the global preference ordering.
             self.record_fail(*i);
+            fallback = true;
         }
         if errors.is_empty() {
             bail!("no providers configured and local CLI unavailable")
@@ -396,6 +423,10 @@ impl Cascade {
         system: &str,
         user: &str,
     ) -> Result<(String, Option<u64>)> {
+        #[cfg(test)]
+        if let Some(reply) = self.synthetic_reply {
+            return reply(p, model, self.attempts.lock().unwrap().len());
+        }
         let client = self
             .http
             .as_ref()
@@ -518,6 +549,39 @@ mod tests {
     }
 
     #[test]
+    fn fallback_proxy_builds_all_supported_local_schemes() {
+        for url in [
+            "http://localhost:7890",
+            "https://127.0.0.1:7890",
+            "socks5://127.0.0.1:7890",
+            "socks5h://[::1]:7890",
+        ] {
+            let cascade = Cascade::new(vec![]).with_fallback_proxy(Some(url)).unwrap();
+            assert!(cascade.fallback_http.lock().unwrap().is_some(), "{url}");
+        }
+        let direct = Cascade::new(vec![]).with_fallback_proxy(None).unwrap();
+        assert!(direct.fallback_http.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn fallback_proxy_rejects_invalid_construction_and_unsupported_schemes() {
+        for url in [
+            "http://127.0.0.1:bad",
+            "http://[invalid",
+            "socks4://127.0.0.1:7890",
+            "ftp://localhost:7890",
+            "http://example.invalid:7890",
+        ] {
+            let error = Cascade::new(vec![])
+                .with_fallback_proxy(Some(url))
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("fallback proxy"));
+            assert!(!error.to_string().contains(url));
+        }
+    }
+
+    #[test]
     fn retries_server_faults_but_not_client_errors() {
         // Server-side and network faults: worth waiting for.
         for e in [
@@ -613,6 +677,98 @@ mod tests {
             *ranked.hierarchy.lock().unwrap(),
             vec![(1, "c".into()), (0, "b".into()), (0, "a".into())]
         );
+    }
+
+    fn persisted_usage(cascade: &Cascade) -> serde_json::Value {
+        let root = std::env::temp_dir().join(format!("guardian-usage-{}", uuid::Uuid::new_v4()));
+        gap::ensure_private_dir(&root).unwrap();
+        let path = root.join("models.json");
+        let mut store = crate::models::ModelStore::open(&path).unwrap();
+        for attempt in cascade.drain_attempts() {
+            attempt.record(&mut store).unwrap();
+        }
+        let metadata = crate::models::ModelStore::open(path)
+            .unwrap()
+            .public_metadata();
+        std::fs::remove_dir_all(root).unwrap();
+        metadata["usage"].clone()
+    }
+
+    #[tokio::test]
+    async fn fallback_usage_follows_reordered_providers() {
+        let mut cascade = Cascade::ranked(
+            vec![p("a"), p("b")],
+            &[
+                ModelPreference {
+                    provider_id: "b".into(),
+                    model_id: "m".into(),
+                },
+                ModelPreference {
+                    provider_id: "a".into(),
+                    model_id: "m".into(),
+                },
+            ],
+        );
+        cascade.synthetic_reply = Some(|_, _, _| Ok(("first".into(), Some(5))));
+        cascade.chat("s", "u").await.unwrap();
+        let usage = persisted_usage(&cascade);
+        assert_eq!(usage["b/m"]["known_tokens"], 5);
+        assert_eq!(usage["b/m"]["fallbacks"], 0);
+        cascade.synthetic_reply = Some(|provider, _, _| {
+            if provider.id == "b" {
+                bail!("http 404")
+            }
+            Ok(("second".into(), Some(7)))
+        });
+        cascade.chat("s", "u").await.unwrap();
+        let usage = persisted_usage(&cascade);
+        assert_eq!(usage["b/m"]["fallbacks"], 0);
+        assert_eq!(usage["a/m"]["fallbacks"], 1);
+    }
+
+    #[tokio::test]
+    async fn fallback_usage_counts_models_not_retries() {
+        let mut provider = p("a");
+        provider.models.push("next".into());
+        let mut cascade = Cascade::new(vec![provider]);
+        cascade.synthetic_reply = Some(|_, model, attempt| {
+            if attempt == 0 {
+                bail!("http 429 retry-after=0")
+            }
+            if model == "m" {
+                bail!("http 404")
+            }
+            Ok(("ok".into(), None))
+        });
+        cascade.chat("s", "u").await.unwrap();
+        let usage = persisted_usage(&cascade);
+        assert_eq!(usage["a/m"]["requests"], 2);
+        assert_eq!(usage["a/m"]["fallbacks"], 0);
+        assert_eq!(usage["a/next"]["fallbacks"], 1);
+    }
+
+    #[tokio::test]
+    async fn fallback_usage_excludes_cooling_and_provider_wide_skips() {
+        let mut second = p("b");
+        second.models.push("skip".into());
+        let mut cascade = Cascade::new(vec![p("a"), second, p("c")]);
+        for _ in 0..TRIP_AFTER {
+            cascade.record_fail(0);
+        }
+        cascade.synthetic_reply = Some(|provider, model, _| {
+            assert_ne!(provider.id, "a");
+            assert_ne!(model, "skip");
+            if provider.id == "b" {
+                bail!("http 401")
+            }
+            Ok(("ok".into(), None))
+        });
+        cascade.chat("s", "u").await.unwrap();
+        let usage = persisted_usage(&cascade);
+        assert_eq!(usage.as_object().unwrap().len(), 2);
+        assert_eq!(usage["b/m"]["failures"], 1);
+        assert_eq!(usage["b/m"]["fallbacks"], 0);
+        assert_eq!(usage["c/m"]["fallbacks"], 1);
     }
 
     #[test]

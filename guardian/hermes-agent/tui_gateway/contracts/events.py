@@ -15,6 +15,7 @@ closed, so a drifted emitter fails the suite (``registry.check_payload`` raises 
 
 from __future__ import annotations
 
+from typing import Literal
 from pydantic import Field
 
 from .base import JsonValue, Payload, WireEnum
@@ -165,6 +166,13 @@ class BillingBlock(Payload):
     unverified: bool | None = None
 
 
+class AgrippaCompletion(Payload):
+    operation_id: str
+    conversation_id: str
+    purpose: Literal['normal', 'summary']
+    anchor_id: str | None = None
+
+
 class MessageCompletePayload(Payload):
     """``prompt_turn._complete_turn_payload`` / ``session_auto_continue._emit_terminal_turn_error`` /
     ``agent_callbacks._mirror_subagent_to_child`` (child watch mirror: ``text`` only) /
@@ -183,6 +191,7 @@ class MessageCompletePayload(Payload):
     recoverable: bool | None = None
     error_surface: ErrorSurface | None = None
     partial: bool | None = None
+    agrippa: AgrippaCompletion | None = None
 
 
 event("message.complete", MessageCompletePayload, doc="The turn ended: final text, usage and outcome.")

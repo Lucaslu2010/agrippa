@@ -298,7 +298,7 @@ def _codex_quota_exhausted_error(retry_after: Optional[int]) -> AuthError:
 
 def _codex_refresh_failure_error(response: "httpx.Response") -> AuthError:
     """Decode a non-200 Codex token-refresh response into a shaped AuthError."""
-    from hermes_cli.auth import _nonempty_str
+    from hermes_cli.auth import _memory_auth_store, _nonempty_str
     code = "codex_refresh_failed"
     message = f"Codex token refresh failed with status {response.status_code}."
     try:
@@ -327,6 +327,12 @@ def _codex_refresh_failure_error(response: "httpx.Response") -> AuthError:
             "(e.g. Codex CLI or VS Code extension). "
             "Run `codex` in your terminal to generate fresh tokens, "
             "then run `hermes auth` to re-authenticate.")
+    if _memory_auth_store() is not None:
+        # Endpoint error descriptions (and arbitrary codes) may echo credentials;
+        # these errors reach logs, transcript and persisted pool status.
+        if code not in {"invalid_grant", "invalid_token", "invalid_request", "refresh_token_reused"}:
+            code = "codex_refresh_failed"
+        message = f"Codex token refresh failed with status {response.status_code}."
     # A 401/403 from the token endpoint always means the refresh token is invalid/expired —
     # force relogin even if the body error code wasn't one of the known strings.
     relogin_required = (
@@ -338,19 +344,25 @@ def _codex_refresh_failure_error(response: "httpx.Response") -> AuthError:
 def refresh_codex_oauth_pure(
     access_token: str, refresh_token: str, *, timeout_seconds: float = 20.0) -> Dict[str, Any]:
     """Refresh Codex OAuth tokens without mutating Hermes auth state."""
-    from hermes_cli.auth import _nonempty_str, _utc_now_z
+    from hermes_cli.auth import _memory_auth_store, _nonempty_str, _utc_now_z
     del access_token  # Access token is only used by callers to decide whether to refresh.
     if not _nonempty_str(refresh_token):
         raise _codex_err(
             _MISSING_REFRESH_TOKEN_MSG, "codex_auth_missing_refresh_token", relogin=True)
-    with _codex_http_client(
-        timeout=httpx.Timeout(max(5.0, float(timeout_seconds))),
-        headers={"Accept": "application/json", "User-Agent": CODEX_OAUTH_USER_AGENT}) as client:
-        response = client.post(
-            CODEX_OAUTH_TOKEN_URL, headers={"Content-Type": "application/x-www-form-urlencoded"},
-            data={
-                "grant_type": "refresh_token", "refresh_token": refresh_token,
-                "client_id": CODEX_OAUTH_CLIENT_ID})
+    try:
+        with _codex_http_client(
+            timeout=httpx.Timeout(max(5.0, float(timeout_seconds))),
+            headers={"Accept": "application/json", "User-Agent": CODEX_OAUTH_USER_AGENT}) as client:
+            response = client.post(
+                CODEX_OAUTH_TOKEN_URL, headers={"Content-Type": "application/x-www-form-urlencoded"},
+                data={
+                    "grant_type": "refresh_token", "refresh_token": refresh_token,
+                    "client_id": CODEX_OAUTH_CLIENT_ID})
+    except Exception:
+        if _memory_auth_store() is not None:
+            raise _codex_err(
+                "Codex token refresh transport failed.", "codex_refresh_failed", relogin=False) from None
+        raise
     if response.status_code == 429:
         # Quota exhaustion on the token endpoint: the refresh token is still valid and re-auth
         # cannot lift a quota cap, so classify distinctly from auth failures ("retry later").
@@ -419,7 +431,9 @@ def _refresh_codex_auth_tokens(tokens: Dict[str, str], timeout_seconds: float) -
 
 def _import_codex_cli_tokens() -> Optional[Dict[str, str]]:
     """Read ~/.codex/auth.json (Codex CLI file) tokens if valid and not expired; never writes."""
-    from hermes_cli.auth import _codex_access_token_is_expiring
+    from hermes_cli.auth import _codex_access_token_is_expiring, _memory_auth_store
+    if _memory_auth_store() is not None:
+        return None  # Guardian's native vault is the only authority for this home.
     codex_home = os.getenv("CODEX_HOME", "").strip() or str(Path.home() / ".codex")
     auth_path = Path(codex_home).expanduser() / "auth.json"
     if not auth_path.is_file():

@@ -1,12 +1,10 @@
 import AppKit
 import Foundation
-import LocalAuthentication
-import Security
 
 /// Account/transport companion only. This never submits work to the local harness.
 final class AgrippaConnection {
-    /// Narrow OS boundaries used by deterministic tests. Production defaults use
-    /// Keychain and the bundled helper; no environment-based testing backdoor.
+    /// Credential/file/network edges are injectable for isolated tests. Production
+    /// uses the shared encrypted vault and bundled helper, never another profile.
     struct Boundaries {
         var readCredential: () throws -> Data?
         var saveCredential: (Data?) throws -> Void
@@ -16,10 +14,12 @@ final class AgrippaConnection {
         var saveSelectedDevice: (String, String) -> Void
     }
     private let boundaries: Boundaries?
-    init(boundaries: Boundaries? = nil) { self.boundaries = boundaries }
+    private let credentialVault: CredentialVault
+    init(boundaries: Boundaries? = nil, credentialVault: CredentialVault = .shared) {
+        self.boundaries = boundaries; self.credentialVault = credentialVault
+    }
     var onChange: (() -> Void)?
     var onError: ((String) -> Void)?
-    private let service = "dev.agrippa.desktop.session"
     private let origin = "https://agrippa.wh1spered.com"
     private var process: Process?
     private var input: FileHandle?
@@ -69,8 +69,9 @@ final class AgrippaConnection {
                 try send(command: "resume", values: ["credentials": credential], completion: completion)
             } else { completion(["ok": true, "result": [:]]); onChange?() }
         } catch {
-            fail("Could not restore Agrippa login. Sign in again.")
-            completion(failure("Could not restore Agrippa login."))
+            let message = boundaries == nil ? CredentialVault.message(for: error) : "Could not restore Agrippa login."
+            fail(message)
+            completion(failure(message))
         }
     }
 
@@ -79,6 +80,7 @@ final class AgrippaConnection {
         do {
             switch command {
             case "login", "register":
+                if boundaries == nil { try credentialVault.prepare() }
                 let username = (payload["username"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let password = payload["password"] as? String ?? ""
                 guard !username.isEmpty, !password.isEmpty else {
@@ -111,7 +113,10 @@ final class AgrippaConnection {
                 try send(command: "ping", values: ["to": id, "payload": ["message": "Hello from Agrippa on macOS"]], completion: completion)
             default: completion(failure("Unsupported Agrippa action."))
             }
-        } catch { fail(error.localizedDescription); completion(failure("Agrippa request failed.")) }
+        } catch {
+            let message = boundaries == nil ? CredentialVault.message(for: error) : "Agrippa request failed."
+            fail(message); completion(failure(message))
+        }
     }
 
     /// Unlike logout, suspension never deletes the saved credentials.
@@ -234,7 +239,14 @@ final class AgrippaConnection {
                     try saveCredential(nil)
                     snapshot = ["server": origin, "status": "signed_out", "devices": [[String: Any]]()]
                 }
-            } catch { fail("Agrippa login could not be saved in Keychain; it will not survive app restart.") }
+            } catch {
+                // Fence the following helper state/result events: a successful
+                // network login is not a successful durable credential change.
+                snapshot["status"] = "storage_error"
+                resetTransport()
+                fail(boundaries == nil ? CredentialVault.message(for: error) : "Credential storage failed. Account changes were stopped; saved credentials were not cleared.")
+                return
+            }
         case "state":
             let oldAccount = (snapshot["account"] as? [String: Any])?["id"] as? String
             let newAccount = (event["account"] as? [String: Any])?["id"] as? String
@@ -268,28 +280,13 @@ final class AgrippaConnection {
     }
 
     private func fail(_ message: String) { snapshot["error"] = message; onError?(message); onChange?() }
-    private func query() -> [String: Any] {
-        let context = LAContext(); context.interactionNotAllowed = true
-        return [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-                kSecAttrAccount as String: "central", kSecUseAuthenticationContext as String: context]
-    }
     private func saveCredential(_ data: Data?) throws {
         if let boundaries { try boundaries.saveCredential(data); return }
-        let query = query(); let status: OSStatus
-        if let data {
-            let attributes: [String: Any] = [kSecValueData as String: data, kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
-            let updated = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-            status = updated == errSecItemNotFound ? SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil) : updated
-        } else { status = SecItemDelete(query as CFDictionary) }
-        guard status == errSecSuccess || (data == nil && status == errSecItemNotFound) else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
+        try credentialVault.saveAgrippa(data)
     }
     private func readCredential() throws -> Data? {
         if let boundaries { return try boundaries.readCredential() }
-        var query = query(); query[kSecReturnData as String] = true; query[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: CFTypeRef?; let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
-        return result as? Data
+        return try credentialVault.readAgrippa()
     }
 
     #if GUARDIAN_MODE_TESTS

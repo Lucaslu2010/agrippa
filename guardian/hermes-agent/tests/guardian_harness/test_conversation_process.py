@@ -1,0 +1,251 @@
+"""Real authenticated Agrippa host -> canonical Hatch -> core -> loopback model.
+
+Synthetic homes and an instrumented no-external-network worker only. No real
+account, credential, user profile, app installation or external model is used.
+"""
+import json
+import sqlite3
+import threading
+from http.server import ThreadingHTTPServer
+
+import pytest
+from websockets.sync.client import connect
+
+from tests.guardian_harness.test_agrippa_runtime import running_runtime
+from tests.guardian_harness.test_distributed_process import LocalModel as BaseModel
+from tests.agent.test_api_content_sidecar import _tc_resp, _text_resp
+
+
+class LocalModel(BaseModel):
+    hold = False
+    started = threading.Event()
+    release = threading.Event()
+
+    def do_POST(self):
+        if type(self).hold and self.path.endswith('/chat/completions'):
+            type(self).started.set()
+            assert type(self).release.wait(30), 'fixture response was never released'
+        try:
+            super().do_POST()
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # expected after an intentionally killed client process
+
+    def do_GET(self):
+        # Provider lookup consults the existing configurable models.dev catalog
+        # before the custom-provider pool. Keep that real path on loopback too.
+        body = json.dumps({'fixture-registry': {'id': 'fixture-registry', 'name': 'Fixture', 'models': {}}}).encode()
+        self.send_response(200 if self.path == '/catalog' else 404)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers(); self.wfile.write(body)
+
+
+class NativePeer:
+    def __init__(self, token, port):
+        self.ws = connect(f'ws://127.0.0.1:{port}/api/ws?token={token}', proxy=None)
+        self.number = 0
+        self.events = []
+        self.observed_events = []
+        self.requests = []
+
+    def receive(self):
+        frame = json.loads(self.ws.recv(timeout=90))
+        if frame.get('method') == 'event':
+            self.events.append(frame['params'])
+            self.observed_events.append(frame['params'])
+        elif frame.get('method') and 'id' in frame:
+            self.requests.append(frame)
+            # Any permission prompt in this fixture is explicitly declined. The
+            # test must not grant ambient authority just to make tools pass.
+            self.ws.send(json.dumps({'jsonrpc': '2.0', 'id': frame['id'], 'result': {'choice': 'deny'}}))
+        return frame
+
+    def call(self, suffix, **params):
+        self.number += 1
+        ident = self.number
+        self.ws.send(json.dumps({'jsonrpc': '2.0', 'id': ident, 'method': 'agrippa.conversation.' + suffix, 'params': params}))
+        while True:
+            frame = self.receive()
+            if frame.get('id') == ident and 'method' not in frame:
+                assert 'error' not in frame, frame
+                return frame['result']
+
+    def event(self, kind):
+        while True:
+            for i, event in enumerate(self.events):
+                if event['type'] == kind:
+                    del self.events[:i + 1]
+                    return event
+            self.receive()
+
+    def turn(self, cid, oid, text, response, *, purpose='normal'):
+        self.events.clear()
+        self.observed_events.clear()
+        LocalModel.response_queue = response
+        admitted = self.call('submit', conversation_id=cid, operation_id=oid, text=text, purpose=purpose)
+        assert admitted['status'] in ('running', 'complete'), admitted
+        completion = self.event('message.complete')['payload']
+        self.event('session.info')  # authoritative turn-finally bookend, not a sleep
+        assert completion['status'] == 'complete', completion
+        assert completion['agrippa']['operation_id'] == oid, completion
+        return completion
+
+    def close(self):
+        self.ws.close()
+
+
+def test_real_hatch_excludes_future_preserves_tools_summary_and_restart_receipt(tmp_path):
+    LocalModel.captured_requests, LocalModel.response_queue = [], []
+    model = ThreadingHTTPServer(('127.0.0.1', 0), LocalModel)
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    config = {'model': {'provider': 'custom:synthetic', 'default': 'synthetic-model', 'context_length': 128000},
+              'models_dev': {'url': f'http://127.0.0.1:{model.server_address[1]}/catalog'},
+              'approvals': {'mode': 'manual'}, 'auxiliary': {'title_generation': {'enabled': False}},
+              'custom_providers': [{'name': 'synthetic', 'base_url': f'http://127.0.0.1:{model.server_address[1]}/v1',
+                                    'api_key': 'synthetic-not-secret', 'api_mode': 'chat_completions', 'context_length': 128000}]}
+    workspace = tmp_path / 'workspace'; workspace.mkdir()
+    sample = workspace / 'sample.txt'; sample.write_text('immutable completed tool result')
+    try:
+        with running_runtime(tmp_path, config=config) as (home, token, port):
+            peer = NativePeer(token, port)
+            try:
+                opened = peer.call('open', conversation_id='parent', title='Synthetic parent', cwd=str(workspace),
+                                   messages=[{'role': 'system', 'content': 'Legacy confirmed system context'}, {'role': 'assistant', 'content': ''}, {'role': 'user', 'content': 'legacy initial question'}, {'role': 'assistant', 'content': 'legacy initial response'}])
+                first = peer.turn('parent', 'parent-first', 'Read my synthetic sample. ily <3 🔬',
+                                  [_tc_resp('read_file', json.dumps({'path': str(sample)})), _text_resp('first complete ✅')])
+                assert first['text'] == 'first complete ✅'  # semantic/model text is never stripped
+                thinking = [e['payload']['text'] for e in peer.observed_events if e['type'] == 'thinking.delta']
+                assert thinking and set(thinking) <= {'Thinking', ''}
+                assert not any(e['type'] == 'reaction' for e in peer.observed_events)
+                assert first['agrippa'].get('anchor_id'), first
+                parent_anchor = first['agrippa']['anchor_id']
+                first_calls = [req for req in LocalModel.captured_requests if req.get('messages')]
+                from guardian_harness.persona import DEFAULT_IDENTITY, HELP_GUIDANCE
+                original_prompt = first_calls[0]['messages'][0]
+                assert original_prompt['content'].startswith(DEFAULT_IDENTITY)
+                assert HELP_GUIDANCE in original_prompt['content']
+                assert (home / 'SOUL.md').read_text() == DEFAULT_IDENTITY
+                assert 'ily <3 🔬' in json.dumps(first_calls[0], ensure_ascii=False)
+                assert any('immutable completed tool result' in str(m.get('content')) for req in first_calls for m in req['messages'] if m['role'] == 'tool')
+                peer.turn('parent', 'parent-future', 'FUTURE PARENT CONTENT MUST NOT REACH CHILD', [_text_resp('future complete')])
+                request = {'operation_id': 'fork-op', 'parent_conversation_id': 'parent', 'anchor_id': parent_anchor,
+                           'child_conversation_id': 'child', 'title': 'Synthetic child'}
+                forked = peer.call('hatch', **request)
+                count = len(LocalModel.captured_requests)
+                assert peer.call('hatch', **request) == forked
+                assert len(LocalModel.captured_requests) == count  # no auto-submit, even on replay
+                child = peer.call('open', conversation_id='child', require_existing=True,
+                                  messages=[{'role': 'user', 'content': 'DISPLAY HISTORY MUST NOT BE USED'}])
+                assert child['parent_conversation_id'] == 'parent'
+                assert child['stored_session_id'] != opened['stored_session_id']
+                LocalModel.captured_requests = []
+                child_done = peer.turn('child', 'child-next', 'Continue only my inherited prefix.', [_text_resp('child complete')])
+                assert child_done['agrippa'].get('anchor_id'), child_done
+                requests = [req for req in LocalModel.captured_requests if req.get('messages')]
+                assert len(requests) == 1, 'completed read_file must not run again'
+                wire = json.dumps(requests[0])
+                assert 'immutable completed tool result' in wire and 'first complete' in wire
+                assert 'legacy initial question' in wire and 'legacy initial response' in wire
+                assert 'Legacy confirmed system context' in wire
+                assert 'FUTURE PARENT CONTENT' not in wire and 'DISPLAY HISTORY' not in wire
+                assert requests[0]['messages'][0] == first_calls[0]['messages'][0]
+                assert requests[0].get('tools') == first_calls[0].get('tools')
+                summary = peer.turn('child', 'summary-op', 'Summarize this child for my parent.', [_text_resp('Explicit child summary')], purpose='summary')
+                assert summary['agrippa']['purpose'] == 'summary'
+                attached = peer.call('summary.attach', operation_id='attach-op', parent_conversation_id='parent',
+                                     child_conversation_id='child', summary_operation_id='summary-op')
+                assert attached['text'] == 'Explicit child summary'
+                LocalModel.captured_requests = []
+                peer.turn('parent', 'parent-summary-next', 'Use my confirmed summary now.', [_text_resp('summary received')])
+                next_request = next(req for req in LocalModel.captured_requests if req.get('messages'))
+                assert 'Explicit child summary' in next_request['messages'][-1]['content']
+                assert next_request['messages'][-1]['content'].endswith('Use my confirmed summary now.')
+                with sqlite3.connect(home / 'state.db') as db:
+                    assert db.execute("SELECT count(*) FROM agrippa_conversations WHERE parent_id='parent'").fetchone()[0] == 1
+            finally:
+                peer.close()
+        # A new production process and a new token, same private data: replay the
+        # exact receipt and resume canonical state, with no model call on open.
+        # Changing a product default/user persona affects new conversations, not
+        # the saved parent/child prompt. This is a synthetic private home only.
+        custom_soul = 'User-owned test persona: concise French responses.'
+        (home / 'SOUL.md').write_text(custom_soul)
+        LocalModel.captured_requests = []
+        with running_runtime(tmp_path, config=config) as (_, token, port):
+            peer = NativePeer(token, port)
+            try:
+                assert peer.call('operation', operation_id='fork-op')['status'] == 'complete'
+                assert peer.call('hatch', **request) == forked
+                reopened = peer.call('open', conversation_id='child', require_existing=True)
+                assert reopened['stored_session_id'] == child['stored_session_id']
+                assert not [req for req in LocalModel.captured_requests if req.get('messages')]
+                peer.turn('child', 'child-after-restart', 'Continue after restart.', [_text_resp('restarted complete')])
+                request_after = next(req for req in LocalModel.captured_requests if req.get('messages'))
+                assert request_after['messages'][0] == original_prompt
+                assert 'Explicit child summary' in json.dumps(request_after)
+                assert 'FUTURE PARENT CONTENT' not in json.dumps(request_after)
+                LocalModel.captured_requests = []
+                peer.call('open', conversation_id='new-custom', cwd=str(workspace))
+                peer.turn('new-custom', 'custom-first', 'A new ordinary conversation.', [_text_resp('custom response')])
+                custom_request = next(req for req in LocalModel.captured_requests if req.get('messages'))
+                assert custom_request['messages'][0]['content'].startswith(custom_soul)
+                assert HELP_GUIDANCE in custom_request['messages'][0]['content']
+                assert (home / 'SOUL.md').read_text() == custom_soul
+            finally:
+                peer.close()
+    finally:
+        model.shutdown(); model.server_close()
+
+
+def test_cancel_and_hard_restart_reconcile_original_intent_without_reexecution(tmp_path):
+    LocalModel.captured_requests, LocalModel.response_queue = [], []
+    LocalModel.hold = False
+    model = ThreadingHTTPServer(('127.0.0.1', 0), LocalModel)
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    config = {'model': {'provider': 'custom:synthetic', 'default': 'synthetic-model', 'context_length': 128000},
+              'models_dev': {'url': f'http://127.0.0.1:{model.server_address[1]}/catalog'},
+              'approvals': {'mode': 'manual'}, 'auxiliary': {'title_generation': {'enabled': False}},
+              'custom_providers': [{'name': 'synthetic', 'base_url': f'http://127.0.0.1:{model.server_address[1]}/v1',
+                                    'api_key': 'synthetic-not-secret', 'api_mode': 'chat_completions', 'context_length': 128000}]}
+    processes = []
+    try:
+        with running_runtime(tmp_path, config=config, process_observer=processes.append) as (_, token, port):
+            peer = NativePeer(token, port)
+            try:
+                peer.call('open', conversation_id='cancel-parent', cwd=str(tmp_path), title='Cancellation fixture')
+                LocalModel.hold = True; LocalModel.started.clear(); LocalModel.release.clear()
+                LocalModel.response_queue = [_text_resp('response after cancel')]
+                assert peer.call('submit', conversation_id='cancel-parent', operation_id='cancel-original', text='Synthetic cancellation turn')['status'] == 'running'
+                assert LocalModel.started.wait(10)
+                with pytest.raises(AssertionError, match='error'):
+                    peer.call('cancel', conversation_id='different-conversation', operation_id='cancel-original')
+                assert peer.call('cancel', conversation_id='cancel-parent', operation_id='cancel-original')['status'] == 'cancel_requested'
+                LocalModel.release.set(); LocalModel.hold = False
+                completion = peer.event('message.complete')['payload']
+                peer.event('session.info')
+                assert completion['status'] == 'interrupted', completion
+                status = peer.call('operation', operation_id='cancel-original')
+                assert status['status'] == 'failed' and not status.get('anchor_id')
+                LocalModel.hold = True; LocalModel.started.clear(); LocalModel.release.clear()
+                LocalModel.response_queue = [_text_resp('response lost on process death')]
+                intent = {'conversation_id': 'cancel-parent', 'operation_id': 'crash-original', 'text': 'Crash while response is pending.'}
+                assert peer.call('submit', **intent)['status'] == 'running'
+                assert LocalModel.started.wait(10)
+                processes[0].kill(); processes[0].wait(timeout=10)
+                LocalModel.release.set(); LocalModel.hold = False
+            finally:
+                peer.close()
+        before = len(LocalModel.captured_requests)
+        with running_runtime(tmp_path, config=config) as (_, token, port):
+            peer = NativePeer(token, port)
+            try:
+                assert peer.call('operation', operation_id='crash-original')['status'] == 'unknown'
+                assert peer.call('submit', **intent)['status'] == 'unknown'
+                with pytest.raises(AssertionError, match='error'):
+                    peer.call('submit', **{**intent, 'operation_id': 'must-not-bypass-unknown'})
+                assert len(LocalModel.captured_requests) == before
+            finally:
+                peer.close()
+    finally:
+        LocalModel.hold = False; LocalModel.release.set()
+        model.shutdown(); model.server_close()

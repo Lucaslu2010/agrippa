@@ -39,6 +39,7 @@ class GuardianSessionResult(Result):
     revision: str | None = None
     status: str
     title: str | None = None
+    parent_conversation_id: str | None = None
 
 
 class GuardianTakeoverParams(Params):

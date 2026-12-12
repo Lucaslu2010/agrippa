@@ -558,8 +558,11 @@ class ResponsesApiTransport(ProviderTransport):
 
         instructions = params.get("instructions", "")
         payload_messages = messages
-        if not instructions and messages and messages[0].get("role") == "system":
-            instructions = str(messages[0].get("content") or "").strip()
+        if messages and messages[0].get("role") == "system":
+            if not instructions:
+                instructions = str(messages[0].get("content") or "").strip()
+            # An explicit instructions override replaces the primary prompt;
+            # it must not reappear as historical developer context.
             payload_messages = messages[1:]
         instructions = instructions or DEFAULT_AGENT_IDENTITY
 

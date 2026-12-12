@@ -569,16 +569,12 @@ impl Bridge {
             }
             Command::Resume { credentials } => {
                 self.clear("account changed").await;
-                self.emit(json!({"event":"credentials","credentials":null}))
-                    .await;
+                // A transient connectivity failure must not erase a saved login.
+                // activate emits/persists replacement credentials only after validation.
                 self.state().await;
-                match self.persist() {
-                    Err(error) => Err(error),
-                    Ok(()) => self
-                        .activate(credentials)
-                        .await
-                        .map(|_| json!({"resumed":true})),
-                }
+                self.activate(credentials)
+                    .await
+                    .map(|_| json!({"resumed":true}))
             }
             Command::Devices => self
                 .refresh()
@@ -2057,6 +2053,50 @@ mod tests {
         assert_eq!(requests[0].0, requests[1].0);
         assert_ne!(requests[0].1, requests[1].1);
     }
+    #[tokio::test]
+    async fn offline_resume_keeps_saved_credentials_and_emits_no_delete() {
+        // Only a disposable, closed loopback port; never the public server.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let path = std::env::temp_dir().join(format!("agrippa-resume-{}", uuid::Uuid::new_v4()));
+        let credentials = StoredCredentials {
+            server: format!("http://127.0.0.1:{port}"),
+            token: "synthetic-token".into(),
+            device_id: "synthetic-device".into(),
+            seed: Identity::generate().seed(),
+            username: "synthetic-user".into(),
+            account_id: "synthetic-account".into(),
+            pinned_keys: HashMap::new(),
+        };
+        save_profile(Some(&path), Some(&credentials), &HashMap::new()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let (sender, mut events) = mpsc::channel(16);
+        let mut bridge = Bridge::new(sender, Some(path.clone()), true, HashMap::new());
+        assert!(
+            !bridge
+                .command(Input {
+                    id: json!("offline-resume"),
+                    action: Command::Resume { credentials }
+                })
+                .await
+        );
+        let mut failure = false;
+        while let Ok(event) = events.try_recv() {
+            assert_ne!(
+                event["event"], "credentials",
+                "Failed resume must not publish credential mutations"
+            );
+            if event["event"] == "result" {
+                failure = event["ok"] == false;
+            }
+        }
+        assert!(failure);
+        assert!(bridge.credentials.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn private_profile_roundtrip_and_logout() {
         let path = std::env::temp_dir().join(format!("agrippa-device-{}", uuid::Uuid::new_v4()));

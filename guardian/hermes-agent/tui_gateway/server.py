@@ -79,10 +79,11 @@ sys.excepthook = _panic_hook
 threading.excepthook = lambda args: _record_crash(
     "thread exception", args.exc_type, args.exc_value, args.exc_traceback, thread_name=args.thread.name)
 
-with contextlib.suppress(Exception):
-    from hermes_cli.banner import prefetch_update_check
+if os.environ.get("GUARDIAN_HARNESS") != "1":
+    with contextlib.suppress(Exception):
+        from hermes_cli.banner import prefetch_update_check
 
-    prefetch_update_check()
+        prefetch_update_check()
 
 from tui_gateway.render import make_stream_renderer, render_diff, render_message  # noqa: F401
 
@@ -2371,6 +2372,7 @@ def _make_agent(
     # attached to the harness session source, not a UI-only prompt convention.
     guardian_side_task = bool(session and session.get("source") in {"guardian_side_task", "guardian_repair"})
     guardian_repair = bool(session and session.get("source") == "guardian_repair")
+    guardian_hatch = bool(session and session.get("source") == "guardian_hatch")
     agent = AIAgent(
         model=model, max_iterations=_cfg_max_turns(cfg, 500), provider=runtime.get("provider"),
         base_url=runtime.get("base_url"), api_key=runtime.get("api_key"), api_mode=runtime.get("api_mode"),
@@ -2393,7 +2395,10 @@ def _make_agent(
         session_db=session_db if session_db is not None else _get_db(), ephemeral_system_prompt=system_prompt or None,
         checkpoints_enabled=is_truthy_value(os.environ.get("HERMES_TUI_CHECKPOINTS")),
         pass_session_id=is_truthy_value(os.environ.get("HERMES_TUI_PASS_SESSION_ID")),
-        skip_context_files=ignore_rules or guardian_repair, skip_memory=ignore_rules or guardian_side_task,
+        # Agrippa forks restore the frozen tool schema verbatim; only implicit
+        # fresh memory/context loading is skipped, not explicit tool capability.
+        skip_context_files=ignore_rules or guardian_repair or guardian_hatch,
+        skip_memory=ignore_rules or guardian_side_task or guardian_hatch,
         fallback_model=_load_fallback_model(),
         **_agent_cbs(sid))
     if context_cwd_is_launch_artifact is None:

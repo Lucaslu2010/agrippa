@@ -178,15 +178,19 @@ pub fn chunk(
 /// Applies a single verified chunk under a caller-selected, device-local root.
 /// Existing complete files may only be replaced when their hash matches the
 /// advertised base; a divergent local file is reported as a conflict.
+#[cfg(unix)]
 pub fn apply_chunk(
     root: &Path,
     chunk: &WorkspaceChunk,
     expected_base_hash: Option<&str>,
-) -> Result<PathBuf> {
+) -> Result<gap::WorkspaceApplyReceipt> {
     if chunk.total_size > MAX_FILE_SIZE {
         bail!("workspace file exceeds size quota");
     }
-    let destination = resolve_relative(root, &chunk.path)?;
+    let relative = validated_relative(&chunk.path)?;
+    if !is_safe_single_component(&chunk.workspace_id.0) {
+        bail!("unsafe workspace_id");
+    }
     let data = B64
         .decode(&chunk.data_base64)
         .context("workspace chunk base64")?;
@@ -196,69 +200,91 @@ pub fn apply_chunk(
     if chunk.offset.saturating_add(data.len() as u64) > chunk.total_size {
         bail!("workspace chunk exceeds advertised file size");
     }
-    if destination.exists() && chunk.offset == 0 && destination.is_file() {
-        let actual = hash_file(&destination)?;
-        if actual != chunk.content_sha256 && expected_base_hash != Some(actual.as_str()) {
-            bail!("workspace conflict at {}", chunk.path);
-        }
+
+    let root = fd_relative::Root::open(root)?;
+    let destination = root.parent(relative, true)?.context("destination parent")?;
+    if chunk.offset == 0 {
+        destination.check_base(&chunk.content_sha256, expected_base_hash, &chunk.path)?;
     }
-    let partial = partial_path(root, &chunk.workspace_id, &chunk.path)?;
-    if let Some(parent) = partial.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut out = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&partial)?;
+    let staging = Path::new(".guardian-transfers")
+        .join(&chunk.workspace_id.0)
+        .join(relative);
+    let partial = root.parent(&staging, true)?.context("staging parent")?;
+    // All subsequent I/O uses these pinned parents, not reconstructed paths.
+    #[cfg(test)]
+    mutation_checkpoint();
+    let mut out = partial.open_partial()?;
     if out.metadata()?.len() > chunk.total_size {
         out.set_len(chunk.total_size)?;
     }
     out.seek(SeekFrom::Start(chunk.offset))?;
     out.write_all(&data)?;
     out.flush()?;
-    if fs::metadata(&partial)?.len() == chunk.total_size
-        && hash_file(&partial)? == chunk.content_sha256
-    {
-        if destination.exists() && destination.is_file() {
-            let actual = hash_file(&destination)?;
-            if actual != chunk.content_sha256 && expected_base_hash != Some(actual.as_str()) {
-                bail!("workspace conflict at {}", chunk.path);
-            }
-        }
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::rename(&partial, &destination)?;
+    let committed = out.metadata()?.len() == chunk.total_size
+        && hash_open_file(&mut out)? == chunk.content_sha256;
+    if committed {
+        destination.check_base(&chunk.content_sha256, expected_base_hash, &chunk.path)?;
+        partial.ensure_same_file(&out, true)?;
+        partial.rename_to(&destination)?;
     }
-    Ok(destination)
+    Ok(gap::WorkspaceApplyReceipt {
+        workspace_id: chunk.workspace_id.clone(),
+        path: chunk.path.clone(),
+        total_size: chunk.total_size,
+        content_sha256: chunk.content_sha256.clone(),
+        committed,
+    })
+}
+
+#[cfg(not(unix))]
+pub fn apply_chunk(
+    _root: &Path,
+    _chunk: &WorkspaceChunk,
+    _expected_base_hash: Option<&str>,
+) -> Result<gap::WorkspaceApplyReceipt> {
+    bail!("guarded workspace writes require Unix fd-relative operations")
 }
 
 /// Removes a manifest-declared file only when the destination still matches
 /// the shared base. This prevents a remote deletion from erasing local edits.
+#[cfg(unix)]
 pub fn apply_deletion(
     root: &Path,
     relative: &str,
     expected_base_hash: Option<&str>,
 ) -> Result<bool> {
-    let destination = resolve_relative(root, relative)?;
-    if !destination.exists() {
+    let relative_path = validated_relative(relative)?;
+    let root = fd_relative::Root::open(root)?;
+    let Some(destination) = root.parent(relative_path, false)? else {
         return Ok(false);
-    }
+    };
+    #[cfg(test)]
+    mutation_checkpoint();
+    let Some(mut file) = destination.open_existing()? else {
+        return Ok(false);
+    };
     let expected = expected_base_hash.context("workspace deletion requires expected_base_hash")?;
-    let actual = hash_file(&destination)?;
-    if actual != expected {
+    if hash_open_file(&mut file)? != expected {
         bail!("workspace conflict at {relative}");
     }
-    let metadata = fs::symlink_metadata(&destination)?;
-    if !metadata.file_type().is_file() {
-        bail!("refusing to delete non-file workspace path {relative}");
-    }
-    fs::remove_file(&destination)?;
+    destination.ensure_same_file(&file, false)?;
+    destination.unlink()?;
     Ok(true)
 }
 
-pub fn resolve_relative(root: &Path, relative: &str) -> Result<PathBuf> {
+#[cfg(not(unix))]
+pub fn apply_deletion(
+    _root: &Path,
+    _relative: &str,
+    _expected_base_hash: Option<&str>,
+) -> Result<bool> {
+    bail!("guarded workspace deletions require Unix fd-relative operations")
+}
+
+fn validated_relative(relative: &str) -> Result<&Path> {
+    if relative.contains('\0') {
+        bail!("unsafe workspace path");
+    }
     let relative = Path::new(relative);
     if relative.as_os_str().is_empty()
         || relative.as_os_str().len() > MAX_RELATIVE_PATH
@@ -273,6 +299,11 @@ pub fn resolve_relative(root: &Path, relative: &str) -> Result<PathBuf> {
     {
         bail!("unsafe workspace path");
     }
+    Ok(relative)
+}
+
+pub fn resolve_relative(root: &Path, relative: &str) -> Result<PathBuf> {
+    let relative = validated_relative(relative)?;
     let root = root
         .canonicalize()
         .with_context(|| format!("workspace root {}", root.display()))?;
@@ -293,25 +324,229 @@ pub fn resolve_relative(root: &Path, relative: &str) -> Result<PathBuf> {
     Ok(resolved)
 }
 
-fn partial_path(root: &Path, id: &WorkspaceId, path: &str) -> Result<PathBuf> {
-    if !is_safe_single_component(&id.0) {
-        bail!("unsafe workspace_id");
+// These descriptors prevent symlink substitution from redirecting path traversal.
+// They are not a sandbox against a hostile same-user process: an open directory
+// can be renamed out of the root, file contents can change while hashing, and
+// basename identity checks cannot make rename/unlink conditional atomically.
+#[cfg(unix)]
+mod fd_relative {
+    use super::*;
+    use std::ffi::{CStr, CString, OsStr};
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    pub(super) struct Root {
+        directory: fs::File,
     }
-    let root = root
-        .canonicalize()
-        .with_context(|| format!("workspace root {}", root.display()))?;
-    let transfers = root.join(".guardian-transfers");
-    if let Ok(metadata) = fs::symlink_metadata(&transfers)
-        && metadata.file_type().is_symlink()
-    {
-        bail!("workspace transfers directory is a symlink");
+
+    pub(super) struct Parent {
+        directory: fs::File,
+        name: CString,
     }
-    let validated = resolve_relative(&root, path)?;
-    let rel = validated
-        .strip_prefix(&root)
-        .context("validated path outside root")?;
-    Ok(transfers.join(&id.0).join(rel))
+
+    fn name(value: &OsStr) -> Result<CString> {
+        CString::new(value.as_bytes()).context("NUL in workspace component")
+    }
+
+    fn open_at(directory: &fs::File, name: &CStr, flags: libc::c_int) -> io::Result<fs::File> {
+        // SAFETY: the directory fd and NUL-terminated name remain live throughout
+        // the syscall. The mode is used only with O_CREAT; a successful fd is owned.
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a new descriptor, owned exclusively here.
+        Ok(unsafe { fs::File::from_raw_fd(fd) })
+    }
+
+    fn directory_at(parent: &fs::File, name: &CStr, create: bool) -> Result<Option<fs::File>> {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY;
+        match open_at(parent, name, flags) {
+            Ok(dir) => return Ok(Some(dir)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("open workspace directory without symlinks"),
+        }
+        if !create {
+            return Ok(None);
+        }
+        // SAFETY: valid pinned parent and component name. Only newly created
+        // directories receive this mode; existing project permissions are untouched.
+        let result = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error).context("create workspace directory");
+            }
+        }
+        // Always reopen with NOFOLLOW, including after mkdirat/EEXIST: another
+        // process may have substituted the component since our first open.
+        Ok(Some(
+            open_at(parent, name, flags).context("reopen workspace directory")?,
+        ))
+    }
+
+    impl Root {
+        pub(super) fn open(root: &Path) -> Result<Self> {
+            let path = root
+                .canonicalize()
+                .with_context(|| format!("workspace root {}", root.display()))?;
+            // Walk the canonical absolute path too, so its ancestors cannot be
+            // silently followed if replaced with symlinks after canonicalize.
+            let mut directory = fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open("/")?;
+            for component in path.components() {
+                match component {
+                    Component::RootDir => {}
+                    Component::Normal(part) => {
+                        directory = directory_at(&directory, &name(part)?, false)?
+                            .context("workspace root disappeared")?;
+                    }
+                    _ => bail!("invalid canonical workspace root"),
+                }
+            }
+            Ok(Self { directory })
+        }
+
+        pub(super) fn parent(&self, relative: &Path, create: bool) -> Result<Option<Parent>> {
+            let mut components = relative.components().peekable();
+            let mut directory = self.directory.try_clone()?;
+            while let Some(component) = components.next() {
+                let Component::Normal(part) = component else {
+                    bail!("unsafe workspace component");
+                };
+                let name = name(part)?;
+                if components.peek().is_none() {
+                    return Ok(Some(Parent { directory, name }));
+                }
+                let Some(next) = directory_at(&directory, &name, create)? else {
+                    return Ok(None);
+                };
+                directory = next;
+            }
+            bail!("empty workspace path")
+        }
+    }
+
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fn validate_file(file: &fs::File, single_link: bool) -> Result<()> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || (single_link && metadata.nlink() != 1) {
+            bail!("workspace file must be regular with an unshared staging inode");
+        }
+        Ok(())
+    }
+
+    impl Parent {
+        pub(super) fn open_existing(&self) -> Result<Option<fs::File>> {
+            // NONBLOCK prevents a substituted FIFO from blocking before fstat.
+            match open_at(
+                &self.directory,
+                &self.name,
+                libc::O_RDONLY | libc::O_NONBLOCK,
+            ) {
+                Ok(file) => {
+                    validate_file(&file, false)?;
+                    Ok(Some(file))
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error).context("open workspace file without symlinks"),
+            }
+        }
+
+        pub(super) fn open_partial(&self) -> Result<fs::File> {
+            let file = open_at(
+                &self.directory,
+                &self.name,
+                libc::O_RDWR | libc::O_CREAT | libc::O_NONBLOCK,
+            )?;
+            // In particular, check before truncation, seeking or writing.
+            validate_file(&file, true)?;
+            Ok(file)
+        }
+
+        pub(super) fn check_base(
+            &self,
+            content_hash: &str,
+            base_hash: Option<&str>,
+            relative: &str,
+        ) -> Result<()> {
+            if let Some(mut file) = self.open_existing()? {
+                let actual = hash_open_file(&mut file)?;
+                if actual != content_hash && base_hash != Some(actual.as_str()) {
+                    bail!("workspace conflict at {relative}");
+                }
+            }
+            Ok(())
+        }
+
+        pub(super) fn ensure_same_file(&self, file: &fs::File, single_link: bool) -> Result<()> {
+            validate_file(file, single_link)?;
+            let current = self
+                .open_existing()?
+                .context("workspace file disappeared")?;
+            validate_file(&current, single_link)?;
+            let opened = file.metadata()?;
+            let named = current.metadata()?;
+            if opened.dev() != named.dev() || opened.ino() != named.ino() {
+                bail!("workspace file changed during transfer");
+            }
+            Ok(())
+        }
+
+        pub(super) fn rename_to(&self, destination: &Self) -> Result<()> {
+            // SAFETY: both parent fds and component strings are live and pinned.
+            let result = unsafe {
+                libc::renameat(
+                    self.directory.as_raw_fd(),
+                    self.name.as_ptr(),
+                    destination.directory.as_raw_fd(),
+                    destination.name.as_ptr(),
+                )
+            };
+            if result < 0 {
+                return Err(io::Error::last_os_error()).context("commit workspace file");
+            }
+            Ok(())
+        }
+
+        pub(super) fn unlink(&self) -> Result<()> {
+            // SAFETY: valid parent fd, component string and file-only flags.
+            let result =
+                unsafe { libc::unlinkat(self.directory.as_raw_fd(), self.name.as_ptr(), 0) };
+            if result < 0 {
+                return Err(io::Error::last_os_error()).context("delete workspace file");
+            }
+            Ok(())
+        }
+    }
 }
+
+#[cfg(test)]
+thread_local! {
+    static MUTATION_CHECKPOINT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn mutation_checkpoint() {
+    let hook = MUTATION_CHECKPOINT.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 fn relative_string(path: &Path) -> Result<String> {
     path.to_str()
         .map(|p| p.replace('\\', "/"))
@@ -322,7 +557,11 @@ fn hash_bytes(bytes: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 fn hash_file(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path)?;
+    hash_open_file(&mut fs::File::open(path)?)
+}
+
+fn hash_open_file(file: &mut fs::File) -> Result<String> {
+    file.seek(SeekFrom::Start(0))?;
     let mut h = Sha256::new();
     let mut buf = [0; 64 * 1024];
     loop {
@@ -346,6 +585,397 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         dir
     }
+    #[cfg(unix)]
+    fn incoming(path: &str, data: &[u8]) -> WorkspaceChunk {
+        WorkspaceChunk {
+            workspace_id: WorkspaceId::new(),
+            path: path.into(),
+            content_sha256: hash_bytes(data),
+            chunk_sha256: hash_bytes(data),
+            offset: 0,
+            total_size: data.len() as u64,
+            data_base64: B64.encode(data),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_file_chunk_creates_and_reapplies_through_staging() {
+        let source = dir();
+        fs::write(source.join("empty.txt"), b"").unwrap();
+        let id = WorkspaceId::new();
+        let manifest = manifest(&source, id.clone()).unwrap();
+        assert_eq!(manifest.files.len(), 1);
+        assert_eq!(manifest.files[0].size, 0);
+        assert_eq!(manifest.files[0].sha256, hash_bytes(b""));
+        let chunk = chunk(&source, id, "empty.txt", 0, MAX_CHUNK_SIZE).unwrap();
+        assert_eq!(chunk.offset, 0);
+        assert_eq!(chunk.total_size, 0);
+        assert_eq!(chunk.data_base64, "");
+        assert_eq!(chunk.content_sha256, manifest.files[0].sha256);
+        assert_eq!(chunk.chunk_sha256, hash_bytes(b""));
+        let dest = dir();
+        for _ in 0..2 {
+            assert!(apply_chunk(&dest, &chunk, None).unwrap().committed);
+            assert_eq!(fs::read(dest.join(&chunk.path)).unwrap(), b"");
+            assert!(fs::metadata(dest.join(&chunk.path)).unwrap().is_file());
+            assert!(
+                !dest
+                    .join(".guardian-transfers")
+                    .join(&chunk.workspace_id.0)
+                    .join(&chunk.path)
+                    .exists()
+            );
+        }
+        fs::remove_dir_all(source).unwrap();
+        fs::remove_dir_all(dest).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_file_truncation_requires_current_base_and_rechecks_before_commit() {
+        let root = dir();
+        let chunk = incoming("nested/empty.txt", b"");
+        fs::create_dir(root.join("nested")).unwrap();
+        fs::write(root.join(&chunk.path), b"old").unwrap();
+        let base = hash_bytes(b"old");
+        for expected in [None, Some("wrong")] {
+            let error = apply_chunk(&root, &chunk, expected).unwrap_err();
+            assert!(error.to_string().contains("workspace conflict"));
+            assert_eq!(fs::read(root.join(&chunk.path)).unwrap(), b"old");
+        }
+        // A stale nonempty partial must be truncated, not renamed as-is.
+        let partial = root
+            .join(".guardian-transfers")
+            .join(&chunk.workspace_id.0)
+            .join(&chunk.path);
+        fs::create_dir_all(partial.parent().unwrap()).unwrap();
+        fs::write(&partial, b"stale partial").unwrap();
+        let changed = root.join(&chunk.path);
+        MUTATION_CHECKPOINT.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                fs::write(changed, b"local edit").unwrap();
+            }));
+        });
+        assert!(
+            apply_chunk(&root, &chunk, Some(&base))
+                .unwrap_err()
+                .to_string()
+                .contains("workspace conflict")
+        );
+        assert_eq!(fs::read(root.join(&chunk.path)).unwrap(), b"local edit");
+        assert_eq!(fs::read(&partial).unwrap(), b"");
+        apply_chunk(&root, &chunk, Some(&hash_bytes(b"local edit"))).unwrap();
+        assert_eq!(fs::read(root.join(&chunk.path)).unwrap(), b"");
+        assert!(!partial.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_file_hashes_and_symlinks_cannot_replace_destination() {
+        use std::os::unix::fs::symlink;
+        let root = dir();
+        let outside = dir();
+        fs::write(root.join("file.txt"), b"old").unwrap();
+        let base = hash_bytes(b"old");
+        let mut chunk = incoming("file.txt", b"");
+        chunk.chunk_sha256 = hash_bytes(b"wrong");
+        assert!(apply_chunk(&root, &chunk, Some(&base)).is_err());
+        chunk.chunk_sha256 = hash_bytes(b"");
+        chunk.content_sha256 = hash_bytes(b"wrong");
+        apply_chunk(&root, &chunk, Some(&base)).unwrap();
+        assert_eq!(fs::read(root.join(&chunk.path)).unwrap(), b"old");
+        chunk.content_sha256 = hash_bytes(b"");
+        fs::write(outside.join("victim"), b"untouched").unwrap();
+        fs::remove_file(root.join(&chunk.path)).unwrap();
+        symlink(outside.join("victim"), root.join(&chunk.path)).unwrap();
+        assert!(apply_chunk(&root, &chunk, Some(&hash_bytes(b"untouched"))).is_err());
+        assert_eq!(fs::read(outside.join("victim")).unwrap(), b"untouched");
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_transfer_resumes_and_checks_final_base() {
+        let root = dir();
+        let mut first = incoming("nested/deeper/file.txt", b"hello world");
+        let mut second = first.clone();
+        first.data_base64 = B64.encode(b"hello");
+        first.chunk_sha256 = hash_bytes(b"hello");
+        second.offset = 5;
+        second.data_base64 = B64.encode(b" world");
+        second.chunk_sha256 = hash_bytes(b" world");
+        assert!(!apply_chunk(&root, &second, None).unwrap().committed);
+        assert!(!root.join(&first.path).exists());
+        let receipt = apply_chunk(&root, &first, None).unwrap();
+        assert!(receipt.committed);
+        assert_eq!(receipt.content_sha256, first.content_sha256);
+        assert_eq!(receipt.path, first.path);
+        assert_eq!(fs::read(root.join(&first.path)).unwrap(), b"hello world");
+
+        let mut replacement = incoming(&first.path, b"replacement");
+        assert!(apply_chunk(&root, &replacement, None).is_err());
+        let base = hash_bytes(b"hello world");
+        let mut tail = replacement.clone();
+        replacement.data_base64 = B64.encode(b"replace");
+        replacement.chunk_sha256 = hash_bytes(b"replace");
+        tail.offset = 7;
+        tail.data_base64 = B64.encode(b"ment");
+        tail.chunk_sha256 = hash_bytes(b"ment");
+        apply_chunk(&root, &replacement, Some(&base)).unwrap();
+        fs::write(root.join(&first.path), b"local edit").unwrap();
+        assert!(apply_chunk(&root, &tail, Some(&base)).is_err());
+        assert_eq!(fs::read(root.join(&first.path)).unwrap(), b"local edit");
+        apply_chunk(&root, &tail, Some(&hash_bytes(b"local edit"))).unwrap();
+        assert_eq!(fs::read(root.join(&first.path)).unwrap(), b"replacement");
+        // Reapplying an already-current file does not need an advertised base.
+        apply_chunk(&root, &tail, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinks_at_each_staging_directory_level() {
+        use std::os::unix::fs::symlink;
+        for level in 0..3 {
+            let root = dir();
+            let outside = dir();
+            fs::write(outside.join("file.txt"), b"untouched").unwrap();
+            let chunk = incoming("nested/file.txt", b"new");
+            let components = [".guardian-transfers", &chunk.workspace_id.0, "nested"];
+            let mut target = root.clone();
+            for component in &components[..level] {
+                target.push(component);
+                fs::create_dir(&target).unwrap();
+            }
+            target.push(components[level]);
+            symlink(&outside, &target).unwrap();
+            assert!(apply_chunk(&root, &chunk, None).is_err(), "level {level}");
+            assert_eq!(fs::read(outside.join("file.txt")).unwrap(), b"untouched");
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+            fs::remove_dir_all(root).unwrap();
+            fs::remove_dir_all(outside).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_partial_symlinks_including_dangling_links() {
+        use std::os::unix::fs::symlink;
+        for existing in [false, true] {
+            let root = dir();
+            let outside = dir();
+            let victim = outside.join("victim");
+            if existing {
+                fs::write(&victim, b"untouched").unwrap();
+            }
+            let chunk = incoming("nested/file.txt", b"new");
+            let partial = root
+                .join(".guardian-transfers")
+                .join(&chunk.workspace_id.0)
+                .join(&chunk.path);
+            fs::create_dir_all(partial.parent().unwrap()).unwrap();
+            symlink(&victim, &partial).unwrap();
+            assert!(apply_chunk(&root, &chunk, None).is_err());
+            if existing {
+                assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+            } else {
+                assert!(!victim.exists());
+            }
+            assert!(!root.join(&chunk.path).exists());
+            fs::remove_dir_all(root).unwrap();
+            fs::remove_dir_all(outside).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_partial_hardlink_before_truncation_or_write() {
+        let root = dir();
+        let outside = dir();
+        let victim = outside.join("victim");
+        fs::write(&victim, b"untouched and longer than incoming").unwrap();
+        let chunk = incoming("nested/file.txt", b"new");
+        let partial = root
+            .join(".guardian-transfers")
+            .join(&chunk.workspace_id.0)
+            .join(&chunk.path);
+        fs::create_dir_all(partial.parent().unwrap()).unwrap();
+        fs::hard_link(&victim, &partial).unwrap();
+        assert!(apply_chunk(&root, &chunk, None).is_err());
+        assert_eq!(
+            fs::read(&victim).unwrap(),
+            b"untouched and longer than incoming"
+        );
+        assert!(!root.join(&chunk.path).exists());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_nonregular_partial_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = dir();
+        let chunk = incoming("file.txt", b"new");
+        let partial = root
+            .join(".guardian-transfers")
+            .join(&chunk.workspace_id.0)
+            .join(&chunk.path);
+        fs::create_dir_all(partial.parent().unwrap()).unwrap();
+        let name = std::ffi::CString::new(partial.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a live NUL-terminated path in this test's private directory.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(apply_chunk(&root, &chunk, None).is_err());
+        fs::remove_file(&partial).unwrap();
+        fs::create_dir(&partial).unwrap();
+        assert!(apply_chunk(&root, &chunk, None).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destination_parent_symlink_swap_uses_pinned_directory() {
+        use std::os::unix::fs::symlink;
+        let root = dir();
+        let outside = dir();
+        fs::create_dir(root.join("nested")).unwrap();
+        fs::write(root.join("nested/file.txt"), b"old").unwrap();
+        fs::write(outside.join("file.txt"), b"old").unwrap();
+        let chunk = incoming("nested/file.txt", b"new");
+        let swap_root = root.clone();
+        let swap_outside = outside.clone();
+        MUTATION_CHECKPOINT.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                fs::rename(swap_root.join("nested"), swap_root.join("pinned")).unwrap();
+                symlink(swap_outside, swap_root.join("nested")).unwrap();
+            }));
+        });
+        apply_chunk(&root, &chunk, Some(&hash_bytes(b"old"))).unwrap();
+        assert_eq!(fs::read(root.join("pinned/file.txt")).unwrap(), b"new");
+        assert_eq!(fs::read(outside.join("file.txt")).unwrap(), b"old");
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_parent_symlink_swap_uses_pinned_directory() {
+        use std::os::unix::fs::symlink;
+        let root = dir();
+        let outside = dir();
+        fs::write(outside.join("file.txt"), b"untouched").unwrap();
+        let chunk = incoming("nested/file.txt", b"new");
+        let staging_parent = root
+            .join(".guardian-transfers")
+            .join(&chunk.workspace_id.0)
+            .join("nested");
+        let held = root.join("pinned-staging");
+        let swap_held = held.clone();
+        let swap_outside = outside.clone();
+        MUTATION_CHECKPOINT.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                fs::rename(&staging_parent, swap_held).unwrap();
+                symlink(swap_outside, &staging_parent).unwrap();
+            }));
+        });
+        apply_chunk(&root, &chunk, None).unwrap();
+        assert_eq!(fs::read(root.join(&chunk.path)).unwrap(), b"new");
+        assert_eq!(fs::read(outside.join("file.txt")).unwrap(), b"untouched");
+        assert!(!held.join("file.txt").exists());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deletion_parent_symlink_swap_uses_pinned_directory() {
+        use std::os::unix::fs::symlink;
+        let root = dir();
+        let outside = dir();
+        fs::create_dir(root.join("nested")).unwrap();
+        fs::write(root.join("nested/file.txt"), b"old").unwrap();
+        fs::write(outside.join("file.txt"), b"old").unwrap();
+        let swap_root = root.clone();
+        let swap_outside = outside.clone();
+        MUTATION_CHECKPOINT.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                fs::rename(swap_root.join("nested"), swap_root.join("pinned")).unwrap();
+                symlink(swap_outside, swap_root.join("nested")).unwrap();
+            }));
+        });
+        assert!(apply_deletion(&root, "nested/file.txt", Some(&hash_bytes(b"old"))).unwrap());
+        assert!(!root.join("pinned/file.txt").exists());
+        assert_eq!(fs::read(outside.join("file.txt")).unwrap(), b"old");
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receiver_rejects_destination_symlinks_and_preserves_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = dir();
+        let outside = dir();
+        fs::write(outside.join("file.txt"), b"old").unwrap();
+        symlink(&outside, root.join("nested")).unwrap();
+        let chunk = incoming("nested/file.txt", b"new");
+        let base = hash_bytes(b"old");
+        assert!(apply_chunk(&root, &chunk, Some(&base)).is_err());
+        assert!(apply_deletion(&root, &chunk.path, Some(&base)).is_err());
+        fs::remove_file(root.join("nested")).unwrap();
+        fs::create_dir(root.join("nested")).unwrap();
+        symlink(outside.join("file.txt"), root.join(&chunk.path)).unwrap();
+        assert!(apply_chunk(&root, &chunk, Some(&base)).is_err());
+        assert!(apply_deletion(&root, &chunk.path, Some(&base)).is_err());
+        fs::remove_file(root.join(&chunk.path)).unwrap();
+        fs::set_permissions(root.join("nested"), fs::Permissions::from_mode(0o750)).unwrap();
+        apply_chunk(&root, &chunk, None).unwrap();
+        assert_eq!(
+            fs::metadata(root.join("nested"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750
+        );
+        assert_eq!(fs::read(outside.join("file.txt")).unwrap(), b"old");
+        assert!(!apply_deletion(&root, "missing/child/file.txt", None).unwrap());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn receiver_fails_closed_without_unix() {
+        let root = dir();
+        fs::write(root.join("file.txt"), b"old").unwrap();
+        let chunk = chunk(&root, WorkspaceId::new(), "file.txt", 0, 16).unwrap();
+        assert!(apply_chunk(&root, &chunk, None).is_err());
+        assert!(apply_deletion(&root, "file.txt", Some(&hash_bytes(b"old"))).is_err());
+        assert_eq!(fs::read(root.join("file.txt")).unwrap(), b"old");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_hashes_never_replace_destination() {
+        let root = dir();
+        fs::write(root.join("file.txt"), b"old").unwrap();
+        let mut chunk = incoming("file.txt", b"new");
+        chunk.chunk_sha256 = hash_bytes(b"wrong");
+        assert!(apply_chunk(&root, &chunk, Some(&hash_bytes(b"old"))).is_err());
+        chunk.chunk_sha256 = hash_bytes(b"new");
+        chunk.content_sha256 = hash_bytes(b"wrong");
+        let receipt = apply_chunk(&root, &chunk, Some(&hash_bytes(b"old"))).unwrap();
+        assert!(!receipt.committed);
+        assert_eq!(fs::read(root.join("file.txt")).unwrap(), b"old");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
     #[test]
     fn manifest_chunks_and_resumes_without_traversal() {
         let source = dir();
@@ -365,6 +995,7 @@ mod tests {
         let _ = fs::remove_dir_all(dest);
     }
 
+    #[cfg(unix)]
     #[test]
     fn deletion_requires_matching_base_hash() {
         let root = dir();

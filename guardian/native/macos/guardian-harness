@@ -1,7 +1,8 @@
 #!/bin/sh
 # Guardian's private harness launcher. This is copied into the app bundle with
 # its source snapshot and Python environment; it never searches PATH, ~/.hermes,
-# or another Hermes installation.
+# or another Hermes installation. bootstrap routes only to Agrippa's native API,
+# never through hermes_cli.main or the dashboard/serve product assembly.
 set -eu
 
 BASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

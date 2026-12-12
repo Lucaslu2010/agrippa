@@ -132,6 +132,77 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn nonce_quota_is_device_scoped_and_live_replays_stay_consumed() {
+    let f = Fixture::new().await;
+    let a = f.register("nonce_owner").await;
+    let other = f.register("nonce_other").await;
+    let key = Identity::generate();
+    let sibling_key = Identity::generate();
+    let other_key = Identity::generate();
+    let flooded = f.device(&a, &key).await;
+    let sibling = f.device(&a, &sibling_key).await;
+    let other_device = f.device(&other, &other_key).await;
+
+    let replay = f.request(&flooded, &key, "session.list", json!({}));
+    assert_eq!(f.send(&a, &replay).await.status(), StatusCode::OK);
+    let account = a.account.id.clone();
+    let device = flooded.id.clone();
+    let expires = now_ms() + 600_000;
+    f.app.db(move |conn| {
+        let tx = conn.transaction()?;
+        {
+            let mut statement = tx.prepare("INSERT INTO sync_nonces(account_id,device_id,nonce,expires) VALUES(?1,?2,?3,?4)")?;
+            for i in 0..32767 {
+                statement.execute(rusqlite::params![account, device, format!("seed-nonce-{i:016}"), expires])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }).await.unwrap();
+    let fresh = f.request(&flooded, &key, "session.list", json!({}));
+    assert_eq!(f.send(&a, &fresh).await.status(), StatusCode::CONFLICT);
+    assert_eq!(f.send(&a, &replay).await.status(), StatusCode::CONFLICT);
+    // Sibling devices retain their full quota, as do other tenants.
+    f.call(&a, &sibling, &sibling_key, "session.list", json!({}))
+        .await;
+    f.call(&other, &other_device, &other_key, "session.list", json!({}))
+        .await;
+
+    let account = a.account.id.clone();
+    let device = flooded.id.clone();
+    let expired = now_ms() - 1;
+    f.app.db(move |conn| {
+        conn.execute("UPDATE sync_nonces SET expires=?1 WHERE account_id=?2 AND device_id=?3 AND nonce LIKE 'seed-nonce-%'",
+            rusqlite::params![expired, account, device])?;
+        Ok(())
+    }).await.unwrap();
+    assert_eq!(f.send(&a, &fresh).await.status(), StatusCode::OK);
+    assert_eq!(f.send(&a, &replay).await.status(), StatusCode::CONFLICT);
+
+    // Future-dated records live through timestamp+window, including failed dispatch.
+    let mut failure = f.request(&sibling, &sibling_key, "unknown.operation", json!({}));
+    failure.timestamp_ms += 290_000;
+    failure.proof = sibling_key.sign(&sync_signing_bytes(&failure));
+    assert_eq!(f.send(&a, &failure).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(f.send(&a, &failure).await.status(), StatusCode::CONFLICT);
+    let account = a.account.id.clone();
+    let device = sibling.id.clone();
+    let nonce = failure.nonce.clone();
+    let stored_expiry: u64 = f
+        .app
+        .db(move |conn| {
+            Ok(conn.query_row(
+                "SELECT expires FROM sync_nonces WHERE account_id=?1 AND device_id=?2 AND nonce=?3",
+                rusqlite::params![account, device, nonce],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(stored_expiry, failure.timestamp_ms + 300_000);
+}
+
+#[tokio::test]
 async fn sync_upload_publish_restart_and_account_isolation() {
     let mut f = Fixture::new().await;
     let a = f.register("sync_alice").await;
