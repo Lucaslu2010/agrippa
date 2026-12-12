@@ -277,14 +277,25 @@ async fn password_job(
         })
         .await
 }
-fn auth_response(app: &App, account: Account, token: String, expires_at_ms: u64) -> Response {
+fn auth_response(
+    app: &App,
+    account: Account,
+    token: String,
+    expires_at_ms: u64,
+    browser: bool,
+) -> Response {
     let seconds = app.config.session_ttl_ms / 1000;
-    let mut response = Json(AuthResponse {
-        account,
-        token: token.clone(),
-        expires_at_ms,
-    })
-    .into_response();
+    // Browser clients hold an HttpOnly cookie. Never expose a second copy to JavaScript.
+    let mut response = if browser {
+        Json(serde_json::json!({"account": account, "expires_at_ms":expires_at_ms})).into_response()
+    } else {
+        return Json(AuthResponse {
+            account,
+            token,
+            expires_at_ms,
+        })
+        .into_response();
+    };
     let cookie =
         format!("{COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={seconds}");
     response.headers_mut().insert(
@@ -299,7 +310,21 @@ pub async fn register(
     headers: HeaderMap,
     value: Result<Json<Credentials>, JsonRejection>,
 ) -> ApiResult<Response> {
-    csrf(&app, &headers, cookie_token(&headers).is_some())?;
+    // Registration is the website flow only. Native clients log in and then
+    // enroll a device with its normal, signed one-time challenge.
+    csrf(&app, &headers, true)?;
+    if headers.contains_key(header::AUTHORIZATION)
+        || headers
+            .get("sec-fetch-site")
+            .is_some_and(|site| site != "same-origin")
+        || headers.get_all(header::ORIGIN).iter().count() != 1
+    {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "web_only",
+            "Register on the Agrippa website",
+        ));
+    }
     let ip = client_ip(app.config.trust_loopback_proxy, peer, &headers)?;
     app.rate.lock().unwrap().check(ip)?;
     let c = credentials(value)?;
@@ -341,7 +366,7 @@ pub async fn register(
         Ok(())
     })
     .await?;
-    Ok(auth_response(&app, account, token, expiry))
+    Ok(auth_response(&app, account, token, expiry, true))
 }
 pub async fn login(
     State(app): State<Arc<App>>,
@@ -381,21 +406,32 @@ pub async fn login(
         false,
     )
     .await?;
-    let (account, _) = found.ok_or_else(ApiError::unauthorized)?;
+    let (account, verified_hash) = found.ok_or_else(ApiError::unauthorized)?;
     let a = account.clone();
     let token = random_secret();
     let d = digest(&token);
     let expiry = now_ms() + app.config.session_ttl_ms;
     app.db(move |conn| {
         conn.execute("DELETE FROM sessions WHERE expires_at_ms<=?1", [now_ms()])?;
-        conn.execute(
-            "INSERT INTO sessions(digest,account_id,expires_at_ms) VALUES(?1,?2,?3)",
-            params![d, a.id, expiry],
-        )?;
+        // A concurrent password change also invalidates in-flight logins.
+        if conn.execute(
+            "INSERT INTO sessions(digest,account_id,expires_at_ms)
+             SELECT ?1,id,?3 FROM accounts WHERE id=?2 AND password_hash=?4",
+            params![d, a.id, expiry, verified_hash],
+        )? != 1
+        {
+            return Err(ApiError::unauthorized());
+        }
         Ok(())
     })
     .await?;
-    Ok(auth_response(&app, account, token, expiry))
+    Ok(auth_response(
+        &app,
+        account,
+        token,
+        expiry,
+        headers.contains_key(header::ORIGIN),
+    ))
 }
 pub async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult<Response> {
     let _guard = app.gate.lock().await;
@@ -408,6 +444,9 @@ pub async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResul
     .await?;
     crate::ws::disconnect_session(&app, &s.digest);
     crate::ws::presence(&app, &s.account.id).await;
+    Ok(clear_session_cookie())
+}
+fn clear_session_cookie() -> Response {
     let mut response = StatusCode::NO_CONTENT.into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
@@ -415,7 +454,7 @@ pub async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResul
             "__Host-agrippa_session=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0",
         ),
     );
-    Ok(response)
+    response
 }
 pub async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult<Json<Account>> {
     Ok(Json(authenticate(&app, &headers, false).await?.account))
@@ -545,3 +584,136 @@ pub async fn delete_device(
 #[cfg(test)]
 #[path = "auth_tests.rs"]
 mod tests;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasswordChange {
+    current_password: String,
+    new_password: String,
+}
+
+pub async fn change_password(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Result<Json<PasswordChange>, JsonRejection>,
+) -> ApiResult<Response> {
+    let session = authenticate(&app, &headers, true).await?;
+    let ip = client_ip(app.config.trust_loopback_proxy, peer, &headers)?;
+    app.rate.lock().unwrap().check(ip)?;
+    let Json(data) = body.map_err(|_| ApiError::bad("Invalid password request"))?;
+    if !(12..=128).contains(&data.current_password.len())
+        || !(12..=128).contains(&data.new_password.len())
+        || data.current_password == data.new_password
+    {
+        return Err(ApiError::bad("Use a different password, 12–128 bytes"));
+    }
+    let owner = session.account.id.clone();
+    let old_hash: String = app
+        .db(move |db| {
+            Ok(db.query_row(
+                "SELECT password_hash FROM accounts WHERE id=?1",
+                [owner],
+                |row| row.get(0),
+            )?)
+        })
+        .await?;
+    // Do the expensive work outside the database and routing locks.
+    password_job(
+        &app,
+        ip,
+        data.current_password,
+        Some(old_hash.clone()),
+        false,
+    )
+    .await
+    .map_err(|error| {
+        if error.0 == StatusCode::UNAUTHORIZED {
+            ApiError(
+                StatusCode::FORBIDDEN,
+                "password_mismatch",
+                "Incorrect current password",
+            )
+        } else {
+            error
+        }
+    })?;
+    let new_hash = password_job(&app, ip, data.new_password, None, true).await?;
+    let _guard = app.gate.lock().await;
+    let owner = session.account.id.clone();
+    app.db(move |db| {
+        let tx = db.transaction()?;
+        store::session(&tx, &session.digest)?;
+        if tx.execute(
+            "UPDATE accounts SET password_hash=?1 WHERE id=?2 AND password_hash=?3",
+            params![new_hash, owner, old_hash],
+        )? != 1
+        {
+            return Err(ApiError::unauthorized());
+        }
+        tx.execute("DELETE FROM sessions WHERE account_id=?1", [owner])?;
+        tx.commit()?;
+        Ok(())
+    })
+    .await?;
+    crate::ws::disconnect_account(&app, &session.account.id, None);
+    Ok(clear_session_cookie())
+}
+
+pub async fn sign_out_others(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> ApiResult<StatusCode> {
+    let _guard = app.gate.lock().await;
+    let session = authenticate(&app, &headers, true).await?;
+    let owner = session.account.id.clone();
+    let keep = session.digest.clone();
+    app.db(move |db| {
+        store::session(db, &keep)?;
+        db.execute(
+            "DELETE FROM sessions WHERE account_id=?1 AND digest<>?2",
+            params![owner, keep],
+        )?;
+        Ok(())
+    })
+    .await?;
+    crate::ws::disconnect_account(&app, &session.account.id, Some(&session.digest));
+    crate::ws::presence(&app, &session.account.id).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenameDevice {
+    name: String,
+}
+
+pub async fn rename_device(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<RenameDevice>, JsonRejection>,
+) -> ApiResult<StatusCode> {
+    let Json(data) = body.map_err(|_| ApiError::bad("Invalid device name"))?;
+    let name = data.name.trim().to_owned();
+    if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+        return Err(ApiError::bad("Invalid device name"));
+    }
+    let _guard = app.gate.lock().await;
+    let session = authenticate(&app, &headers, true).await?;
+    let owner = session.account.id.clone();
+    app.db(move |db| {
+        store::session(db, &session.digest)?;
+        if db.execute(
+            "UPDATE devices SET name=?1 WHERE id=?2 AND account_id=?3",
+            params![name, id, owner],
+        )? != 1
+        {
+            return Err(ApiError::unavailable());
+        }
+        Ok(())
+    })
+    .await?;
+    crate::ws::presence(&app, &session.account.id).await;
+    Ok(StatusCode::NO_CONTENT)
+}

@@ -198,7 +198,7 @@ def test_bootstrap_and_both_refresh_paths_only_return_secrets_to_native_pipe(
             assert len(frames(pipe)) == count
             mode = "success"
             pipe.fail = True
-            with pytest.raises(SystemExit, match="^Guardian credential update pipe unavailable$"):
+            with pytest.raises(SystemExit, match="^Agrippa credential update pipe unavailable$"):
                 auth.resolve_codex_runtime_credentials(force_refresh=True)
             assert auth._read_codex_tokens()["tokens"] == expected_a
         with home_scope(b):

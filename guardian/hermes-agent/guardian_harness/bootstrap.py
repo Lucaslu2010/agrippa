@@ -1,11 +1,11 @@
-"""Start the Guardian-vendored harness with Guardian-owned runtime state.
+"""Start the Agrippa-vendored harness with Agrippa-owned runtime state.
 
 The native encrypted vault owns persistence. Its selected Codex grant is passed
 once through the launch environment, used only in memory, and returned (including
 rotations) on the private native stdout pipe, never the public event transport.
 
 Keep product-specific startup work here. Do not add fallbacks to ``~/.codex``,
-``~/.hermes``, PATH, or an external Hermes checkout: Guardian.app must remain
+``~/.hermes``, PATH, or an external Hermes checkout: Agrippa.app must remain
 operable when those installations do not exist.
 """
 
@@ -30,7 +30,7 @@ def _credential_sink(stream, provider_id, credential_epoch):
         if not isinstance(tokens, dict) or tokens == last_tokens:
             return
         if not provider_id or not credential_epoch:
-            raise SystemExit("Guardian Codex credential binding is missing")
+            raise SystemExit("Agrippa Codex credential binding is missing")
         try:
             frame = _PRIVATE_CREDENTIAL_PREFIX + json.dumps({
                 "provider_id": provider_id,
@@ -54,14 +54,14 @@ def _credential_sink(stream, provider_id, credential_epoch):
             # Do not let pool refresh's best-effort Exception handlers continue
             # with a grant that could not even be delivered to the native vault.
             # This one-way pipe cannot acknowledge native durable storage.
-            raise SystemExit("Guardian credential update pipe unavailable") from None
+            raise SystemExit("Agrippa credential update pipe unavailable") from None
 
     return save
 
 
 def _hydrate_guardian_codex_account() -> None:
     if os.environ.get("GUARDIAN_HARNESS") != "1":
-        raise SystemExit("Guardian harness bootstrap must be launched by Guardian.app")
+        raise SystemExit("Agrippa harness bootstrap must be launched by Agrippa.app")
 
     native_stdout = sys.stdout
     raw_tokens = os.environ.pop("GUARDIAN_HARNESS_CODEX_TOKENS", None)
@@ -72,20 +72,20 @@ def _hydrate_guardian_codex_account() -> None:
         try:
             tokens = json.loads(raw_tokens)
         except (ValueError, TypeError):
-            raise SystemExit("Guardian supplied invalid Codex account state") from None
+            raise SystemExit("Agrippa supplied invalid Codex account state") from None
         if (not isinstance(tokens, dict)
                 or not all(isinstance(tokens.get(key), str) and tokens[key].strip()
                            for key in ("access_token", "refresh_token"))):
-            raise SystemExit("Guardian supplied invalid Codex account state")
+            raise SystemExit("Agrippa supplied invalid Codex account state")
         if not provider_id or not credential_epoch:
-            raise SystemExit("Guardian Codex credential binding is missing")
+            raise SystemExit("Agrippa Codex credential binding is missing")
 
     from hermes_constants import get_hermes_home
     from hermes_cli.auth import _enable_memory_auth_store
     from hermes_cli.auth_codex import _save_codex_tokens
 
     # Enable even without a Codex grant: provider pool saves must never create
-    # a plaintext secondary store in a Guardian runtime home.
+    # a plaintext secondary store in a Agrippa runtime home.
     _enable_memory_auth_store(
         get_hermes_home(), _credential_sink(native_stdout, provider_id, credential_epoch))
     if tokens is not None:
@@ -94,7 +94,7 @@ def _hydrate_guardian_codex_account() -> None:
 
 def main() -> None:
     if os.environ.get("GUARDIAN_HARNESS") != "1":
-        raise SystemExit("Guardian harness bootstrap must be launched by Guardian.app")
+        raise SystemExit("Agrippa harness bootstrap must be launched by Agrippa.app")
 
     # Parse/validate native ownership before hydration, configuration or imports
     # with runtime side effects. --help never starts a service or touches state.
@@ -117,7 +117,7 @@ def main() -> None:
     try:
         validate_runtime_config()
     except GuardianRoutingError as exc:
-        raise SystemExit(f"Guardian routing configuration is invalid: {exc}") from exc
+        raise SystemExit(f"Agrippa routing configuration is invalid: {exc}") from exc
 
     # Agrippa owns the host/API assembly. Never route through the Hermes CLI,
     # dashboard server, UI build gate, PTY service or their argument dispatch.

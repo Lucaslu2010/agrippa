@@ -7,7 +7,7 @@ import pytest
 
 from guardian_harness.runtime_identity import source_digest, runtime_fingerprint
 from guardian_harness.recovery_lease import RecoveryLease
-from guardian_harness.lifecycle import SyncService, RUNTIME_VERSION
+from guardian_harness.lifecycle import RecoveryBlocked, SyncService, RUNTIME_VERSION
 
 
 def test_content_compatibility_tracks_executable_and_bundled_skill_changes(tmp_path):
@@ -27,9 +27,15 @@ def test_content_compatibility_tracks_executable_and_bundled_skill_changes(tmp_p
     assert source_digest(a) != source_digest(b)
 
 
-def test_incompatible_snapshot_does_not_claim_or_restore(tmp_path):
+@pytest.mark.parametrize(('revision', 'reason'), [
+    (None, 'snapshot_changed'),
+    ('b' * 64, 'snapshot_changed'),
+    ('a' * 64, 'runtime_build'),
+])
+def test_incompatible_snapshot_does_not_claim_or_restore(tmp_path, revision, reason):
     service = SyncService.__new__(SyncService)
     service.closed = False; service.lock = threading.RLock()
+    service.device = 'local-test-device'
     calls = []
     def backend(operation, params):
         calls.append(operation)
@@ -37,14 +43,16 @@ def test_incompatible_snapshot_does_not_claim_or_restore(tmp_path):
             return {'executor': 'hermes', 'runtime_version': RUNTIME_VERSION,
                     'revision': 'a' * 64, 'workspace_id': 'workspace'}
         if operation == 'snapshot.get':
-            return {}
+            assert params == {'session_id': 'session', 'revision': 'a' * 64}
+            return {'revision': revision} if revision else {}
         raise AssertionError('must reject before lease claim')
     service.backend = backend
     service.replica = SimpleNamespace(decode=lambda *_: ({
         'runtime_version': RUNTIME_VERSION, 'runtime_fingerprint': '0' * 64,
         'workspace_id': 'workspace'}, None))
-    with pytest.raises(ValueError, match='fingerprint'):
+    with pytest.raises(RecoveryBlocked) as exc:
         service.takeover('session', str(tmp_path / 'target'))
+    assert exc.value.reason == reason
     assert calls == ['session.get', 'snapshot.get']
     assert not (tmp_path / 'target').exists()
 

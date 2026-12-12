@@ -61,6 +61,8 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix="agrippa-nginx-test-") as directory:
             root = pathlib.Path(directory)
+            (root / "downloads").mkdir()
+            (root / "downloads/releases.json").write_text('{"packages":[]}')
             common = (src / "proxy-common.conf").read_text().replace(
                 "127.0.0.1:8765", f"127.0.0.1:{upstream.server_port}")
             (root / "proxy-common.conf").write_text(common)
@@ -77,6 +79,7 @@ def main():
                 body = body.replace("listen 443 ssl;", f"listen 127.0.0.1:{port};")
                 body = body.replace("/etc/agrippa/cloudflare-realip.conf", str(root / f"{trust}.conf"))
                 body = body.replace("/etc/agrippa/proxy-common.conf", str(root / "proxy-common.conf"))
+                body = body.replace("/opt/agrippa/downloads/", str(root / "downloads") + "/")
                 servers.append("server {" + body)
             config = root / "nginx.conf"
             config.write_text(f"daemon off;\npid {root}/nginx.pid;\nerror_log {root}/error.log;\n"
@@ -117,6 +120,8 @@ def main():
                         raise
                     time.sleep(0.02)
 
+            assert request(0, "/downloads/releases.json") == (200, {"packages": []})
+            assert request(0, "/downloads/Agrippa-missing.zip")[0] == 404
             for cf in ["203.0.113.10", "2001:db8::10"]:
                 status, h = request(0, "/v1/auth/login", cf)
                 assert status == 200
@@ -125,6 +130,7 @@ def main():
             for n in range(13):
                 assert request(0, "/v1/auth/login", "203.0.113.20", f"198.51.100.{n}")[0] == 200
             assert request(0, "/v1/auth/register", "203.0.113.20")[0] == 429
+            assert request(0, "/v1/auth/password", "203.0.113.20")[0] == 429
             assert request(0, "/v1/auth/register", "2001:db8::20")[0] == 200
             for path in ["/health", "/v1/auth/logout", "/v1/devices", "/app.js", "/v1/ws"]:
                 status, h = request(0, path, "203.0.113.20")
@@ -139,7 +145,7 @@ def main():
                 assert h["X-Real-IP"] == "127.0.0.1" and h["X-Forwarded-For"] == "127.0.0.1"
             assert request(1, "/v1/auth/register", "2001:db8::99")[0] == 429
             assert request(1, "/health")[0] == 200
-            print(json.dumps({"nginx_syntax": "passed", "trusted_ipv4_ipv6": "passed",
+            print(json.dumps({"nginx_syntax": "passed", "downloads": "passed", "trusted_ipv4_ipv6": "passed",
                               "overwrite_and_ws_headers": "passed", "independent_ip_buckets": "passed",
                               "login_register_shared_ingress": "passed", "auth_only_429": "passed",
                               "untrusted_spoofing_ignored": "passed"}, indent=2))

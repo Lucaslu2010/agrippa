@@ -43,6 +43,24 @@
       }
     },
     {
+      "name": "agrippa.conversation.chat",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/TextTurn"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/TextReply"
+        }
+      }
+    },
+    {
       "name": "agrippa.conversation.hatch",
       "summary": "",
       "params": [
@@ -147,6 +165,24 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/GuardianSessionResult"
+        }
+      }
+    },
+    {
+      "name": "agrippa.recovery.preview",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/RecoveryPreviewParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/RecoveryPreviewResult"
         }
       }
     },
@@ -13024,6 +13060,18 @@
           "cwd": {
             "title": "Cwd",
             "type": "string"
+          },
+          "expected_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Expected Revision"
           }
         },
         "required": [
@@ -23189,6 +23237,104 @@
         "title": "RecordRepoItem",
         "type": "object"
       },
+      "RecoveryPreviewParams": {
+        "additionalProperties": false,
+        "properties": {
+          "logical_session_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Logical Session Id",
+            "type": "string"
+          },
+          "expected_revision": {
+            "maxLength": 64,
+            "minLength": 64,
+            "title": "Expected Revision",
+            "type": "string"
+          }
+        },
+        "required": [
+          "logical_session_id",
+          "expected_revision"
+        ],
+        "title": "RecoveryPreviewParams",
+        "type": "object"
+      },
+      "RecoveryPreviewResult": {
+        "additionalProperties": false,
+        "properties": {
+          "logical_session_id": {
+            "title": "Logical Session Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          },
+          "file_count": {
+            "title": "File Count",
+            "type": "integer"
+          },
+          "directory_count": {
+            "title": "Directory Count",
+            "type": "integer"
+          },
+          "total_bytes": {
+            "title": "Total Bytes",
+            "type": "integer"
+          },
+          "excluded_count": {
+            "title": "Excluded Count",
+            "type": "integer"
+          },
+          "file_names": {
+            "items": {
+              "type": "string"
+            },
+            "title": "File Names",
+            "type": "array"
+          },
+          "message_count": {
+            "title": "Message Count",
+            "type": "integer"
+          },
+          "segment_count": {
+            "title": "Segment Count",
+            "type": "integer"
+          },
+          "is_branch": {
+            "title": "Is Branch",
+            "type": "boolean"
+          },
+          "blockers": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Blockers",
+            "type": "array"
+          },
+          "requires_extensions": {
+            "title": "Requires Extensions",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "logical_session_id",
+          "revision",
+          "file_count",
+          "directory_count",
+          "total_bytes",
+          "excluded_count",
+          "file_names",
+          "message_count",
+          "segment_count",
+          "is_branch",
+          "blockers",
+          "requires_extensions"
+        ],
+        "title": "RecoveryPreviewResult",
+        "type": "object"
+      },
       "RelayAgentRow": {
         "additionalProperties": true,
         "description": "A roster row the Desktop pushes (``tools/bot_relay.py::_normalize_roster_row``); invalid\nrows are dropped server-side, so the shape stays open.",
@@ -31420,6 +31566,66 @@
           "cols"
         ],
         "title": "TerminalResizeResult",
+        "type": "object"
+      },
+      "TextMessage": {
+        "additionalProperties": false,
+        "properties": {
+          "role": {
+            "enum": [
+              "user",
+              "assistant"
+            ],
+            "title": "Role",
+            "type": "string"
+          },
+          "content": {
+            "maxLength": 131072,
+            "minLength": 1,
+            "title": "Content",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "content"
+        ],
+        "title": "TextMessage",
+        "type": "object"
+      },
+      "TextReply": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "maxLength": 131072,
+            "minLength": 1,
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "title": "TextReply",
+        "type": "object"
+      },
+      "TextTurn": {
+        "additionalProperties": false,
+        "properties": {
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/TextMessage"
+            },
+            "maxItems": 41,
+            "minItems": 1,
+            "title": "Messages",
+            "type": "array"
+          }
+        },
+        "required": [
+          "messages"
+        ],
+        "title": "TextTurn",
         "type": "object"
       },
       "TipShowPayload": {

@@ -36,3 +36,27 @@ pub async fn stylesheet() -> impl IntoResponse {
         include_str!("../web/style.css"),
     )
 }
+pub async fn companion() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../web/companion.js"),
+    )
+}
+pub async fn chat() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../web/chat.js"),
+    )
+}
+pub async fn mark() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "image/png")],
+        &include_bytes!("../web/mark.png")[..],
+    )
+}
+pub async fn portrait() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "image/png")],
+        &include_bytes!("../web/portrait.png")[..],
+    )
+}

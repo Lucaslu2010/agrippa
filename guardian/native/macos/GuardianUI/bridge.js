@@ -95,6 +95,7 @@ function repairReason(issue) {
 }
 function enableSyncReason() {
   const session = active();
+  if (session?.textOnly) return tr("No tools or workspace in this chat.");
   return transportReason() || workBusyReason() || (!session ? tr("Select a conversation first.") : '') ||
     (session?.canonicalBinding && !session.workspacePath ? tr("This conversation began without a selected project workspace. Choose a workspace before the first turn of a new conversation; home-directory sync is blocked.") : '') ||
     (session?.fork && !session?.canonicalBinding ? tr("Legacy display-only hatch cannot be synchronized.") : '') ||
@@ -111,7 +112,7 @@ function actionBlockReason(action, payload) {
     if (!credentialVaultStatus() || credentialVaultStatus() === 'ready') return tr("Encrypted credential storage does not need authorization.");
     if (credentialVaultInFlight) return tr("Waiting for credential storage authorization.");
   }
-  if (['provider.connect', 'provider.reconnect', 'provider.credentials', 'agrippa.login', 'agrippa.register'].includes(action) ||
+  if (['provider.connect', 'provider.reconnect', 'provider.credentials', 'agrippa.login'].includes(action) ||
       (['provider.create', 'provider.add'].includes(action) && (payload.apiKey || payload.kind === 'subscription'))) {
     const reason = credentialVaultReason();
     if (reason) return reason;
@@ -138,9 +139,9 @@ function actionBlockReason(action, payload) {
   }
   if (action === 'connection.setMode') return '';
   if (action.startsWith('agrippa.')) {
-    const reason = transportReason(!['agrippa.login', 'agrippa.register', 'agrippa.logout', 'agrippa.restore'].includes(action));
+    const reason = transportReason(!['agrippa.login', 'agrippa.logout', 'agrippa.restore'].includes(action));
     if (reason) return reason;
-    if (['agrippa.login', 'agrippa.register', 'agrippa.logout', 'agrippa.restore'].includes(action)) return workBusyReason();
+    if (['agrippa.login', 'agrippa.logout', 'agrippa.restore'].includes(action)) return workBusyReason();
   }
   if (action.startsWith('guardian.')) {
     const reason = transportReason();
@@ -157,7 +158,7 @@ function actionBlockReason(action, payload) {
       if (!parent || parent.transcriptRevision !== payload.expectedRevision || conversationBusy(parent)) return tr("Refresh the completed parent reply before hatching.");
     }
   }
-  if (['message.send', 'task.start', 'task.message'].includes(action)) return executionBlockReason();
+  if (['message.send', 'message.queue', 'queue.resume', 'task.start', 'task.message'].includes(action)) return executionBlockReason();
   if (transitionPending() && action === 'session.new') return tr("Wait for the current mode transition.");
   return '';
 }
@@ -166,7 +167,7 @@ function actionBlockReason(action, payload) {
 // unrelated periodic receive. Store a nonsecret observation, not its payload.
 function operationObservation(action) {
   if (action.startsWith('provider.')) return JSON.stringify(state.providers.map(provider => ({ id: provider.id, title: provider.title, paused: provider.paused, models: provider.models, lastRefresh: provider.lastRefresh, authCode: !!provider.authCode })));
-  if (action === 'guardian.takeover' || action === 'guardian.repair' || action === 'guardian.enableSync') return JSON.stringify([state.selectedSessionID, state.sessions.map(session => [session.id, session.logicalSessionID, session.repairTicketID, session.workspaceID, session.workspacePath])]);
+  if (action === 'guardian.takeover' || action === 'guardian.repair' || action === 'guardian.enableSync') return JSON.stringify([connection.recoveryPhase, state.selectedSessionID, state.sessions.map(session => [session.id, session.logicalSessionID, session.repairTicketID, session.workspaceID, session.workspacePath])]);
   if (action.startsWith('guardian.')) return JSON.stringify(connection.guardian || {});
   if (action.startsWith('agrippa.')) {
     const account = connection.agrippa || {};
@@ -213,7 +214,7 @@ function send(action, payload = {}) {
   }
   try { native.postMessage({ action, payload }); }
   catch (_) {
-    showActionError({ action, message: tr("Could not send the action to Guardian. Try again.") });
+    showActionError({ action, message: tr("Could not send the action to Agrippa. Try again.") });
     return false;
   }
   render();
@@ -234,7 +235,7 @@ function showActionError(error) {
   if (action === 'codex.version.refresh') codexVersionInFlight = false;
   // message.send errors are native pre-admission rejections. Preserve the DOM
   // draft; never restore an already admitted message after a runtime failure.
-  if (action === 'message.send') pendingMainSend = null;
+  if (['message.send','message.queue','conversation'].includes(action)) pendingMainSend = null;
   if (action === 'task.start' || action === 'store.save') pendingTaskStart = null;
   if (action === 'task.message') pendingSideSend = null;
   actionNotice = { tone: 'error', text: String(tr(error?.message) || tr("Action failed. Try again.")) };

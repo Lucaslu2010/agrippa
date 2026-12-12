@@ -13,15 +13,16 @@ import secrets
 import shutil
 import socket
 import sqlite3
-import sys
 import threading
 import time
+import urllib.request
 from http.server import HTTPServer
 
 import yaml
 from websockets.asyncio.client import connect
 
 from tests.agent.test_api_content_sidecar import _MockHandler, _tc_resp, _text_resp
+from tests.guardian_harness.worker_launch import observer_command
 
 SOURCE = Path(__file__).resolve().parents[2]
 ROOT = SOURCE.parent
@@ -55,7 +56,8 @@ def _port():
 
 def _environment(home):
     # Deliberately do not inherit developer provider credentials or homes.
-    return {"HOME": str(home), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+    git_bin = str(Path(shutil.which("git") or "/usr/bin/git").resolve().parent)
+    return {"HOME": str(home), "PATH": git_bin + ":/usr/bin:/bin:/usr/sbin:/sbin",
             "LANG": "C.UTF-8", "TZ": "UTC", "GUARDIAN_HARNESS_HOME": str(home),
             "HERMES_HOME": str(home), "PYTHONUNBUFFERED": "1"}
 
@@ -85,9 +87,9 @@ class Helper:
         self.reader = asyncio.create_task(self._read())
 
     @classmethod
-    async def start(cls, home):
+    async def start(cls, home, device_binary):
         process = await asyncio.create_subprocess_exec(
-            str(ROOT / "target/debug/agrippa-device"), "bridge", "--disable-p2p",
+            str(device_binary), "bridge", "--disable-p2p",
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL, env=_environment(home))
         return cls(process)
@@ -197,8 +199,8 @@ def test_real_distributed_takeover(tmp_path, guardian_bundle):
     asyncio.run(_run_distributed_takeover(tmp_path, guardian_bundle))
 
 
-def test_canonical_child_distributed_takeover(tmp_path):
-    asyncio.run(_run_distributed_takeover(tmp_path, canonical_hatch=True))
+def test_canonical_child_distributed_takeover(tmp_path, guardian_bundle):
+    asyncio.run(_run_distributed_takeover(tmp_path, guardian_bundle, canonical_hatch=True))
 
 
 async def _run_distributed_takeover(tmp_path, guardian_bundle=None, *, canonical_hatch=False):
@@ -221,13 +223,15 @@ async def _run_distributed_takeover(tmp_path, guardian_bundle=None, *, canonical
                                         "api_key": "not-a-real-key", "api_mode": "chat_completions"}]}
         (home / "config.yaml").write_text(yaml.safe_dump(config))
     bundle = guardian_bundle
+    device = (bundle.parents[1] / 'MacOS/agrippa-device' if bundle is not None
+              else ROOT / 'target/debug/agrippa-device')
     if bundle is None:
         bundle = tmp_path / "bundle"
         bundle.mkdir()
         (bundle / "source").symlink_to(SOURCE, target_is_directory=True)
         (bundle / "venv").symlink_to(ROOT / ".venvs/hermes-harness", target_is_directory=True)
-        shutil.copy(ROOT / "native/macos/guardian-harness", bundle / "guardian-harness")
-        (bundle / "guardian-harness").chmod(0o700)
+        shutil.copy(ROOT / "native/macos/guardian-harness", bundle / "agrippa-harness")
+        (bundle / "agrippa-harness").chmod(0o700)
     central_port = _port()
     central_env = _environment(homes[0]) | {"AGRIPPA_BIND": f"127.0.0.1:{central_port}",
         "AGRIPPA_DATABASE": str(tmp_path / "central.sqlite3"), "AGRIPPA_PUBLIC_ORIGIN": "http://127.0.0.1", "AGRIPPA_STUN_URLS": ""}
@@ -237,13 +241,20 @@ async def _run_distributed_takeover(tmp_path, guardian_bundle=None, *, canonical
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
         processes.append(central)
         await _wait_port(central_port, central)
-        a = await Helper.start(homes[0])
+        a = await Helper.start(homes[0], device)
         helpers.append(a)
-        b = await Helper.start(homes[1])
+        b = await Helper.start(homes[1], device)
         helpers.append(b)
         server = f"http://127.0.0.1:{central_port}"
         password = "synthetic-test-password-91425!"
-        await a.command("register", server=server, username="synthetic", password=password, device_name="A")
+        signup = urllib.request.Request(
+            server + "/v1/auth/register", method="POST",
+            headers={"Origin": "http://127.0.0.1", "Content-Type": "application/json"},
+            data=json.dumps({"username": "synthetic", "password": password}).encode(),
+        )
+        with urllib.request.urlopen(signup, timeout=15) as response:
+            assert response.status == 200 and 'token' not in json.load(response)
+        await a.command("login", server=server, username="synthetic", password=password, device_name="A")
         await b.command("login", server=server, username="synthetic", password=password, device_name="B")
         assert a.credentials and b.credentials and a.credentials["account_id"] == b.credentials["account_id"]
         for home, helper in zip(homes, helpers):
@@ -252,9 +263,9 @@ async def _run_distributed_takeover(tmp_path, guardian_bundle=None, *, canonical
             log = home / "server.log"
             if canonical_hatch:
                 env.update({'GUARDIAN_HARNESS': '1', 'PYTHONPATH': str(SOURCE), 'AGRIPPA_FIXTURE_TRACE': '1'})
-                command = [sys.executable, str(Path(__file__).with_name('agrippa_runtime_worker.py'))]
+                command = observer_command(env, guardian_bundle)
             else:
-                command = [str(bundle / 'guardian-harness')]
+                command = [str(bundle / 'agrippa-harness')]
             with log.open("wb") as output:
                 process = await asyncio.create_subprocess_exec(*command, "runtime", "--parent-pid", str(os.getpid()), "--port", str(port),
                           env=env, cwd=str(tmp_path), stdout=output, stderr=output)
@@ -322,7 +333,15 @@ async def _run_distributed_takeover(tmp_path, guardian_bundle=None, *, canonical
             await asyncio.sleep(.25)
         target = tmp_path / "workspace-b"
         try:
-            recovered = await gb.call("guardian.takeover", {"logical_session_id": logical, "cwd": str(target)}, timeout=120)
+            preview = await gb.call("agrippa.recovery.preview", {"logical_session_id": logical,
+                                    "expected_revision": latest["revision"]}, timeout=120)
+            assert "sample.txt" in preview["file_names"] and preview["message_count"] > 0
+            assert not preview["blockers"] and preview["is_branch"] == canonical_hatch
+            assert not target.exists() and "SYNTHETIC SPOKEN CONTEXT" not in str(preview)
+            after = await b.command("sync", operation="session.get", payload={"session_id": logical})
+            assert after["epoch"] == latest["epoch"] and after["owner_device"] == latest["owner_device"]
+            recovered = await gb.call("guardian.takeover", {"logical_session_id": logical, "cwd": str(target),
+                                      "expected_revision": preview["revision"]}, timeout=120)
         except AssertionError as exc:
             raise AssertionError(f"{exc}; log={(homes[1] / 'server.log').read_text(errors='replace')[-8000:]}") from exc
         assert (target / "sample.txt").read_text() == "synthetic changed file\n"

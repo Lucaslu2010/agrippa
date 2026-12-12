@@ -4,12 +4,15 @@ import os
 
 def install(server, sync_service):
     from .conversations import manager
+    from .companion import chat
 
     def handler(method):
         def invoke(rid, params):
             try:
                 if os.environ.get('GUARDIAN_HARNESS') != '1':
                     raise ValueError('private native host required')
+                if method == "chat":
+                    return server._ok(rid, chat(params))
                 coordinator = manager(server)
                 function = getattr(coordinator, method)
                 result = function(params, sync_service()) if method == 'sync' else function(params)
@@ -20,7 +23,7 @@ def install(server, sync_service):
         return server._profile_scoped(invoke)
 
     handlers = {
-        'open': 'open', 'hatch': 'hatch', 'operation': 'operation',
+        'chat': 'chat', 'open': 'open', 'hatch': 'hatch', 'operation': 'operation',
         'submit': 'submit', 'cancel': 'cancel',
         'summary.attach': 'summary_attach', 'sync': 'sync',
     }

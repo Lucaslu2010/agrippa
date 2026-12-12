@@ -1,0 +1,155 @@
+'use strict';
+const assert = require('node:assert/strict');
+const {mkdirSync} = require('node:fs');
+const {randomBytes} = require('node:crypto');
+const {chromium} = require('../hermes-agent/node_modules/playwright-core');
+const {fixture} = require('./portal-fixture.cjs');
+const output = 'build/agrippa-v2/qa/web';
+mkdirSync(output,{recursive:true});
+
+(async() => {
+  const service = await fixture();
+  const browser = await chromium.launch({channel:'chrome',headless:true});
+  try {
+    const errors=[];
+    const page=await browser.newPage({locale:'zh-CN',viewport:{width:1370,height:912}});
+    page.setDefaultTimeout(12000);
+    page.on('pageerror',error=>errors.push(error.message));
+    const find = id => page.locator('#'+id);
+    const show = async id => find(id).waitFor({state:'visible'});
+    async function shot(name,w,h) {
+      await page.setViewportSize({width:w,height:h});
+      await page.evaluate(async () => {
+        await document.fonts.ready;
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      });
+      const overflow = await page.evaluate(() => document.body.scrollWidth > innerWidth+1);
+      assert.equal(overflow,false,'horizontal overflow '+name);
+      await page.screenshot({path:output+'/'+name+'.png',animations:'disabled'});
+    }
+    await page.goto(service.origin);
+    await page.locator('.hero').waitFor();
+    await shot('home-desktop',1370,912);
+    await shot('home-phone',390,844);
+    const files = ['Agrippa-0.2.0-macos-arm64.zip','Agrippa-0.2.0-windows-x64.zip','Agrippa-0.2.0-linux-x64.tar.gz'];
+    let releasesOK = false;
+    await page.route('**/downloads/releases.json', route => route.fulfill(releasesOK ? { json: {
+      version: '0.2.0', packages: ['macos','windows','linux'].map((platform,index) => ({
+        platform, file:files[index], bytes:1024*1024*(index+1), sha256:'a'.repeat(64)
+      })).concat([null, {platform:'linux',file:'other',bytes:1,sha256:'a'.repeat(64)}])
+    }} : {status:503, json:{}}));
+    await page.locator('#top a[href="#download"]').click();
+    await show('retry');
+    releasesOK = true;
+    await find('retry').click();
+    const links=page.locator('#packages a[download]');
+    await links.first().waitFor();
+    assert.deepEqual(await links.evaluateAll(items=>items.map(a=>a.getAttribute('href'))),files.map(file=>'/downloads/'+file));
+    assert.match(await find('packages').textContent(),/终端对话/);
+    await page.locator('#packages summary').first().click();
+    assert.equal(await page.locator('#packages details[open] code').textContent(),'a'.repeat(64));
+    await shot('downloads-phone',360,812);
+    await shot('downloads-desktop',1370,912);
+    await page.locator('#top a[href="#home"]').first().click();
+    await page.locator('.hero').waitFor();
+    await page.setViewportSize({width:390,height:844});
+    await page.locator('a[href="#register"]').first().click();
+    await show('repeat');
+    await shot('register',390,844);
+    const password=randomBytes(18).toString('hex'), next=randomBytes(18).toString('hex');
+    const username='portal_'+randomBytes(5).toString('hex');
+    await find('username').fill(username);
+    await find('password').fill(password);
+    await find('repeat').fill('mismatch');
+    await page.locator('#credentials [type=submit]').click();
+    assert.match(await find('error').textContent(),/不一致/);
+    await find('repeat').fill(password);
+    await page.locator('#credentials [type=submit]').click();
+    await show('logout');
+    assert.equal(await page.evaluate(() => document.cookie),'');
+    await shot('created',430,932);
+    await page.locator('#top a[href="#devices"]').click();
+    await page.locator('#devices .onboard').waitFor();
+    const code=await service.pairHost(username,password);
+    await find('refresh').click();
+    await page.locator('[data-rename]').first().click();
+    await find('new-name').fill('书房 Mac');
+    await page.locator('#confirm [type=submit]').click();
+    await page.getByRole('heading',{name:'书房 Mac'}).waitFor();
+    await shot('devices-tablet',1024,768);
+    await page.locator('[data-remove]').first().click();
+    await find('dismiss').click();
+    await page.locator('[data-pair]').first().click();
+    await show('code');
+    assert.equal(await find('toast').isVisible(),false,'notices must not cross navigation');
+    await shot('pair-phone',375,812);
+    await find('code').fill('1'.repeat(32));
+    await page.locator('#pair-device [type=submit]').click();
+    await show('pair-error');
+    assert.match(await find('pair-error').textContent(),/无效/);
+    await find('code').fill(code);
+    await page.locator('#pair-device [type=submit]').click();
+    await page.locator('.thread').first().click();
+    await page.getByText('周五只有 15 分钟，演示怎么安排？',{exact:true}).waitFor();
+    assert.doesNotMatch(await find('transcript').innerText(),/NOT_FOR_COMPANION/);
+    await shot('read-phone',390,844);
+    await shot('read-tablet',1024,768);
+    await find('draft').fill('测试保留草稿');
+    await page.locator('.thread').nth(1).click();
+    await page.locator('.earlier').waitFor();
+    for (let i=0;i<12 && await page.locator('.earlier').count();i++) {
+      await page.locator('.earlier').click();
+      await page.waitForTimeout(160);
+    }
+    await page.getByText('第一条消息',{exact:true}).waitFor();
+    await page.locator('.thread').first().click();
+    await page.locator('#transcript .bubble').first().waitFor();
+    assert.equal(await find('draft').inputValue(),'测试保留草稿');
+    await find('draft').fill('请补两句开场白。');
+    await find('send').click();
+    await page.getByText('Agrippa received · 请补两句开场白。',{exact:true}).waitFor();
+    assert.equal(await page.locator('.thread').count(),3);
+    await shot('chat-landscape',1180,820);
+    await shot('chat-portrait',820,1180);
+    await shot('chat-phone-landscape',852,393);
+    await shot('chat-small',320,568);
+    await find('back').click();
+    await find('new-chat').click();
+    await find('draft').fill('第二个会话');
+    await find('send').click();
+    await page.getByText('Agrippa received · 第二个会话',{exact:true}).waitFor();
+    await find('back').click();
+    await find('disconnect').click();
+    await show('code');
+    assert.equal(await find('code').inputValue(),'');
+    await page.locator('#top a[href="#account"]').click();
+    await find('logout-others').click();
+    await page.locator('#confirm [type=submit]').click();
+    await page.locator('#dialog').waitFor({state:'hidden'});
+    await page.locator('.setting summary').click();
+    await find('existing').fill(password);
+    await find('updated').fill(next);
+    await find('repeat').fill(next);
+    await page.locator('#change [type=submit]').click();
+    await show('username');
+    await find('username').fill(username);
+    await find('password').fill(next);
+    await page.locator('#credentials [type=submit]').click();
+    await show('logout');
+    await page.locator('#top a[href="#devices"]').click();
+    await page.locator('[data-remove]').first().click();
+    await page.locator('#confirm [type=submit]').click();
+    await page.locator('#devices .onboard').waitFor();
+    await find('logout').click();
+    await page.locator('.hero').waitFor();
+    await find('language').click();
+    await page.getByText('Download Agrippa',{exact:false}).first().waitFor();
+    await page.emulateMedia({colorScheme:'dark'});
+    await shot('english-dark',1360,880);
+    assert.deepEqual(errors,[]);
+    console.log('PASS web signup, cookie, device rename/remove, CryptoKit pairing, read, draft, pagination, chat, password rotation, sign out, download retry, release links, 15 responsive views');
+  } finally {
+    await browser.close();
+    service.close();
+  }
+})().catch(error=>{console.error(error.message.slice(0,900));process.exitCode=1;});

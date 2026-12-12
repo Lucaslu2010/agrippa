@@ -1,4 +1,4 @@
-"""Guardian execution coordinator. This service, never a model tool, owns replication."""
+"""Agrippa execution coordinator. This service, never a model tool, owns replication."""
 from __future__ import annotations
 
 from functools import wraps
@@ -19,6 +19,21 @@ from guardian_harness.recovery_lease import RecoveryLease
 RUNTIME_VERSION = 'guardian-hermes-snapshot-1'
 _BINDINGS = {}
 _BINDING_LOCK = threading.RLock()
+
+
+class RecoveryBlocked(ValueError):
+    """Only these fixed labels may cross the desktop RPC boundary."""
+
+    reasons = frozenset({
+        'destination', 'catalog', 'incompatible', 'no_snapshot', 'snapshot_changed',
+        'verification', 'enrollment', 'runtime_build', 'extensions', 'history',
+        'pending_tools', 'nonportable', 'model_route', 'claim', 'files',
+        'database', 'resume', 'interrupted', 'lease',
+    })
+
+    def __init__(self, reason):
+        self.reason = reason if reason in self.reasons else 'interrupted'
+        super().__init__('Agrippa recovery blocked: ' + self.reason)
 
 
 def _namespace(value: str) -> str:
@@ -60,12 +75,12 @@ def _require_current_runtime(agent, service, logical):
     if (record is None or db is None or
             db.get_compression_tip(record['stored_session_id']) != agent.session_id):
         agent._incremental_persistence_failed = True
-        raise RuntimeError('Guardian runtime was replaced; this agent is permanently fenced')
+        raise RuntimeError('Agrippa runtime was replaced; this agent is permanently fenced')
 
 
 def _require_not_recovering(service, logical):
     if service.closed or logical in service.recovering:
-        raise RuntimeError('Guardian session is fenced during recovery or disconnection')
+        raise RuntimeError('Agrippa session is fenced during recovery or disconnection')
 
 
 def durable_boundary(agent) -> None:
@@ -87,7 +102,7 @@ def durable_boundary(agent) -> None:
         except Exception:
             service.failures[logical] = 'Replication failed; execution paused before further tools.'
             agent._incremental_persistence_failed = True
-            raise RuntimeError('Guardian durable checkpoint failed; execution is fenced') from None
+            raise RuntimeError('Agrippa durable checkpoint failed; execution is fenced') from None
 
 
 def guard_execution(agent) -> None:
@@ -100,7 +115,7 @@ def guard_execution(agent) -> None:
         _require_not_recovering(service, logical)
         record = service.records[logical]
         if logical in service.failures or record.get('pending_publication'):
-            raise RuntimeError('Guardian session is fenced; recover or retry its checkpoint first')
+            raise RuntimeError('Agrippa session is fenced; recover or retry its checkpoint first')
         identity = (record['stored_session_id'], record['epoch'])
     try:
         service.renew(logical, force=True)
@@ -110,7 +125,7 @@ def guard_execution(agent) -> None:
             _require_not_recovering(service, logical)
             if identity == (service.records[logical]['stored_session_id'], service.records[logical]['epoch']):
                 service.failures[logical] = 'Lease lost; no further tools may start.'
-        raise RuntimeError('Guardian execution lease unavailable') from None
+        raise RuntimeError('Agrippa execution lease unavailable') from None
     # A renewal begun before recovery/replacement must not authorize the old
     # runtime afterward. Do not hold either lock across an external tool call.
     with service.execution_lock:
@@ -119,7 +134,7 @@ def guard_execution(agent) -> None:
         current = service.records[logical]
         if (identity != (current['stored_session_id'], current['epoch']) or
                 logical in service.failures or current.get('pending_publication')):
-            raise RuntimeError('Guardian execution generation changed; execution is fenced')
+            raise RuntimeError('Agrippa execution generation changed; execution is fenced')
 
 
 def _coordinated(method):
@@ -412,34 +427,110 @@ class SyncService:
             self.notify(self.status())
             return metadata
 
-    @_coordinated
-    def takeover(self, logical: str, cwd: str):
-        from guardian_harness.session_adapter import import_session
-        self._ensure_open()
-        if Path(cwd).exists() or Path(cwd).is_symlink():
-            raise ValueError('takeover destination must be a new local directory')
-        meta = self.backend('session.get', {'session_id': logical})
+    def _recovery_material(self, logical, expected_revision=None, *, blockers=None):
+        """Check the committed revision and local prerequisites before claiming it."""
+        from guardian_harness.session_adapter import fork_origin
+        try:
+            meta = self.backend('session.get', {'session_id': logical})
+        except Exception as exc:
+            raise RecoveryBlocked('catalog') from exc
         if meta.get('runtime_version') != RUNTIME_VERSION or meta.get('executor') != 'hermes':
-            raise ValueError('runtime is incompatible with portable Hermes recovery')
+            raise RecoveryBlocked('incompatible')
         if not meta.get('revision'):
-            raise ValueError('no committed snapshot is available')
-        record = self.backend('snapshot.get', {'session_id': logical, 'revision': meta['revision']})
-        body, store = self.replica.decode(record, logical)
-        if body['runtime_version'] != RUNTIME_VERSION or body['workspace_id'] != meta['workspace_id']:
-            raise ValueError('snapshot runtime/workspace mismatch')
+            raise RecoveryBlocked('no_snapshot')
+        if expected_revision is not None and expected_revision != meta['revision']:
+            raise RecoveryBlocked('snapshot_changed')
+        record = None
+        try:
+            record = self.backend('snapshot.get', {'session_id': logical, 'revision': meta['revision']})
+            if record.get('revision') != meta['revision']:
+                raise RecoveryBlocked('snapshot_changed')
+            body, store = self.replica.decode(record, logical)
+        except RecoveryBlocked:
+            raise
+        except Exception as exc:
+            if isinstance(record, dict):
+                manifest = record.get('manifest')
+                key = manifest.get('key_id') if isinstance(manifest, dict) else None
+                if key and key not in self.replica.vault.key_ids():
+                    raise RecoveryBlocked('enrollment') from exc
+            raise RecoveryBlocked('verification') from exc
+        if body.get('runtime_version') != RUNTIME_VERSION or body.get('workspace_id') != meta.get('workspace_id'):
+            raise RecoveryBlocked('incompatible')
+        def check(reason):
+            if blockers is None:
+                raise RecoveryBlocked(reason)
+            blockers.append(reason)
+
+        if (meta.get('owner_device') not in (self.device, None, '')
+                and meta.get('lease_expires_at_ms', 0) > int(time.time() * 1000)):
+            check('lease')
         if body.get('runtime_fingerprint') != runtime_fingerprint():
-            raise ValueError('snapshot executable runtime fingerprint is incompatible')
+            check('runtime_build')
         needed_extension = body.get('extension_revision')
         if needed_extension and self.extension_status.get('revision') != needed_extension:
-            raise ValueError('required extension revision is not active on this device')
-        state = json.loads(store.unpack(body['state_chunks']))
-        from guardian_harness.session_adapter import fork_origin
-        origin = fork_origin(state)
+            check('extensions')
+        try:
+            state = json.loads(store.unpack(body['state_chunks']))
+            origin = fork_origin(state)
+        except Exception as exc:
+            raise RecoveryBlocked('history') from exc
         if origin and origin['conversation_id'] != logical:
-            raise ValueError('fork logical identity mismatch')
+            raise RecoveryBlocked('history')
         if state.get('pending_tool_calls'):
-            raise ValueError('snapshot contains uncertain tool calls; explicit reconciliation is required')
-        self.rpc('guardian.runtime.validate', {'state': state})
+            check('pending_tools')
+        if state.get('blockers'):
+            check('nonportable')
+        try:
+            self.rpc('guardian.runtime.validate', {'state': state})
+        except Exception:
+            check('model_route')
+        try:
+            Workspace.validate_manifest(body['workspace'])
+            for entry in body['workspace']['files'].values():
+                Workspace.read_verified(entry, store)
+        except Exception as exc:
+            raise RecoveryBlocked('verification') from exc
+        return meta, record, body, store, state, origin
+
+    @_coordinated
+    def recovery_preview(self, logical: str, expected_revision: str):
+        # This is a local, authenticated desktop RPC. The center stores only
+        # opaque blocks. No lease, restore directory or conversation is created.
+        self._ensure_open()
+        blockers = []
+        meta, _, body, _, state, origin = self._recovery_material(
+            logical, expected_revision, blockers=blockers)
+        workspace = body['workspace']
+        files = workspace['files']
+        # Keep long directory listings bounded even with multibyte paths.
+        names = []
+        budget = 48 * 1024
+        for name in sorted(files):
+            budget -= len(canonical(name)) + 1
+            if budget < 0 or len(names) == 200:
+                break
+            names.append(name)
+        return {
+            'logical_session_id': logical, 'revision': meta['revision'],
+            'file_count': len(files), 'directory_count': len(workspace.get('directories', [])),
+            'total_bytes': sum(entry['size'] for entry in files.values()),
+            'excluded_count': len(workspace.get('excluded', [])), 'file_names': names,
+            'message_count': sum(len(segment['messages']) for segment in state['segments']),
+            'segment_count': len(state['segments']), 'is_branch': origin is not None,
+            'blockers': blockers, 'requires_extensions': bool(body.get('extension_revision')),
+        }
+
+    @_coordinated
+    def takeover(self, logical: str, cwd: str, expected_revision=None):
+        from guardian_harness.session_adapter import import_session
+        self._ensure_open()
+        target = Path(cwd)
+        if (not target.is_absolute() or target.exists() or target.is_symlink()
+                or not target.parent.is_dir() or target.parent.is_symlink()):
+            raise RecoveryBlocked('destination')
+        meta, record, body, store, state, origin = self._recovery_material(logical, expected_revision)
+        needed_extension = body.get('extension_revision')
         journal = self.root / ('recovery-' + _namespace(logical) + '.json')
         recovery = {'logical_session_id': logical, 'cwd': str(Path(cwd).absolute()),
                     'revision': meta['revision'], 'phase': 'claiming'}
@@ -451,20 +542,24 @@ class SyncService:
                 # A pending callback may need self.lock; do not join it here.
                 previous_watcher.stop(wait=False)
                 self._retired_watchers.append(previous_watcher)
+        stage = 'destination'
         try:
             atomic_private(journal, canonical(recovery))
+            stage = 'claim'
             claim = self.backend('session.claim', {'session_id': logical, 'expected_revision': meta['revision']})
             def renew_recovery():
                 self._ensure_open()
                 result = self.backend('session.renew', {'session_id': logical, 'epoch': claim['epoch']})
                 if result['owner_device'] != self.device or result['epoch'] != claim['epoch']:
                     raise ValueError('recovery execution ownership changed')
+            stage = 'files'
             recovery.update(epoch=claim['epoch'], phase='claimed')
             atomic_private(journal, canonical(recovery))
             with RecoveryLease(renew_recovery) as lease:
                 root = private_dir(self.root / ('session-' + _namespace(logical)))
                 Workspace.restore(body['workspace'], Path(cwd), private_dir(root / 'git'), store)
                 lease.check()
+                stage = 'database'
                 recovery['phase'] = 'workspace_restored'
                 atomic_private(journal, canonical(recovery))
                 # Import only into the known local profile DB; remote payload cannot name a path.
@@ -485,6 +580,7 @@ class SyncService:
                 _bind(self, logical, stored_id)
                 self.failures[logical] = 'Recovery has not finished building the local runtime.'
                 self._save()
+                stage = 'resume'
                 recovery['phase'] = 'state_imported'
                 atomic_private(journal, canonical(recovery))
                 resumed = self.rpc('session.resume', {'session_id': stored_id,
@@ -500,13 +596,16 @@ class SyncService:
                 self.failures.pop(logical, None)
             self._watch(logical)
             return self._response(logical)
-        except Exception:
+        except Exception as exc:
             with self.execution_lock:
                 self.recovering.add(logical)
                 self.failures[logical] = 'Recovery interrupted; preserved local files must be reviewed before retry.'
-            recovery['phase'] = 'interrupted'
-            atomic_private(journal, canonical(recovery))
-            raise
+            recovery.update(phase='interrupted', failed_stage=stage)
+            try:
+                atomic_private(journal, canonical(recovery))
+            except OSError as write_error:
+                raise RecoveryBlocked('interrupted') from write_error
+            raise RecoveryBlocked(stage) from exc
 
     def local_status(self):
         return [{'logical_session_id': logical, 'session_id': row['runtime_session_id'],

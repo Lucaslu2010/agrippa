@@ -19,7 +19,7 @@ def test_native_modes(tmp_path):
         *[str(native / name) for name in (
             'GuardianApp.swift', 'HermesHarness.swift', 'HermesGateway.swift',
             'GuardianMode.swift', 'ConversationStore.swift', 'DesktopStore.swift', 'ManagedConversation.swift',
-            'CredentialVault.swift', 'AgrippaConnection.swift', 'tests/GuardianModeTests.swift')],
+            'CredentialVault.swift', 'AgrippaConnection.swift', 'CompanionProtocol.swift', 'CompanionHost.swift', 'tests/GuardianModeTests.swift')],
         '-o', str(binary),
     ], capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -41,7 +41,7 @@ def test_native_vault_integration(tmp_path):
         *[str(native / name) for name in (
             'GuardianApp.swift', 'HermesHarness.swift', 'HermesGateway.swift',
             'GuardianMode.swift', 'ConversationStore.swift', 'DesktopStore.swift', 'ManagedConversation.swift',
-            'CredentialVault.swift', 'AgrippaConnection.swift',
+            'CredentialVault.swift', 'AgrippaConnection.swift', 'CompanionProtocol.swift', 'CompanionHost.swift',
             'tests/GuardianVaultIntegrationTests.swift')], '-o', str(binary),
     ], capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr

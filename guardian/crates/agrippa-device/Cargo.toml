@@ -1,10 +1,13 @@
 [package]
 name = "agrippa-device"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
 anyhow = "1"
+aes-gcm.workspace = true
+rpassword = "7.4"
+zeroize = "1"
 agrippa-protocol = { path = "../agrippa-protocol" }
 gap = { path = "../gap" }
 bytes = "1"

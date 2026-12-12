@@ -156,3 +156,11 @@ def test_interrupted_repair_creation_is_fenced_instead_of_duplicated(connected_g
     assert rpc('guardian.repair', {'ticket_id': ticket})['error']['code'] == 4701
     assert rpc('guardian.repair', {'ticket_id': ticket})['error']['code'] == 4701
     assert len(attempted) == 1
+
+
+def test_recovery_failure_has_only_bounded_actionable_reason(connected_gateway):
+    _, rpc, current, _, _ = connected_gateway
+    response = rpc('guardian.takeover', {'logical_session_id': 'test', 'cwd': str(current.home)})
+    assert response['error']['code'] == 4703
+    assert response['error']['data'] == {'recovery_reason': 'destination'}
+    assert str(current.home) not in str(response)

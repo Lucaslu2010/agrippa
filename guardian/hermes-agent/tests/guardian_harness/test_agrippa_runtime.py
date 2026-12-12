@@ -20,6 +20,7 @@ from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from guardian_harness import runtime
+from tests.guardian_harness.worker_launch import observer_command
 
 SOURCE = Path(__file__).resolve().parents[2]
 ROOT = SOURCE.parent
@@ -141,15 +142,17 @@ def _environment(home, token):
 
 
 @contextmanager
-def running_runtime(tmp_path, *, config=None, process_observer=None):
+def running_runtime(tmp_path, *, config=None, process_observer=None, provider_fixture=False, bundle=None):
     home = tmp_path / "private-home"; home.mkdir(mode=0o700, exist_ok=True)
     (home / "config.yaml").write_text(json.dumps(config or {"model": {"provider": "custom", "default": "synthetic-model", "base_url": "http://127.0.0.1:9/v1"}, "approvals": {"mode": "manual"}}))
     token = secrets.token_urlsafe(32)
-    worker = Path(__file__).with_name("agrippa_runtime_worker.py")
     log = home / "stderr.log"
+    env = _environment(home, token)
+    if provider_fixture:
+        env["GUARDIAN_HARNESS_TEST_API_KEY"] = "synthetic-not-secret"
     with log.open("w") as stderr:
-        proc = subprocess.Popen([sys.executable, str(worker), "runtime", "--port", "0", "--parent-pid", str(os.getpid())],
-                                cwd=tmp_path, env=_environment(home, token), stdout=subprocess.PIPE,
+        proc = subprocess.Popen([*observer_command(env, bundle), "runtime", "--port", "0", "--parent-pid", str(os.getpid())],
+                                cwd=tmp_path, env=env, stdout=subprocess.PIPE,
                                 stderr=stderr, text=True)
         lines = queue.Queue()
         def read_output():
@@ -221,7 +224,7 @@ def test_native_manifest_websocket_rpc_and_rejection_paths(tmp_path):
         "-framework", "AppKit", "-framework", "Security", "-framework", "WebKit", "-framework", "UserNotifications",
         *[str(native / name) for name in (
             "GuardianApp.swift", "HermesHarness.swift", "HermesGateway.swift", "GuardianMode.swift",
-            "ConversationStore.swift", "ManagedConversation.swift", "DesktopStore.swift", "CredentialVault.swift", "AgrippaConnection.swift",
+            "ConversationStore.swift", "ManagedConversation.swift", "DesktopStore.swift", "CredentialVault.swift", "AgrippaConnection.swift", "CompanionProtocol.swift", "CompanionHost.swift",
             "tests/AgrippaRuntimeClientTests.swift")], "-o", str(binary),
     ], capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr

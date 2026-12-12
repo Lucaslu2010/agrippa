@@ -32,7 +32,7 @@ class Launch:
 
 
 def parse_launch(argv=None) -> Launch:
-    parser = argparse.ArgumentParser(prog="guardian-harness", description="Agrippa private native runtime")
+    parser = argparse.ArgumentParser(prog="agrippa-harness", description="Agrippa private native runtime")
     parser.add_argument("command", choices=["runtime"])
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--parent-pid", type=int, required=True)
@@ -104,7 +104,7 @@ def create_app(token: str, engine):
         if not authenticated(ws, websocket=True):
             await ws.close(code=4403)
             return
-        # Do not mint an account identity from client params. Guardian account
+        # Do not mint an account identity from client params. Agrippa account
         # configuration remains transport-scoped inside the existing dispatcher.
         await engine.handle_ws(ws)
 

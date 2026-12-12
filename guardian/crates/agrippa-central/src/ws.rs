@@ -25,6 +25,15 @@ pub(crate) struct Connection {
     expires_at_ms: u64,
     outbound: mpsc::Sender<ServerFrame>,
     cancel: watch::Sender<bool>,
+    // The return path belongs to this exact authenticated socket. Dropping
+    // the socket, replacing it, or turning sharing off closes all waiters.
+    companion: Option<Companion>,
+}
+
+#[derive(Default)]
+struct Companion {
+    pending: std::collections::HashMap<String, tokio::sync::oneshot::Sender<String>>,
+    recent: std::collections::VecDeque<tokio::time::Instant>,
 }
 fn enqueue(connection: &Connection, frame: ServerFrame) {
     if connection.outbound.try_send(frame).is_err() {
@@ -34,9 +43,11 @@ fn enqueue(connection: &Connection, frame: ServerFrame) {
 pub(crate) fn mark_online(app: &App, devices: &mut [Device]) {
     let online = app.online.lock().unwrap();
     for d in devices {
+        d.chat_available = online.get(&d.id).is_some_and(|c| c.companion.is_some());
         d.online = online
             .get(&d.id)
             .is_some_and(|c| c.expires_at_ms > now_ms() && !*c.cancel.borrow());
+        d.chat_available &= d.online;
     }
 }
 pub(crate) async fn presence(app: &App, owner: &str) {
@@ -61,6 +72,16 @@ pub(crate) fn disconnect_session(app: &App, digest: &str) {
     let mut online = app.online.lock().unwrap();
     online.retain(|_, c| {
         if c.session == digest {
+            let _ = c.cancel.send(true);
+            false
+        } else {
+            true
+        }
+    });
+}
+pub(crate) fn disconnect_account(app: &App, owner: &str, keep: Option<&str>) {
+    app.online.lock().unwrap().retain(|_, c| {
+        if c.owner == owner && Some(c.session.as_str()) != keep {
             let _ = c.cancel.send(true);
             false
         } else {
@@ -194,6 +215,7 @@ async fn run(app: Arc<App>, socket: WebSocket) {
                     generation,
                     expires_at_ms: s.expires_at_ms,
                     outbound: tx,
+                    companion: None,
                     cancel,
                 },
             ) {
@@ -261,6 +283,19 @@ async fn run(app: Arc<App>, socket: WebSocket) {
                 let d=session.digest.clone();let id=device_id.clone(); let owner=session.account.id.clone();
                 if app.db(move |conn| {store::session(conn,&d)?;store::device(conn,&owner,&id)?;Ok(())}).await.is_err() {break;}
                 match frame {
+                    ClientFrame::CompanionMode{enabled}=>{
+                        if let Some(c)=app.online.lock().unwrap().get_mut(&device_id) {
+                            c.companion=enabled.then(Companion::default);
+                        }
+                        presence(&app,&session.account.id).await;
+                    }
+                    ClientFrame::CompanionReply{request_id,payload}=>{
+                        if let Some(waiter)=app.online.lock().unwrap().get_mut(&device_id)
+                            .and_then(|c| c.companion.as_mut())
+                            .and_then(|c| c.pending.remove(&request_id)) {
+                            let _=waiter.send(payload);
+                        }
+                    }
                     ClientFrame::Heartbeat=>{if !send(&mut sink,&ServerFrame::Heartbeat).await {break;}},
                     ClientFrame::Auth {..}=>{errors+=1;if !send(&mut sink,&error("invalid_frame","Already authenticated")).await || errors>=3 {break;}},
                     ClientFrame::Signal {to,connection_id,body}=>{
@@ -326,4 +361,108 @@ fn route(app: &App, owner: &str, to: &str, frame: ServerFrame) -> bool {
             false
         }
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompanionRequest {
+    device_id: String,
+    request_id: String,
+    payload: String,
+}
+
+fn valid_envelope(payload: &str) -> bool {
+    (40..=60 * 1024).contains(&payload.len())
+        && payload
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// No conversation state or decryption keys are stored here. The device
+/// authenticates the encrypted request before interpreting any command.
+pub async fn companion(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<CompanionRequest>,
+) -> ApiResult<axum::Json<serde_json::Value>> {
+    use axum::http::StatusCode;
+    let CompanionRequest {
+        device_id,
+        request_id,
+        payload,
+    } = body;
+    if uuid::Uuid::parse_str(&request_id).is_err()
+        || request_id.len() != 36
+        || device_id.len() != 36
+        || !valid_envelope(&payload)
+    {
+        return Err(ApiError::bad("Invalid companion envelope"));
+    }
+    let (reply, generation, digest) = {
+        let _guard = app.gate.lock().await;
+        let session = auth::authenticate(&app, &headers, true).await?;
+        let mut online = app.online.lock().unwrap();
+        let target = online
+            .get_mut(&device_id)
+            .filter(|c| {
+                c.owner == session.account.id && c.expires_at_ms > now_ms() && !*c.cancel.borrow()
+            })
+            .ok_or_else(ApiError::unavailable)?;
+        let chat = target
+            .companion
+            .as_mut()
+            .ok_or_else(ApiError::unavailable)?;
+        chat.pending.retain(|_, waiter| !waiter.is_closed());
+        chat.recent
+            .retain(|when| when.elapsed() < Duration::from_secs(10));
+        if chat.pending.len() >= 4
+            || chat.recent.len() >= 48
+            || chat.pending.contains_key(&request_id)
+        {
+            return Err(ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "busy",
+                "Device busy",
+            ));
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        target
+            .outbound
+            .try_send(ServerFrame::CompanionRequest {
+                request_id: request_id.clone(),
+                payload,
+            })
+            .map_err(|_| ApiError::unavailable())?;
+        chat.pending.insert(request_id, tx);
+        chat.recent.push_back(tokio::time::Instant::now());
+        (rx, target.generation, session.digest)
+    };
+    let payload = tokio::time::timeout(Duration::from_secs(12), reply)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::GATEWAY_TIMEOUT,
+                "offline",
+                "Device did not respond",
+            )
+        })?
+        .map_err(|_| ApiError::unavailable())?;
+    let _guard = app.gate.lock().await;
+    app.db(move |db| store::session(db, &digest)).await?;
+    if !app.online.lock().unwrap().get(&device_id).is_some_and(|c| {
+        c.generation == generation
+            && c.companion.is_some()
+            && c.expires_at_ms > now_ms()
+            && !*c.cancel.borrow()
+    }) {
+        return Err(ApiError::unavailable());
+    }
+    if !valid_envelope(&payload) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "pairing_required",
+            "Pair again on the desktop",
+        ));
+    }
+    Ok(axum::Json(serde_json::json!({"payload":payload})))
 }

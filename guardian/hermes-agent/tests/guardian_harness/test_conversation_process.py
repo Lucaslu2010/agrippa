@@ -94,7 +94,7 @@ class NativePeer:
         self.ws.close()
 
 
-def test_real_hatch_excludes_future_preserves_tools_summary_and_restart_receipt(tmp_path):
+def test_real_hatch_excludes_future_preserves_tools_summary_and_restart_receipt(tmp_path, guardian_bundle):
     LocalModel.captured_requests, LocalModel.response_queue = [], []
     model = ThreadingHTTPServer(('127.0.0.1', 0), LocalModel)
     threading.Thread(target=model.serve_forever, daemon=True).start()
@@ -106,7 +106,7 @@ def test_real_hatch_excludes_future_preserves_tools_summary_and_restart_receipt(
     workspace = tmp_path / 'workspace'; workspace.mkdir()
     sample = workspace / 'sample.txt'; sample.write_text('immutable completed tool result')
     try:
-        with running_runtime(tmp_path, config=config) as (home, token, port):
+        with running_runtime(tmp_path, bundle=guardian_bundle, config=config) as (home, token, port):
             peer = NativePeer(token, port)
             try:
                 opened = peer.call('open', conversation_id='parent', title='Synthetic parent', cwd=str(workspace),
@@ -171,7 +171,7 @@ def test_real_hatch_excludes_future_preserves_tools_summary_and_restart_receipt(
         custom_soul = 'User-owned test persona: concise French responses.'
         (home / 'SOUL.md').write_text(custom_soul)
         LocalModel.captured_requests = []
-        with running_runtime(tmp_path, config=config) as (_, token, port):
+        with running_runtime(tmp_path, bundle=guardian_bundle, config=config) as (_, token, port):
             peer = NativePeer(token, port)
             try:
                 assert peer.call('operation', operation_id='fork-op')['status'] == 'complete'
@@ -197,7 +197,7 @@ def test_real_hatch_excludes_future_preserves_tools_summary_and_restart_receipt(
         model.shutdown(); model.server_close()
 
 
-def test_cancel_and_hard_restart_reconcile_original_intent_without_reexecution(tmp_path):
+def test_cancel_and_hard_restart_reconcile_original_intent_without_reexecution(tmp_path, guardian_bundle):
     LocalModel.captured_requests, LocalModel.response_queue = [], []
     LocalModel.hold = False
     model = ThreadingHTTPServer(('127.0.0.1', 0), LocalModel)
@@ -209,7 +209,7 @@ def test_cancel_and_hard_restart_reconcile_original_intent_without_reexecution(t
                                     'api_key': 'synthetic-not-secret', 'api_mode': 'chat_completions', 'context_length': 128000}]}
     processes = []
     try:
-        with running_runtime(tmp_path, config=config, process_observer=processes.append) as (_, token, port):
+        with running_runtime(tmp_path, bundle=guardian_bundle, config=config, process_observer=processes.append) as (_, token, port):
             peer = NativePeer(token, port)
             try:
                 peer.call('open', conversation_id='cancel-parent', cwd=str(tmp_path), title='Cancellation fixture')
@@ -236,7 +236,7 @@ def test_cancel_and_hard_restart_reconcile_original_intent_without_reexecution(t
             finally:
                 peer.close()
         before = len(LocalModel.captured_requests)
-        with running_runtime(tmp_path, config=config) as (_, token, port):
+        with running_runtime(tmp_path, bundle=guardian_bundle, config=config) as (_, token, port):
             peer = NativePeer(token, port)
             try:
                 assert peer.call('operation', operation_id='crash-original')['status'] == 'unknown'
@@ -249,3 +249,43 @@ def test_cancel_and_hard_restart_reconcile_original_intent_without_reexecution(t
     finally:
         LocalModel.hold = False; LocalModel.release.set()
         model.shutdown(); model.server_close()
+
+@pytest.mark.parametrize('provider', ['named', 'desktop', 'keyless_local'])
+def test_chat_is_a_single_tool_free_turn_through_the_selected_provider(tmp_path, provider, guardian_bundle):
+    LocalModel.captured_requests = []
+    LocalModel.response_queue = [_text_resp('Mobile answer')]
+    model = ThreadingHTTPServer(('127.0.0.1', 0), LocalModel)
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    url = f'http://127.0.0.1:{model.server_address[1]}'
+    config = {'model': {'provider': 'custom:synthetic', 'default': 'synthetic-chat'},
+              'models_dev': {'url': url + '/catalog'}, 'approvals': {'mode': 'manual'},
+              'custom_providers': [{'name': 'synthetic', 'base_url': url + '/v1',
+                                    'api_key': 'synthetic-not-secret', 'api_mode': 'chat_completions'}]}
+    if provider != 'named':
+        config.pop('custom_providers')
+        config['model'] = {'provider': 'custom', 'default': 'synthetic-chat', 'base_url': url + '/v1',
+                           'key_env': 'GUARDIAN_HARNESS_TEST_API_KEY'}
+        if provider == 'keyless_local':
+            config['model']['agrippa_local'] = True
+    try:
+        with running_runtime(tmp_path, bundle=guardian_bundle, config=config, provider_fixture=provider == 'desktop') as (_, token, port):
+            peer = NativePeer(token, port)
+            try:
+                history = [{'role': 'user', 'content': 'Mobile text'},
+                           {'role': 'assistant', 'content': 'Previous answer'},
+                           {'role': 'user', 'content': '/help is a literal message.'}]
+                assert peer.call('chat', messages=history) == {'text': 'Mobile answer'}
+                calls = [r for r in LocalModel.captured_requests if r.get('messages')]
+                assert len(calls) == 1
+                assert calls[0]['model'] == config['model']['default']
+                assert calls[0]['messages'][1:] == history
+                assert not calls[0].get('tools') and not peer.requests
+                assert 'Agrippa' in calls[0]['messages'][0]['content']
+                with pytest.raises(AssertionError, match='error'):
+                    peer.call('chat', messages=[{'role': 'system', 'content': 'unsupported'}])
+                assert len([r for r in LocalModel.captured_requests if r.get('messages')]) == 1
+            finally:
+                peer.close()
+    finally:
+        model.shutdown()
+        model.server_close()

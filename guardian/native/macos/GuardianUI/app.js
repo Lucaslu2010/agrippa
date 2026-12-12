@@ -31,6 +31,7 @@ const draftNodes = new Map();
 const scrollPositions = new Map();
 
 function sessionBadge(session) {
+  if (session?.textOnly) return tr("Text chat");
   return session.repairTicketID ? tr("Isolated repair") : session.logicalSessionID ? tr("Sync enabled") : tr("Local");
 }
 // These paths are fixed UI symbols. No conversation text is used as SVG markup.
@@ -115,7 +116,7 @@ function sidebar() {
     group(tr("Conversations"), visible.filter(item => !item.pinned).map(sessionRow)) +
     group(tr("Side tasks"), tasks.map(item => taskRow(item, parents.get(item.sessionID)))) +
     messageMatches(parents, query) + group(tr("Archived"), archived.map(sessionRow));
-  return `<aside class="sidebar" aria-label="${tr("Conversations")}"><div class="brand"><strong>Guardian</strong>${uiButton(tr("Close"), 'toggleSidebar', [], 'secondary mobile-only')}</div>
+  return `<aside class="sidebar" aria-label="${tr("Conversations")}"><div class="brand"><strong>Agrippa</strong>${uiButton(tr("Close"), 'toggleSidebar', [], 'secondary mobile-only')}</div>
     ${button(icon('compose') + tr('New conversation') + '<kbd>⌘N</kbd>', 'session.new', {}, { className: 'new', reason: transitionPending() ? tr("Wait for the mode change.") : '' })}
     <label class="search-label" for="session-search">${icon('search')}<span class="sr-only">${tr("Search conversations and side tasks")}</span><input class="search" id="session-search" type="search" data-draft="session-search" placeholder="${tr("Search chats and tasks")}" value="${esc(sessionSearch)}"></label>
     <div class="session-list" data-scroll-key="sidebar">${groups || `<p class="sidebar-empty">${query ? tr("No results") : tr("No conversations yet")}</p>`}</div>
@@ -132,6 +133,7 @@ function executionBlockReason() {
   return '';
 }
 function sessionSyncSummary(session) {
+  if (session?.textOnly) return '<span class="badge neutral" title="' + tr("No tools or workspace in this chat.") + '">' + tr("Text chat") + '</span>';
   if (!session) return '';
   const metadata = list(connection.guardian?.sessions).find(item => item.logical_session_id === session.logicalSessionID);
   const reason = enableSyncReason();
@@ -168,13 +170,59 @@ function conversationContext(session) {
 function conversationUpdates(session) {
   if (!session) return '';
   const operations = conversationOperations(session);
-  const pending = operations.filter(operationUnresolved).map(item => `<section class="notice warning" role="status"><p>${esc(tr(item.kind))} · ${esc(tr(item.status))}. ${item.status === 'cancel_requested' ? tr("Cancellation requested; waiting for terminal confirmation. Tools already run are not undone.") : tr("Check the original operation. Do not resend or recreate it.")}</p><div class="row-actions">${button(tr("Check status"), 'conversation.reconcile', { operationID: item.id })}${item.kind === 'submit' ? button(tr("Cancel this turn"), 'conversation.cancel', { sessionID: item.conversationID, operationID: item.id }) : ''}</div></section>`).join('');
+  const pending = operations.filter(operationUnresolved).map(item => {
+    const canceling = item.status === 'cancel_requested';
+    const active = ['pending', 'running'].includes(item.status);
+    const inProgress = item.kind === 'hatch' ? tr('Creating a branch…') :
+      item.kind === 'summaryAttach' ? tr('Returning the summary…') :
+      item.purpose === 'summary' ? tr('Writing a summary…') :
+      item.status === 'pending' ? tr('Sending…') : tr('Working on your reply…');
+    const status = active ? inProgress : canceling
+      ? tr('Waiting for cancellation. Any changes already made will remain.')
+      : tr('We haven’t received confirmation. Check the status before sending again.');
+    const check = active ? '' : button(tr('Check status'), 'conversation.reconcile', {operationID: item.id});
+    const cancel = item.kind === 'submit' && !canceling ? button(tr('Cancel this turn'), 'conversation.cancel',
+      {sessionID: item.conversationID, operationID: item.id}) : '';
+    return `<section class="notice${active ? ' in-progress' : ' warning'}" role="status"><p>${esc(status)}</p>${check || cancel ? `<div class="row-actions">${check}${cancel}</div>` : ''}</section>`;
+  }).join('');
   const failure = operations.at(-1)?.status === 'failed';
-  const failureNotice = failure ? `<div class="notice warning" role="status">${tr("The saved operation failed. No successful continuation anchor was created. Tools already run may still have effects.")}</div>` : '';
+  const failureNotice = failure ? `<div class="notice warning" role="status">${tr("This step didn’t finish. Check any changes before you try again.")}</div>` : '';
   const summaries = operations.filter(item => item.conversationID === session.id && item.kind === 'submit' && item.purpose === 'summary' && item.status === 'complete' && item.text);
   const summary = summaries.at(-1);
   const returned = summary && operations.some(item => item.kind === 'summaryAttach' && item.summaryOperationID === summary.id);
   return pending + failureNotice + (summary && !returned ? `<div class="notice"><p>${tr("A generated summary is saved. Nothing has been sent to the parent.")}</p>${uiButton(tr("Preview return summary"), 'previewSummary', [session.id, summary.id])}</div>` : '');
+}
+function queuePredecessor(session) {
+  if (!session || session.textOnly || session.repairTicketID || session.archived) return null;
+  return conversationOperations(session).find(item => item.kind === 'submit' && item.purpose === 'normal' &&
+    item.conversationID === session.id && ['pending', 'running'].includes(item.status))?.id;
+}
+function queuedPrompts(session) {
+  const items = list(session?.followUps?.items);
+  if (!items.length) return '';
+  const paused = !session.followUps.after;
+  const payload = item => ({sessionID: session.id, itemID: item.id});
+  const reason = executionBlockReason() || (!currentModel() ? tr("Choose an available model before sending.") :
+      conversationBusy(session) ? tr("Wait for the current work to finish.") : '');
+  const control = paused
+    ? button(tr("Resume queue"), 'queue.resume', payload(items[0]), { reason })
+    : button(tr("Pause"), 'queue.pause', payload(items[0]));
+  return `<section class="prompt-queue" aria-label="${tr("Queued messages")}">
+    <header><span role="status">${paused ? tr("Queue paused") : tr("After this reply")} · ${items.length}</span>${control}</header>
+    <ol data-scroll-key="queue:${esc(session.id)}">${items.map((item, index) => `<li>
+      <span class="queued-text" title="${esc(item.text)}">${index + 1}. ${esc(item.text)}</span>
+      ${uiButton(tr("Edit"),'editQueued',[item.id],'secondary',`aria-label="${tr("Edit queued message")} ${index+1}"`)}
+      ${button(tr("Remove"),'queue.remove',payload(item),{label:tr("Remove queued message") + ' ' + (index+1)})}
+    </li>`).join('')}</ol>
+    ${paused ? `<p class="caption">${esc(reason || tr("Check the model before resuming. Messages will send in order."))}</p>` : ''}
+  </section>`;
+}
+function editQueued(itemID) {
+  const session = active();
+  const item = list(session?.followUps?.items).find(entry => entry.id === itemID);
+  if (!item) return;
+  if (session.followUps.after && !send('queue.pause',{sessionID: session.id, itemID})) return;
+  openEditor('queue',tr("Edit queued message"),{title:item.text, sessionID:session.id},itemID);
 }
 function mainSendBlockReason(session = active()) {
   return executionBlockReason() ||
@@ -182,7 +230,10 @@ function mainSendBlockReason(session = active()) {
     (!currentModel() ? tr("Choose an available model before sending.") : '') ||
     (pendingMainSend ? tr("Sending…") : '') ||
     (session?.fork && !session.canonicalBinding ? tr("This legacy hatch contains display provenance only; execution is unavailable.") : '') ||
-    (conversationBusy(session) ? tr("Wait for the current work to finish.") : '');
+    (queuePredecessor(session)
+      ? list(session.followUps?.items).length >= 8 ? tr("Queue full. Remove a message to make room.") : ''
+      : session?.followUps?.items?.length ? tr("Resume or remove the paused messages first.")
+      : conversationBusy(session) ? tr("Wait for the current work to finish.") : '');
 }
 function modelSetup() {
   const providers = !state.providers.length || state.providers.every(item => item.paused);
@@ -212,7 +263,7 @@ function showTurn() {
 }
 function chat() {
   const session = active(), side = task(), blocked = executionBlockReason();
-  const sendBlocked = mainSendBlockReason(session);
+  const sendBlocked = mainSendBlockReason(session), queueing = queuePredecessor(session);
   const open = list(state.openSessionIDs).map(id => state.sessions.find(item => item.id === id && !item.archived)).filter(Boolean);
   if (session && !open.includes(session)) open.push(session);
   const tabs = open.map(item => `<div class="tab ${item === session ? 'active' : ''}"><button type="button" class="tab-label" title="${esc(conversationTitle(item))}" ${actionAttrs('session.select', { id: item.id })} ${item === session ? 'aria-current="page"' : ''}>${esc(conversationTitle(item))}</button>${button('×', 'session.closeTab', { id: item.id }, { className: 'tab-close', label: `${tr("Close tab")} · ${item.title || tr("Conversation")}` })}</div>`).join('');
@@ -230,19 +281,20 @@ function chat() {
         <div class="thread" data-scroll-key="thread:${esc(session?.id || 'new')}" data-follow="true">${conversationContext(session)}${empty ? emptyThread(session, blocked) : messages(session?.messages, session?.id)}${updates ? `<div class="turn-updates" tabindex="-1">${updates}</div>` : ''}</div>
         <div class="composer-wrap">
           ${hierarchyPopoverOpen ? hierarchyPreview() : ''}
-          ${composerNotice(session, blocked, sendBlocked)}
+          ${composerNotice(session, blocked, sendBlocked || (queueing && approvals ? tr("Review pending command") : ''))}
           ${workspaceChoice(session)}
+          ${queuedPrompts(session)}
           <div class="composer">
             ${draft}
             <label class="sr-only" for="prompt">${tr("Message Agrippa")}</label><textarea id="prompt" data-draft="prompt:${esc(session?.id || 'new')}" rows="2" placeholder="${tr("Message Agrippa")}"></textarea>
             <div class="composer-actions">
               ${uiButton(`<span>${esc(key ? key.slice(key.indexOf('/') + 1) : tr("Models"))}</span>${icon('down')}`, 'toggleHierarchyPreview', [], 'secondary model-toggle', `aria-expanded="${hierarchyPopoverOpen}" ${tip(model)}`)}
               ${uiButton(icon('settings') + tr("Agent"), 'openView', ['settings', 'agent'], 'secondary', tip(tr("Global agent settings")))}
-              ${uiButton(icon('branch') + tr("Side task"), 'startTask', [], 'secondary', taskBlock ? `disabled title="${esc(taskBlock)}"` : '')}
-              ${uiButton(tr("Send") + icon('up'), 'sendMain', [], 'primary send', sendBlocked ? `disabled title="${esc(sendBlocked)}"` : '')}
+              ${session?.textOnly ? '' : uiButton(icon('branch') + tr("Side task"), 'startTask', [], 'secondary', taskBlock ? `disabled title="${esc(taskBlock)}"` : '')}
+              ${uiButton((queueing ? tr("Queue") : tr("Send")) + icon('up'), 'sendMain', [], 'primary send', sendBlocked ? `disabled title="${esc(sendBlocked)}"` : '')}
             </div>
           </div>
-          <div class="composer-meta"><span>${tr("Enter to send · Shift+Enter for a new line")}</span></div>
+          <div class="composer-meta"><span>${queueing ? session.followUps && !session.followUps.after ? tr("Enter to queue · Paused until you resume") : tr("Enter to queue · Sends after a successful reply") : tr("Enter to send · Shift+Enter for a new line")}</span></div>
         </div>
       </section>${side ? sidePane(side) : ''}
     </div>
@@ -296,7 +348,7 @@ function runtimeStatusMarkup(id) {
   return `<details class="process-trace ${['error', 'waiting'].includes(phase) ? phase : ''}" data-detail-key="trace:${esc(id)}" ${status.active ? 'open' : ''}><summary>${esc(processLabel(phase))}${status.active ? ` <span class="process-elapsed" data-started="${esc(status.startedAt || status.updatedAt || '')}">${processElapsed(status.startedAt || status.updatedAt)}</span>` : ''}</summary><div class="trace-steps">${rows}</div></details>`;
 }
 function safetyApprovalCard(approval) {
-  return `<section tabindex="-1" class="command-approval ${approval.reviewerFailure ? 'review-failed' : ''}"><div class="section-heading"><strong>${approval.reviewerFailure ? tr("Review failed — approval required") : tr("Command approval required")}</strong></div><pre>${esc(approval.command)}</pre><p>${esc(approval.reason)}</p>${approval.reviewerFailure ? `<p><strong>${tr("Reviewer unavailable:")}</strong> ${esc(approval.reviewerFailure)}</p>` : ''}<details data-detail-key="approval:${esc(approval.id)}"><summary>${tr("Why does Guardian want this?")}</summary><p>${esc(approval.context || tr("No additional context."))}</p></details><div class="row-actions">${button(tr("Reject"), 'command.reject', { id: approval.id })}${button(tr("Approve command"), 'command.approve', { id: approval.id }, { className: 'primary' })}</div></section>`;
+  return `<section tabindex="-1" class="command-approval ${approval.reviewerFailure ? 'review-failed' : ''}"><div class="section-heading"><strong>${approval.reviewerFailure ? tr("Review failed — approval required") : tr("Command approval required")}</strong></div><pre>${esc(approval.command)}</pre><p>${esc(approval.reason)}</p>${approval.reviewerFailure ? `<p><strong>${tr("Reviewer unavailable:")}</strong> ${esc(approval.reviewerFailure)}</p>` : ''}<details data-detail-key="approval:${esc(approval.id)}"><summary>${tr("Why does Agrippa want this?")}</summary><p>${esc(approval.context || tr("No additional context."))}</p></details><div class="row-actions">${button(tr("Reject"), 'command.reject', { id: approval.id })}${button(tr("Approve command"), 'command.approve', { id: approval.id }, { className: 'primary' })}</div></section>`;
 }
 function copyReply(owner, index) {
   const items = owner === null ? active()?.fork?.inheritedMessages : owner === active()?.id ? active()?.messages : task()?.transcript?.filter(message => message.role !== 'system');
@@ -327,7 +379,7 @@ function toggleHierarchyPreview() {
   render();
   document.querySelector(hierarchyPopoverOpen ? '.hierarchy-popover button' : '.model-toggle')?.focus();
 }
-function startTask() { if (executionBlockReason() || !active() || active().fork) return; hierarchyPopoverOpen = false; sideTaskDraftOpen = true; render(); document.getElementById('side-task-title')?.focus(); }
+function startTask() { if (executionBlockReason() || !active() || active().fork || active().textOnly) return; hierarchyPopoverOpen = false; sideTaskDraftOpen = true; render(); document.getElementById('side-task-title')?.focus(); }
 function cancelTaskDraft() { sideTaskDraftOpen = false; render(); document.getElementById('prompt')?.focus(); }
 function createSideTask() {
   const field = document.getElementById('side-task-title'), title = field?.value.trim(), parent = active();
@@ -359,9 +411,12 @@ function sendMain() {
   const field = document.getElementById('prompt'), text = field?.value.trim(), session = active();
   if (!text) { field?.focus(); return; }
   if (mainSendBlockReason(session)) return;
-  pendingMainSend = { owner: connection.runtimeOwner, sessionID: session?.id, field, value: field.value,
+  const after = queuePredecessor(session), itemID = after ? operationID() : null;
+  pendingMainSend = { owner: connection.runtimeOwner, sessionID: session?.id, field, value: field.value, itemID,
     count: list(session?.messages).length, messageIDs: new Set(list(session?.messages).map(item => item.id).filter(Boolean)) };
-  if (!send('message.send', { text, sessionID: session?.id })) { pendingMainSend = null; render(); }
+  const posted = after ? send('message.queue', { text, sessionID:session.id, after, itemID }) :
+    send('message.send', { text, sessionID: session?.id });
+  if (!posted) { pendingMainSend = null; render(); }
 }
 function acknowledgeMainSend() {
   const pending = pendingMainSend;
@@ -371,7 +426,10 @@ function acknowledgeMainSend() {
   // A periodic push, old identical text or another conversation is not an ACK.
   // Native's published user row confirms admission, not model success. An
   // unknown/failed runtime intent still keeps its own fence.
-  const accepted = list(session?.messages).slice(pending.count).some(item => item.role === 'user' &&
+  const accepted = pending.itemID ?
+    list(session.followUps?.items).some(item => item.id === pending.itemID && item.text === pending.value.trim()) ||
+    list(state.conversationIntents).some(item => item.id === pending.itemID && item.conversationID === session.id) :
+    list(session?.messages).slice(pending.count).some(item => item.role === 'user' &&
     String(item.text).trim() === pending.value.trim() && (!item.id || !pending.messageIDs.has(item.id)));
   if (!accepted) return;
   // The user may already be writing a different draft, even in another tab.
@@ -472,6 +530,7 @@ function saveEditor() {
   const content = document.getElementById('editor-content')?.value.trim();
   if (kind === 'skill' && !content) return;
   const actions = {
+    queue: ['queue.edit', {sessionID:editor.values.sessionID,itemID:id,text:title}],
     session: ['session.rename', { id, title }], provider: ['provider.rename', { id, title }],
     memory: [id ? 'memory.update' : 'memory.add', id ? { id, text: title } : { text: title }],
     skill: ['skill.save', { ...(id ? { id } : {}), name: title, content }],
@@ -503,13 +562,40 @@ function continueHatched() {
 function previewSummary(sessionID, summaryOperationID) {
   const item = list(state.conversationIntents).find(item => item.id === summaryOperationID && item.conversationID === sessionID && item.purpose === 'summary' && item.status === 'complete');
   if (!item) return;
-  rememberFocus(); summaryPreview = { sessionID, summaryOperationID, operationID: operationID(), text: item.text };
+  const source = state.sessions.find(s => s.id === sessionID);
+  const parentID = source?.fork?.parentSessionID || source?.canonicalParentID;
+  const parent = state.sessions.find(s => s.id === parentID);
+  const messages = list(source?.messages);
+  const end = messages.findIndex(m => m.id === item.messageID);
+  const label = end < 0 ? '' : messages.slice(0, Math.max(0,end - 1)).reverse()
+    .find(m => m.role === 'user')?.text;
+  rememberFocus();
+  summaryPreview = {
+    sessionID, summaryOperationID, operationID: operationID(), text: item.text,
+    parentID, targetRevision: parent?.transcriptRevision,
+    sourceTitle: source ? conversationTitle(source) : tr("Unavailable"),
+    parentTitle: parent ? conversationTitle(parent) : tr("Unavailable"),
+    lastQuestion: label ? String(label).slice(0, 200) : ''
+  };
   render(); document.querySelector('[data-call="closeDialog"]')?.focus();
+}
+function summaryReturnBlock() {
+  const preview = summaryPreview;
+  if (!preview) return tr("Unavailable");
+  const source = state.sessions.find(s => s.id === preview.sessionID);
+  const parent = state.sessions.find(s => s.id === preview.parentID);
+  if (!source || !parent || parent.archived || (source.fork?.parentSessionID || source.canonicalParentID) !== preview.parentID)
+    return tr("Open the original conversation in this profile before returning the summary.");
+  if (parent.transcriptRevision !== preview.targetRevision)
+    return tr("The parent changed. Close this preview and review it again.");
+  if (conversationBusy(source) || conversationBusy(parent)) return tr("Wait for the current work to finish.");
+  return executionBlockReason();
 }
 function confirmSummaryReturn() {
   if (!summaryPreview) return;
-  const { sessionID, summaryOperationID, operationID } = summaryPreview;
-  send('conversation.summary.attach', { sessionID, summaryOperationID, operationID });
+  if (summaryReturnBlock()) return;
+  const { sessionID, summaryOperationID, operationID, parentID, targetRevision } = summaryPreview;
+  send('conversation.summary.attach', { sessionID, summaryOperationID, operationID, parentID, targetRevision });
 }
 function closeDialog() {
   hatchChoice = null; summaryPreview = null;
@@ -529,13 +615,22 @@ function menu() {
   }
   if (summaryPreview) {
     const pending = list(state.conversationIntents).find(item => item.id === summaryPreview.operationID);
-    return dialogMarkup(tr("Return summary to parent?"), `<p>${tr("Only this saved summary will be queued for the immediate parent's next turn. No automatic merge, prompt submission, or rewrite of past context.")}</p><pre class="summary-preview">${esc(summaryPreview.text)}</pre>${pending ? `<p role="status">${tr("Return operation:")} ${esc(tr(pending.status))}</p>` : ''}`, `${uiButton(tr("Cancel"), 'closeDialog')}${uiButton(tr("Confirm return to parent"), 'confirmSummaryReturn', [], 'primary', pending ? 'disabled' : '')}`);
+    const reason = pending ? '' : summaryReturnBlock();
+    return dialogMarkup(tr("Return summary to parent?"), `<dl class="summary-info">
+      <dt>${tr("From")}</dt><dd>${esc(summaryPreview.sourceTitle)}</dd>
+      <dt>${tr("Return to")}</dt><dd>${esc(summaryPreview.parentTitle)}</dd>
+      <dt>${tr("Includes")}</dt><dd>${tr("Saved summary only")} · ${Array.from(summaryPreview.text).length} ${tr("characters")}</dd>
+      ${summaryPreview.lastQuestion ? `<dt>${tr("Last question before summary")}</dt><dd>${esc(summaryPreview.lastQuestion)}</dd>` : ''}
+    </dl><p>${tr("Only this saved summary will be queued for the immediate parent's next turn. No automatic merge, prompt submission, or rewrite of past context.")}</p><pre class="summary-preview">${esc(summaryPreview.text)}</pre>${reason ? `<p class="disabled-reason" role="alert">${esc(reason)}</p>` : ''}${pending ? `<p role="status">${tr("Return operation:")} ${esc(tr(pending.status))}</p>` : ''}`, `${uiButton(tr("Cancel"), 'closeDialog')}${uiButton(tr("Confirm return to parent"), 'confirmSummaryReturn', [], 'primary', pending || reason ? 'disabled' : '')}`);
   }
   if (pendingDeleteSessionID) {
     const session = state.sessions.find(item => item.id === pendingDeleteSessionID);
-    return dialogMarkup(tr("Delete conversation?"), `<p>“${esc(session?.title || tr("This conversation"))}${tr("” and its side tasks will be permanently deleted. This cannot be undone.")}</p>`, `${uiButton(tr("Cancel"), 'cancelSessionDelete')}${uiButton(tr("Delete"), 'confirmSessionDelete', [], 'primary confirm-delete')}`, true);
+    return dialogMarkup(tr("Delete conversation?"), `<p>“${esc(session?.title || tr("This conversation"))}${tr("” and its side tasks will be permanently deleted. This cannot be undone.")}</p>${session?.followUps?.items.length ? `<p>${tr("Unsent messages will also be deleted.")}</p>` : ''}`, `${uiButton(tr("Cancel"), 'cancelSessionDelete')}${uiButton(tr("Delete"), 'confirmSessionDelete', [], 'primary confirm-delete')}`, true);
   }
   if (confirmProviderID) return dialogMarkup(tr("Delete provider?"), `<p>${tr("This removes the provider and its execution routes. You can add it again later.")}</p>`, `${uiButton(tr("Cancel"), 'closeDialog')}${uiButton(tr("Delete provider"), 'deleteProviderConfirmed', [], 'primary confirm-delete')}`, true);
+  if (editor?.kind === 'queue') return dialogMarkup(editor.title,
+    `<form id="editor-form" data-submit="editor"><label>${tr("Message")}<textarea id="editor-title" data-draft="editor-title" rows="6" required>${esc(editor.values.title)}</textarea></label></form><p class="caption">${tr("Review and resume the queue after editing.")}</p>`,
+    `${uiButton(tr("Cancel"),'closeDialog')}<button type="submit" form="editor-form" class="primary">${tr("Save")}</button>`);
   if (editor) return dialogMarkup(editor.title, `<form id="editor-form" data-submit="editor"><label>${editor.kind === 'memory' ? tr("Memory") : tr("Name")}<input id="editor-title" data-draft="editor-title" value="${esc(editor.values.title)}" required></label>${editor.kind === 'skill' ? `<label>${tr("Instructions")}<textarea id="editor-content" data-draft="editor-content" rows="7" required>${esc(editor.values.content)}</textarea></label>` : ''}</form>`, `${uiButton(tr("Cancel"), 'closeDialog')}<button type="submit" form="editor-form" class="primary">${tr("Save")}</button>`);
   const session = state.sessions.find(item => item.id === openMenu);
   if (!session) return '';
@@ -703,8 +798,8 @@ function dropHierarchy(event, index) {
 }
 
 const uiHandlers = {
-  locateMessage, copyReply, showTurn, chooseContinuation, continueHere, continueHatched, previewSummary, confirmSummaryReturn,
-  openView, toggleSidebar, requestMode, submitAgrippa, showProviderForm, showProviderCredentials, createCodexProvider, authorizeCredentialVault,
+  locateMessage, copyReply, editQueued, showTurn, chooseContinuation, continueHere, continueHatched, previewSummary, confirmSummaryReturn,
+  openView, toggleSidebar, requestMode, showProviderForm, showProviderCredentials, createCodexProvider, authorizeCredentialVault,
   copyProviderCode, copySetupCommand, compareProviderModels, renameProvider, confirmDeleteProvider,
   toggleHierarchyPreview, startTask, cancelTaskDraft, createSideTask, sendMain, sendTask,
   openSessionMenu, sessionMenuAction, duplicateSession, deleteSession, cancelSessionDelete,
@@ -747,7 +842,7 @@ document.addEventListener('submit', event => {
   const kind = event.target.dataset.submit;
   if (!kind) return;
   event.preventDefault();
-  ({ agrippa: () => submitAgrippa(false), endpoint: submitEndpoint, 'provider-credentials': submitProviderCredentials, editor: saveEditor })[kind]?.();
+  ({ agrippa: () => submitAgrippa(), endpoint: submitEndpoint, 'provider-credentials': submitProviderCredentials, editor: saveEditor })[kind]?.();
 });
 document.addEventListener('change', event => {
   const node = event.target;

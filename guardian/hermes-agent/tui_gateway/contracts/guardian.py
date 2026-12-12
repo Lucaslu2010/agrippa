@@ -1,4 +1,4 @@
-"""Guardian-only account sync RPCs. No provider credentials cross this surface."""
+"""Agrippa account sync RPCs. No provider credentials cross this surface."""
 from typing import Literal
 
 from pydantic import Field
@@ -45,6 +45,27 @@ class GuardianSessionResult(Result):
 class GuardianTakeoverParams(Params):
     logical_session_id: str
     cwd: str
+    expected_revision: str | None = None
+
+
+class RecoveryPreviewParams(Params):
+    logical_session_id: str = Field(min_length=1, max_length=128)
+    expected_revision: str = Field(min_length=64, max_length=64)
+
+
+class RecoveryPreviewResult(Result):
+    logical_session_id: str
+    revision: str
+    file_count: int
+    directory_count: int
+    total_bytes: int
+    excluded_count: int
+    file_names: list[str]
+    message_count: int
+    segment_count: int
+    is_branch: bool
+    blockers: list[str]
+    requires_extensions: bool
 
 
 class GuardianSessionsResult(Result):
@@ -120,6 +141,7 @@ method('guardian.configure', params=GuardianConfigureParams, result=GuardianConf
 method('guardian.disconnect', params=GuardianEmptyParams, result=GuardianDisconnectResult)
 method('guardian.session.create', params=GuardianCreateParams, result=GuardianSessionResult)
 method('guardian.sessions', params=GuardianEmptyParams, result=GuardianSessionsResult)
+method('agrippa.recovery.preview', params=RecoveryPreviewParams, result=RecoveryPreviewResult)
 method('guardian.takeover', params=GuardianTakeoverParams, result=GuardianSessionResult)
 method('guardian.status', params=GuardianEmptyParams, result=GuardianStatusResult)
 method('guardian.extensions.rescan', params=GuardianRescanParams, result=GuardianRescanResult)

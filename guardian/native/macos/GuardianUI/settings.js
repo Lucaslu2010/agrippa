@@ -53,19 +53,30 @@ function connectionSettings() {
     ${isConnectedMode() ? agrippaPanel() : `<div class="empty-row">${tr("Saved sign-in is not used in Local only. Devices, recovery and extension sync remain unavailable until you choose Connected.")}</div>`}</section>
     ${isConnectedMode() ? guardianSyncPanel() : ''}`;
 }
+function pairedChatSettings() {
+  if (!connection.agrippa?.account?.id) return '';
+  const enabled = connection.pairedChat;
+  return '<div class="paired-chat"><div><h3>' + tr("Web and mobile chat") + '</h3><p class="caption">' +
+    (enabled ? tr("Sharing is on. Paste the code in Chat on the website or in the mobile app. Sharing ends after 8 hours or on disconnect.")
+      : tr("Read conversations and chat from another screen. This Mac stays in control of its tools and files.")) +
+    '</p></div><div class="row-actions">' +
+    button(enabled ? tr("Show pairing code") : tr("Pair a device"), 'companion.pair', {}, { reason: transportReason() }) +
+    (enabled ? button(tr("Stop sharing"), 'companion.stop', {}, { className: 'secondary danger' }) : '') +
+    '</div></div>';
+}
 function agrippaPanel() {
   const account = connection.agrippa || {}, status = connectionStatus();
   const authBusy = workBusyReason() || (pendingOperation?.action.startsWith('agrippa.') ? tr("Waiting for native confirmation.") : '') || (account.status === 'connecting' ? tr("Wait for the connection attempt to finish.") : '');
   const loginBusy = credentialVaultReason() || authBusy;
-  const login = account.account?.id ? `<div class="account-line"><div><strong>${esc(account.account.username || tr("Signed-in account"))}</strong><div class="caption">${esc(account.server || 'Agrippa')} · ${esc(status.label)}</div></div>${button(tr("Sign out"), 'agrippa.logout', {}, { className: 'secondary danger', reason: authBusy })}</div>` :
+  const login = account.account?.id ? `<div class="account-line"><div><strong>${esc(account.account.username || tr("Signed-in account"))}</strong><div class="caption">${esc(account.server || 'Agrippa')} · ${esc(status.label)}</div></div><div class="row-actions"><a class="account-link" href="https://agrippa.wh1spered.com/#account">${tr("Manage account")} ↗</a>${button(tr("Sign out"), 'agrippa.logout', {}, { className: 'secondary danger', reason: authBusy })}</div></div>` :
     `<form id="agrippa-form" data-submit="agrippa" class="form-panel">
       <h3>${tr("Sign in to Agrippa")}</h3><p class="caption">${tr("Only devices in your account are visible. Your model-provider account does not sign you in here.")}</p>
       <div class="formgrid">
         <label>${tr("Username")}<input id="agrippa-username" data-draft="agrippa-username" autocomplete="username" minlength="3" maxlength="32" required></label>
-        <label>${tr("Password")}<input id="agrippa-password" data-secret="agrippa" type="password" autocomplete="current-password" minlength="12" maxlength="128" required></label>
+        <label>${tr("Password")}<input id="agrippa-password" data-secret="agrippa" type="password" autocomplete="current-password" maxlength="128" required></label>
       </div>
-      <p class="caption">${tr("Password: 12–128 characters. It is cleared from this form on submit or when you leave this page.")}</p>
-      <div class="row-actions"><button class="primary" type="submit" ${loginBusy ? `disabled title="${esc(loginBusy)}"` : ''}>${tr("Sign in")}</button>${uiButton(tr("Create account"), 'submitAgrippa', [true], 'secondary', loginBusy ? `disabled title="${esc(loginBusy)}"` : '')}</div>
+      <p class="caption">${tr("Use your Agrippa password. New accounts are created on the website.")}</p>
+      <div class="row-actions"><button class="primary" type="submit" ${loginBusy ? `disabled title="${esc(loginBusy)}"` : ''}>${tr("Sign in")}</button><a class="account-link" href="https://agrippa.wh1spered.com/#register">${tr("Register on the website")} ↗</a></div>
     </form>`;
   const devices = list(account.devices).map(device => `<div class="device-row">
     <div><strong>${esc(device.name || tr("Unnamed device"))}</strong>${device.id === account.device_id ? ` <span class="badge">${tr("This device")}</span>` : ''}<div class="caption">${esc(device.platform || tr("Platform unknown"))} · ${device.online === true ? tr("Online") : device.online === false ? tr("Offline") : tr("Status unknown")}</div><details><summary>${tr("Device identifier")}</summary><code>${esc(device.id)}</code></details></div>
@@ -75,10 +86,11 @@ function agrippaPanel() {
   // Connectivity results are summarized, never dumped as arbitrary transport JSON.
   const test = result ? `<div class="notice ${result.error ? 'error' : 'neutral'}" role="status"><strong>${tr("Connection test")}</strong><p>${result.pending ? tr("Trying a direct path, with encrypted relay fallback.") : result.error ? esc(result.error) : tr("A test response was received. This does not enroll any workspace in sync.")}</p></div>` : '';
   return `${login}${account.error ? `<p class="notice error" role="alert">${esc(account.error)}</p>` : ''}
+    ${pairedChatSettings()}
     <div class="row-actions">${button(tr("Retry connection"), 'agrippa.restore', {}, { reason: authBusy })}${button(tr("Refresh devices"), 'agrippa.devices', {}, { reason: transportReason() })}</div>
     ${account.account?.id ? `<h3>${tr("Your devices")}</h3><p class="caption">${tr("Direct connections are preferred; encrypted central relay is the fallback.")}</p>${devices || `<p class="empty-row">${isOnline() ? tr("No device entries in the latest response. Refresh devices to check again.") : tr("Device status is unavailable while the account is offline.")}</p>`}` : ''}${test}`;
 }
-function submitAgrippa(register = false) {
+function submitAgrippa() {
   const form = document.getElementById('agrippa-form');
   if (form?.reportValidity && !form.reportValidity()) return;
   const username = document.getElementById('agrippa-username')?.value.trim();
@@ -86,7 +98,7 @@ function submitAgrippa(register = false) {
   if (!username || !field?.value) return;
   const password = field.value;
   field.value = '';
-  send(register ? 'agrippa.register' : 'agrippa.login', { username, password });
+  send('agrippa.login', { username, password });
 }
 function extensionPanel() {
   const metadata = isConnectedMode() ? connection.guardian?.extensions || {} : {};
@@ -107,7 +119,7 @@ function guardianSyncPanel() {
   const guardian = connection.guardian || {}, account = connection.agrippa || {};
   const sessions = list(guardian.sessions).map(session => {
     const reason = takeoverReason(session);
-    return `<article class="resource-row"><div><h3>${esc(session.title || tr("Untitled session"))}</h3><p class="caption">${esc(tr(session.status) || tr("Status unknown"))} · ${tr("owner")} ${esc(session.owner_device || 'unknown')} · ${tr("last committed revision")} ${esc(session.revision ?? 'none')}</p><p class="caption">${tr("Restore to a new folder from the last committed revision only. Pending edits and live processes do not transfer.")}</p>${reason ? `<p class="disabled-reason">${esc(reason)}</p>` : ''}</div>${button(tr("Restore to new folder"), 'guardian.takeover', { logical_session_id: session.logical_session_id }, { reason })}</article>`;
+    return `<article class="resource-row"><div><h3>${esc(session.title || tr("Untitled session"))}</h3><p class="caption">${esc(tr(session.status) || tr("Status unknown"))} · ${tr("owner")} ${esc(session.owner_device || 'unknown')} · ${tr("last committed revision")} ${esc(session.revision ?? 'none')}</p><p class="caption">${tr("Restore to a new folder from the last committed revision only. Pending edits and live processes do not transfer.")}</p>${reason ? `<p class="disabled-reason">${esc(reason)}</p>` : ''}</div>${button(tr("Preview and restore…"), 'guardian.takeover', { logical_session_id: session.logical_session_id }, { reason })}</article>`;
   }).join('');
   const tickets = list(guardian.issues).map(issue => {
     const reason = repairReason(issue);
@@ -117,6 +129,7 @@ function guardianSyncPanel() {
   return `<section class="settings-section"><div class="section-heading"><h2>${tr("Cross-device workspaces")}</h2><span class="badge">${esc(tr(guardian.status) || tr("Sync status unknown"))}</span></div>
     <p>${tr("Only conversations you explicitly enroll are synchronized. New devices need recovery key approval from a trusted device.")}</p>
     <div class="row-actions">${button(tr("Refresh sync"), 'guardian.refresh', {}, { reason: transportReason() })}${button(tr("Enable sync notifications"), 'guardian.notifications', {}, { reason: transportReason() })}</div>
+    ${connection.recoveryPhase ? `<p role="status" class="notice">${connection.recoveryPhase === "checking" ? tr("Checking the snapshot and local requirements…") : tr("Restoring the verified snapshot…")}</p>` : ''}
     <h3>${tr("Account sessions")}</h3>${sessions || `<p class="empty-row">${tr("No account session metadata is available. Refresh sync when online; an empty response is not proof that all sessions are synchronized.")}</p>`}
     <h3>${tr("Issue center")}</h3>${tickets || `<p class="empty-row">${tr("No issue entries in the latest response. Extension health is shown separately; missing metadata does not mean a successful scan.")}</p>`}
     ${grants ? `<h3>${tr("Recovery key approval")}</h3>${grants}` : ''}</section>${extensionPanel()}`;
@@ -129,7 +142,7 @@ function providers() {
     <p class="scope-note">${tr("Local and remote model APIs can both be used in Local only. Endpoint requests are made by the native runtime, not by this page.")}</p>
     ${credentialVaultStatus() === 'ready' ? credentialMigrationCopy() : ''}
     ${providerFormView()}
-    <section class="settings-section"><div class="section-heading"><h2>${tr("Provider subscriptions")}</h2></div><p class="caption">${tr("Provider-owned sign-in flows. Guardian does not read existing CLI credentials.")}</p><div class="row-actions">${uiButton(tr("Add Codex subscription"), 'showProviderForm', ['codex'], 'primary')}${uiButton(tr("Claude setup-token"), 'showProviderForm', ['claude'])}</div>${accounts.map(providerCard).join('') || `<p class="empty-row">${tr("No provider subscriptions configured.")}</p>`}</section>
+    <section class="settings-section"><div class="section-heading"><h2>${tr("Provider subscriptions")}</h2></div><p class="caption">${tr("Provider-owned sign-in flows. Agrippa does not read existing CLI credentials.")}</p><div class="row-actions">${uiButton(tr("Add Codex subscription"), 'showProviderForm', ['codex'], 'primary')}${uiButton(tr("Claude setup-token"), 'showProviderForm', ['claude'])}</div>${accounts.map(providerCard).join('') || `<p class="empty-row">${tr("No provider subscriptions configured.")}</p>`}</section>
     <section class="settings-section"><div class="section-heading"><h2>${tr("API endpoints")}</h2>${uiButton(tr("Add endpoint"), 'showProviderForm', ['endpoint'], 'primary')}</div><p class="caption">${tr("A named URL, API adapter and optional key. Local servers can use a loopback URL.")}</p>${endpoints.map(providerCard).join('') || `<p class="empty-row">${tr("No endpoints configured. Add a local runtime or a remote API.")}</p>`}</section>`;
 }
 function modelRefreshStatus(provider) { return connection.modelRefresh?.[provider.id] || {}; }
@@ -154,8 +167,8 @@ function providerFormView() {
     const reason = credentialVaultReason();
     return `<form id="provider-credentials-form" data-submit="provider-credentials" class="form-panel"><h2>${tr("Update API key ·")} ${esc(provider.title)}</h2><p class="caption">${tr("Update this existing provider without replacing its models or either routing hierarchy.")}</p><label>${tr("New API key")}<input id="provider-credential-key" data-secret="provider" type="password" autocomplete="off" required></label><p class="caption">${tr("The key is sent only to native encrypted credential storage and immediately cleared from this form. Leaving the form clears it too.")}</p>${reason ? `<p class="disabled-reason">${esc(reason)}</p>` : ''}<div class="row-actions"><button type="submit" class="primary" ${reason ? `disabled title="${esc(reason)}"` : ''}>${tr("Save API key")}</button>${uiButton(tr("Cancel"), 'showProviderForm', [null])}</div></form>`;
   }
-  if (providerForm === 'codex') return `<section class="form-panel"><h2>${tr("ChatGPT or Codex subscription")}</h2><p>${tr("Start a fresh device-code sign-in. Guardian never reads your Codex CLI credentials.")}</p><div class="row-actions">${uiButton(tr("Continue with OpenAI"), 'createCodexProvider', [], 'primary', credentialVaultReason() ? `disabled title="${esc(credentialVaultReason())}"` : '')}${uiButton(tr("Cancel"), 'showProviderForm', [null])}</div></section>`;
-  if (providerForm === 'claude') return `<section class="form-panel"><h2>${tr("Claude subscription setup")}</h2><p>${tr("Complete")} <code>claude setup-token</code> ${tr("in your own Terminal, then add the appropriate endpoint and token using the API form. Guardian does not run this command or read existing credentials.")}</p><div class="row-actions">${uiButton(tr("Copy setup command"), 'copySetupCommand')}${uiButton(tr("Add endpoint"), 'showProviderForm', ['endpoint'], 'primary')}${uiButton(tr("Close"), 'showProviderForm', [null])}</div></section>`;
+  if (providerForm === 'codex') return `<section class="form-panel"><h2>${tr("ChatGPT or Codex subscription")}</h2><p>${tr("Start a fresh device-code sign-in. Agrippa never reads your Codex CLI credentials.")}</p><div class="row-actions">${uiButton(tr("Continue with OpenAI"), 'createCodexProvider', [], 'primary', credentialVaultReason() ? `disabled title="${esc(credentialVaultReason())}"` : '')}${uiButton(tr("Cancel"), 'showProviderForm', [null])}</div></section>`;
+  if (providerForm === 'claude') return `<section class="form-panel"><h2>${tr("Claude subscription setup")}</h2><p>${tr("Complete")} <code>claude setup-token</code> ${tr("in your own Terminal, then add the appropriate endpoint and token using the API form. Agrippa does not run this command or read existing credentials.")}</p><div class="row-actions">${uiButton(tr("Copy setup command"), 'copySetupCommand')}${uiButton(tr("Add endpoint"), 'showProviderForm', ['endpoint'], 'primary')}${uiButton(tr("Close"), 'showProviderForm', [null])}</div></section>`;
   return `<form id="provider-form" data-submit="endpoint" class="form-panel"><h2>${tr("Add API endpoint")}</h2><div class="formgrid">
     <label>${tr("Provider name")}<input id="provider-name" data-draft="provider-name" placeholder="${tr("Local runtime or API provider")}" required></label>
     <label>${tr("Endpoint URL")}<input id="provider-endpoint" data-draft="provider-endpoint" type="url" placeholder="http://127.0.0.1:1234/v1" required></label>
@@ -343,7 +356,7 @@ function modelComparisonPanel(provider) {
     differences = `<div class="scope-note"><h3>${tr("Response set differences")}</h3>${difference(tr("Only in baseline response"), [...baseline].filter(model => !candidate.has(model)))}${difference(tr("Only in candidate response"), [...candidate].filter(model => !baseline.has(model)))}</div>`;
   }
   return `<details class="settings-section" data-detail-key="model-comparison:${esc(provider.id)}"><summary>${tr("Diagnostic comparison ·")} ${esc(provider.title || provider.id)}</summary>
-    <p class="caption">${tr("Two independent model-list requests use the same saved Guardian provider account only: baseline client version 0.0.0 and the specific diagnostic client version below. The latest official stable version fills this field automatically until you edit or clear it. A retained diagnostic value is not a newly verified latest version while an update is pending or unavailable. You can enter an explicit version from the client's version info for this diagnostic only. Guardian does not read CLI credentials or compare different accounts.")}</p>
+    <p class="caption">${tr("Two independent model-list requests use the same saved Agrippa provider account only: baseline client version 0.0.0 and the specific diagnostic client version below. The latest official stable version fills this field automatically until you edit or clear it. A retained diagnostic value is not a newly verified latest version while an update is pending or unavailable. You can enter an explicit version from the client's version info for this diagnostic only. Agrippa does not read CLI credentials or compare different accounts.")}</p>
     <p class="caption">${tr("Diagnostic only: model IDs and response differences are not execution proof. This does not change the provider catalog, execution hierarchy or approval reviewer hierarchy.")}</p>
     <div class="row-actions"><label for="${esc(fieldID)}">${tr("Specific client version")}<input id="${esc(fieldID)}" data-draft="${esc(fieldID)}" data-input="model-comparison-version" data-version-managed="auto" type="text" maxlength="11" placeholder="major.minor.patch" autocomplete="off" ${pending ? 'disabled' : ''}></label>${uiButton(esc(`${tr("Compare model responses")} · ${provider.title || provider.id}`), 'compareProviderModels', [provider.id], 'secondary', pending ? `disabled title="${tr('Wait for this diagnostic comparison to finish.')}"` : '')}</div>
     <p class="caption">${tr("Use numeric major.minor.patch, up to 3 digits per part; 0.0.0 is reserved for the baseline.")}</p>
@@ -367,7 +380,7 @@ function models() {
     <section class="pane"><div class="pane-head"><div class="section-heading"><h2>${tr("Available models")}</h2>${button(refreshing ? tr("Refreshing…") : tr("Refresh models"), 'models.refresh', {}, { reason: refreshReason })}</div>
     <div role="status" aria-live="polite">${refreshResults}</div></div>${catalogPicker()}</section></div>
     ${state.providers.length ? uiButton(tr("Manage providers"), 'openView', ['settings', 'providers']) : ''}
-    <section class="settings-section"><div class="section-heading"><h2>${tr("Smart Approval")}</h2>${button(state.preferences.autoMode ? tr("Turn off") : tr("Turn on"), 'preference.update', { autoMode: !state.preferences.autoMode })}</div><p>${state.preferences.autoMode ? reviewers.length ? tr("Automatic review is enabled. Unavailable reviewers fall through in this order; if review cannot complete, Guardian asks you.") : tr("Automatic review is waiting for a reviewer route. Commands still require your decision.") : tr("Automatic review is off. Commands requiring approval show Approve and Reject controls.")}</p>
+    <section class="settings-section"><div class="section-heading"><h2>${tr("Smart Approval")}</h2>${button(state.preferences.autoMode ? tr("Turn off") : tr("Turn on"), 'preference.update', { autoMode: !state.preferences.autoMode })}</div><p>${state.preferences.autoMode ? reviewers.length ? tr("Automatic review is enabled. Unavailable reviewers fall through in this order; if review cannot complete, Agrippa asks you.") : tr("Automatic review is waiting for a reviewer route. Commands still require your decision.") : tr("Automatic review is off. Commands requiring approval show Approve and Reject controls.")}</p>
     <h3>${tr("Approval reviewer hierarchy")}</h3><p class="caption">${tr("Separate from execution-model priority. A BLOCK stops the command; a missing or unavailable reviewer never means approval.")}</p>${routeRows(reviewers, true) || `<p class="empty-row">${tr("No reviewer route selected.")}</p>`}
     <label>${tr("Add a reviewer model")}<select id="reviewer-model" data-change="reviewer" ${routeBusyReason() || !available.length ? 'disabled' : ''}><option value="">${tr("Choose a discovered model…")}</option>${available.map(model => `<option value="${esc(model.key)}">${esc(model.label)}</option>`).join('')}</select></label></section>
     ${codexVersionPanel()}${diagnostics.map(modelComparisonPanel).join('')}`;
@@ -398,7 +411,7 @@ function appearance() {
     <label class="pref"><span><strong>${tr("Reduced motion")}</strong><span class="caption">${tr("System reduced-motion preferences are always respected.")}</span></span><input id="reduced-motion" type="checkbox" data-preference="reducedMotion" ${preferences.reducedMotion ? 'checked' : ''}></label>
     <label class="pref"><span><strong>${tr("Notifications")}</strong><span class="caption">${tr("Task completion, failure and fallback notifications.")}</span></span><input id="notifications" type="checkbox" data-preference="notifications" ${preferences.notifications !== false ? 'checked' : ''}></label>
     <label class="pref"><span><strong>${tr("Language preference")}</strong><span class="caption">${tr("Choose the interface language.")}</span></span><select id="language" data-preference="language">${['System', 'English', 'Chinese'].map(value => option(value, value === 'Chinese' ? '简体中文' : value === 'System' ? tr('Follow system') : value, preferences.language || 'System')).join('')}</select></label>
-    </div><section class="settings-section"><h2>${tr("Application")}</h2>${button(tr("Quit Guardian"), 'app.quit', {}, { className: 'secondary danger' })}</section>`;
+    </div><section class="settings-section"><h2>${tr("Application")}</h2>${button(tr("Quit Agrippa"), 'app.quit', {}, { className: 'secondary danger' })}</section>`;
 }
 function applyAppearance() {
   const preferences = state.preferences || {};

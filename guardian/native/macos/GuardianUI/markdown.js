@@ -1,6 +1,6 @@
 'use strict';
 
-// Guardian's local, intentionally small Markdown renderer. Model HTML is never
+// Agrippa's local, intentionally small Markdown renderer. Model HTML is never
 // trusted. Media is represented as a link, not a remote image or embedded frame.
 function guardianSafeHref(raw) {
   try {

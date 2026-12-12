@@ -8,6 +8,7 @@ import Foundation
         var store = DesktopStore.defaultValue
         var durable: DesktopStore?
         var writes = 0, failSave = false, starts = 0, finishes = 0
+        var route: String? = "primary"
         var profile = "local", errors: [String] = [], busyIDs = Set<String>()
         var requests: [(String, [String: Any], ([String: Any]) -> Void)] = []
         var bindings: [(String, String)] = []
@@ -19,7 +20,7 @@ import Foundation
             }, owner: { self.profile }, allowed: { _ in true },
             call: { self.requests.append(($0, $1, $2)) }, bind: { self.bindings.append(($0, $1)) },
             busy: { self.busyIDs.contains($0) }, stateChanged: {}, error: { self.errors.append($0 + ": " + $1) },
-            turnStarted: { _ in self.starts += 1 }, turnFinished: { _ in self.finishes += 1 })
+            turnStarted: { _ in self.starts += 1 }, turnFinished: { _ in self.finishes += 1 }, queueContext: { self.route })
         init() {
             var message = ChatMessage(id: "reply", role: "assistant", text: "Canonical completed reply")
             message.canonicalAnchor = CanonicalAnchor(conversationID: "main", operationID: "original", anchorID: "canonical-anchor")
@@ -171,8 +172,63 @@ import Foundation
         restart.conversationIntents.removeAll()
         print("PASS restart unknown/not-found fence, no automatic resubmit and receipt/profile attribution")
     }
+    static func queueTurns() throws {
+        let f = Fixture()
+        f.manager.submit("main", text: "first")
+        f.openReply("main")
+        let first = f.store.conversationIntents.last!.id
+        let next = UUID().uuidString, third = UUID().uuidString
+        f.manager.enqueue("main", predecessor: first, itemID: next, text: "second")
+        f.manager.enqueue("main", predecessor: first, itemID: third, text: "third")
+        f.manager.enqueue("main", predecessor: first, itemID: next, text: "second")
+        require(f.store.sessions[0].followUps?.items.count == 2 && f.requests.count == 2, "Queue was sent early or admitted duplicates")
+        require(!f.store.sessions[0].markdownExport(chinese: false).contains("second"), "Unsent queue leaked to export")
+        f.manager.changeQueue("main", action: "queue.edit", itemID: next, text: "revised")
+        let raw = try JSONEncoder().encode(f.durable!)
+        let loaded = try DesktopStore.loading(raw).value
+        require(loaded.sessions[0].followUps?.after == nil && loaded.sessions[0].followUps?.items.first?.text == "revised",
+                "Restart failed to pause and preserve unsent prompts")
+        let old = f.requests.last!
+        f.manager.completed(["operation_id": first, "purpose": "normal", "conversation_id": "main", "anchor_id": "good"], text: "ready")
+        require(f.requests.last!.0 == "agrippa.conversation.open" && f.store.conversationIntents.last?.id == next, "Missing follow-up or unstable id")
+        require(f.durable?.sessions[0].followUps?.after == next && f.durable?.sessions[0].followUps?.items.first?.id == third,
+                "Follow-up not consumed atomically")
+        f.result(old, status: "running")
+        f.openReply("main")
+        require(f.requests.last!.1["text"] as? String == "revised", "Edited follow-up not dispatched")
+        f.result(f.requests.last!,status: "failed")
+        require(f.store.sessions[0].followUps?.after == nil && f.starts == 2, "Failure did not pause")
+        f.manager.changeQueue("main",action: "queue.resume", itemID: third)
+        f.manager.changeQueue("main",action: "queue.resume", itemID: third)
+        require(f.starts == 3 && f.store.sessions[0].followUps == nil, "Duplicate resume or queue lost")
+        print("PASS FIFO, atomic consumption, edit, retry, restart and failure holds")
+    }
+    static func queueHolds() {
+        for reason in ["cancel", "missingReceipt", "route", "unknown", "pause", "remove", "write"] {
+            let f = Fixture(), queued = UUID().uuidString
+            f.manager.submit("main", text: "first")
+            f.openReply("main")
+            let op = f.store.conversationIntents.last!.id
+            f.manager.enqueue("main", predecessor: op, itemID: queued, text: "hold me")
+            var receipt = ["operation_id": op, "purpose": "normal", "conversation_id": "main", "anchor_id": "good"]
+            switch reason {
+            case "cancel": f.manager.cancel("main", operationID: op)
+            case "missingReceipt": receipt["anchor_id"] = nil
+            case "route": f.route = "different"
+            case "unknown": f.manager.unknownTurn("main")
+            case "pause", "remove": f.manager.changeQueue("main", action: "queue." + reason, itemID: queued)
+            default: f.failSave = true
+            }
+            f.manager.completed(receipt, text: "finished")
+            require(f.starts == 1, "Unexpected queue dispatch after " + reason)
+            if reason == "remove" { require(f.store.sessions[0].followUps == nil, "Remove did not stick") }
+            else { require(f.durable?.sessions[0].followUps?.items.first?.id == queued, "Pending text lost after " + reason) }
+        }
+        print("PASS no replay after cancel, uncertain result, route change, pause, removal or failed write")
+    }
     static func main() throws {
         try hatchAndReconcile(); guardsAndFence(); try submitCompletionAndCancel(); summaryAndSync(); try restartUnknownAndAttribution()
-        print("Managed conversation coordinator: 5 groups passed")
+        try queueTurns(); queueHolds()
+        print("Managed conversation coordinator: 7 groups passed")
     }
 }

@@ -53,7 +53,7 @@ def main():
     try:
         code, headers, auth = call('/v1/auth/register', 'POST',
                                   {'username': username, 'password': password}, server)
-        assert code == 200, 'Disposable registration failed'
+        assert code == 200 and 'token' not in auth, 'Disposable registration failed'
         registry.write_text(json.dumps({'created_accounts': [
             {'username': username, 'account_id': auth['account']['id']}]}))
         cookie = headers.get('Set-Cookie', '')

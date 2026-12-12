@@ -78,3 +78,18 @@ method('agrippa.conversation.submit', params=SubmitParams, result=OperationResul
 method('agrippa.conversation.cancel', params=CancelParams, result=OperationResult)
 method('agrippa.conversation.summary.attach', params=SummaryAttachParams, result=OperationResult)
 method('agrippa.conversation.sync', params=SyncParams, result=GuardianSessionResult)
+
+class TextMessage(Params):
+    role: Literal['user', 'assistant']
+    content: str = Field(min_length=1, max_length=131072)
+
+
+class TextTurn(Params):
+    messages: list[TextMessage] = Field(min_length=1, max_length=41)
+
+
+class TextReply(Result):
+    text: str = Field(min_length=1, max_length=131072)
+
+
+method('agrippa.conversation.chat', params=TextTurn, result=TextReply)

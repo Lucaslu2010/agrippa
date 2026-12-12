@@ -67,7 +67,7 @@ struct AgrippaRuntimeContract {
 }
 
 /// Thin native client for Agrippa's private host and the retained core RPC wire.
-/// Guardian owns no tool loop here: the vendored core owns turns, tools,
+/// Agrippa owns no tool loop here: the vendored core owns turns, tools,
 /// approvals, and fallback behavior. This class only starts the local runtime,
 /// verifies its API contract, performs JSON-RPC, and exposes native callbacks.
 final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
@@ -87,7 +87,7 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
     /// output deltas. They are product-visible process summaries, not logs.
     var onStatus: ((String, String, String) -> Void)?
     /// The harness includes full, already-redacted tool arguments in lifecycle
-    /// events. Guardian uses them only for the session-local activity display
+    /// events. Agrippa uses them only for the session-local activity display
     /// (for example, the exact command currently running).
     var onTool: ((String, String, String, [String: Any]) -> Void)?
     var onApproval: ((Approval) -> Void)?
@@ -178,8 +178,8 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
         let waiters = configurationWaiters; configurationWaiters.removeAll()
         for waiter in waiters { waiter(false) }
         let callbacks = pending.values; pending.removeAll()
-        for callback in callbacks { callback(["error": "Guardian runtime identity changed."]) }
-        failAll("Guardian runtime identity changed.")
+        for callback in callbacks { callback(["error": "Agrippa runtime identity changed."]) }
+        failAll("Agrippa runtime identity changed.")
         task?.cancel(with: .goingAway, reason: nil); task = nil
         if let process, process.isRunning { process.terminate() }
         process = nil; port = nil; runtimeConfiguration = nil; session?.invalidateAndCancel(); session = nil
@@ -224,15 +224,15 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
             guard self.accountID != nil else { finish(["error": "Sign in to Agrippa first."]); return }
             let generation = self.configureGeneration
             let invoke = { self.whenConfigured { ok in
-                guard generation == self.configureGeneration, ok else { finish(["error": "Guardian account configuration failed."]); return }
+                guard generation == self.configureGeneration, ok else { finish(["error": "Agrippa account configuration failed."]); return }
                 self.call(method, params: params, completion: finish)
             } }
             if start {
                 self.ensureStarted(configuration: configuration, environment: environment) { result in
-                    switch result { case .success: invoke(); case .failure: finish(["error": "Guardian Harness is unavailable."]) }
+                    switch result { case .success: invoke(); case .failure: finish(["error": "Agrippa Harness is unavailable."]) }
                 }
             } else if self.task != nil || self.injectedStarted { invoke() }
-            else { finish(["error": "Guardian Harness is not running."]) }
+            else { finish(["error": "Agrippa Harness is not running."]) }
         }
     }
 
@@ -306,7 +306,7 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
                 case .success:
                     if let sync {
                         self.whenConfigured { ok in
-                            guard ok, self.accountID == sync.accountID else { self.fail(localSessionID, "Guardian account configuration failed."); return }
+                            guard ok, self.accountID == sync.accountID else { self.fail(localSessionID, "Agrippa account configuration failed."); return }
                             if let runtime = self.localToRuntime[localSessionID] {
                                 self.submitPrompt(runtimeSessionID: runtime, localSessionID: localSessionID, text: prompt)
                             } else {
@@ -339,7 +339,7 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
 
     private func ensureStarted(configuration: String, environment: [String: String], generation: Int? = nil, completion: @escaping (Result<Void, Error>) -> Void) {
         if (task != nil || process != nil || injectedStarted), let current = runtimeConfiguration, current != configuration {
-            completion(.failure(NSError(domain: "GuardianHarness", code: 10, userInfo: [NSLocalizedDescriptionKey: "Model routing changed. Restart Guardian to apply it without altering active sessions."]))); return
+            completion(.failure(NSError(domain: "GuardianHarness", code: 10, userInfo: [NSLocalizedDescriptionKey: "Model routing changed. Restart Agrippa to apply it without altering active sessions."]))); return
         }
         if generation == nil {
             if injectedStarted { completion(.success(())); return }
@@ -416,7 +416,7 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
                 self?.queue.async {
                     guard let self, self.process === terminated else { return }
                     if self.task == nil {
-                        let message = "Guardian Harness stopped before its gateway was ready. Check the runtime installation and reconnect your model account if needed."
+                        let message = "Agrippa Harness stopped before its gateway was ready. Check the runtime installation and reconnect your model account if needed."
                         completion(.failure(NSError(domain: "GuardianHarness", code: Int(terminated.terminationStatus), userInfo: [NSLocalizedDescriptionKey: message])))
                     }
                     self.process = nil
@@ -541,7 +541,8 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
                 self.queue.async { self.pending.removeValue(forKey: id)?(result) }
             }
         } else { send(["jsonrpc": "2.0", "id": id, "method": method, "params": params]) }
-        queue.asyncAfter(deadline: .now() + 30) { self.pending.removeValue(forKey: id)?(["error": "Gateway request timed out."]) }
+        let timeout: TimeInterval = ["agrippa.conversation.chat", "guardian.takeover", "agrippa.recovery.preview"].contains(method) ? 180 : 30
+        queue.asyncAfter(deadline: .now() + timeout) { self.pending.removeValue(forKey: id)?(["error": "Gateway request timed out."]) }
     }
 
     private func send(_ frame: [String: Any]) {
@@ -553,7 +554,13 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
     // exercised without launching a runtime or accessing a user's account home.
     func handle(_ frame: [String: Any]) {
         if let id = frame["id"] as? Int, let callback = pending.removeValue(forKey: id) {
-            callback(frame["result"] as? [String: Any] ?? ["error": ((frame["error"] as? [String: Any])?["message"] as? String ?? "Gateway request failed.")]); return
+            if let result = frame["result"] as? [String: Any] { callback(result); return }
+            let error = frame["error"] as? [String: Any]
+            if error?["code"] as? Int == 4703, let data = error?["data"] as? [String: Any],
+               let reason = data["recovery_reason"] as? String, reason.utf8.count <= 32 {
+                callback(["error": "Recovery incomplete.", "recoveryReason": reason])
+            } else { callback(["error": error?["message"] as? String ?? "Gateway request failed."]) }
+            return
         }
         guard let method = frame["method"] as? String else { return }
         if method == "guardian.sync", let id = frame["id"] {
@@ -658,7 +665,7 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
                 guard lstat(directory.path, &info) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
             }
             guard (info.st_mode & S_IFMT) == S_IFDIR, info.st_uid == getuid() else {
-                throw NSError(domain: "GuardianHarness", code: 11, userInfo: [NSLocalizedDescriptionKey: "Unsafe Guardian runtime directory."])
+                throw NSError(domain: "GuardianHarness", code: 11, userInfo: [NSLocalizedDescriptionKey: "Unsafe Agrippa runtime directory."])
             }
             guard chmod(directory.path, 0o700) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         }
@@ -666,7 +673,7 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
         var existing = stat()
         if lstat(proposal.path, &existing) == 0 {
             guard (existing.st_mode & S_IFMT) == S_IFREG, existing.st_uid == getuid() else {
-                throw NSError(domain: "GuardianHarness", code: 11, userInfo: [NSLocalizedDescriptionKey: "Unsafe Guardian routing proposal."])
+                throw NSError(domain: "GuardianHarness", code: 11, userInfo: [NSLocalizedDescriptionKey: "Unsafe Agrippa routing proposal."])
             }
         } else if errno != ENOENT { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         let temporary = home.appendingPathComponent(".routing-\(UUID().uuidString)")
@@ -688,9 +695,9 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
 
     private func hermesExecutable() throws -> URL {
         let fm = FileManager.default
-        guard let bundled = Bundle.main.url(forResource: "guardian-harness", withExtension: nil, subdirectory: "GuardianHarness"),
+        guard let bundled = Bundle.main.url(forResource: "agrippa-harness", withExtension: nil, subdirectory: "AgrippaRuntime"),
               fm.isExecutableFile(atPath: bundled.path) else {
-            throw NSError(domain: "GuardianHarness", code: 2, userInfo: [NSLocalizedDescriptionKey: "Guardian's bundled harness is missing or damaged. Reinstall Guardian."])
+            throw NSError(domain: "GuardianHarness", code: 2, userInfo: [NSLocalizedDescriptionKey: "Agrippa's bundled harness is missing or damaged. Reinstall Agrippa."])
         }
         return bundled
     }

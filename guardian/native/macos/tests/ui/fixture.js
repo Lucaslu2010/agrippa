@@ -140,7 +140,7 @@
           ? { mode: 'localOnly', runtimeOwner: 'local', transition: { pending: false, busyReason: null } }
           : { mode: 'connected', runtimeOwner: 'fixture-account', transition: { pending: false, busyReason: null }, agrippa: { status: 'signed_out', devices: [] }, guardian: {} };
         break;
-      case 'agrippa.login': case 'agrippa.register': case 'agrippa.restore':
+      case 'agrippa.login': case 'agrippa.restore':
         currentConnection = clone(baseConnection); break;
       case 'agrippa.logout': currentConnection.agrippa = { status: 'signed_out', devices: [] }; currentConnection.guardian = {}; break;
       case 'agrippa.select': currentConnection.agrippa.selected_device_id = payload.device_id; break;

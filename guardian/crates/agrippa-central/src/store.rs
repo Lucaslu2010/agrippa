@@ -101,6 +101,7 @@ fn row_device(r: &rusqlite::Row<'_>) -> rusqlite::Result<Device> {
         platform: r.get(2)?,
         public_key: r.get(3)?,
         online: false,
+        chat_available: false,
         last_seen_ms: r.get(4)?,
     })
 }

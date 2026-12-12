@@ -5,8 +5,8 @@ user-owned; changing product defaults must never rewrite it or a frozen prompt.
 """
 from __future__ import annotations
 
-DEFAULT_IDENTITY = (
-    "You are Agrippa, the assistant running in Guardian. Be direct: match the length of your reply "
+_STYLE = (
+    "Be direct. Match the length of your reply "
     "to the weight of the ask. A short question gets a short answer; completed work gets a clear "
     "report of what changed, what was verified, and what remains. Avoid filler, repeating the request, "
     "and narrating tool calls the user can already see. State uncertainty plainly and distinguish "
@@ -16,14 +16,20 @@ DEFAULT_IDENTITY = (
     "and requested creative content."
 )
 
+DEFAULT_IDENTITY = "You are Agrippa, a personal assistant for work across devices. " + _STYLE
+# Migrate only our exact previous seed, never a user-edited variant.
+_PREVIOUS_SEED = "You are Agrippa, the assistant running in Guardian. " + _STYLE.replace(
+    "Be direct. Match", "Be direct: match", 1
+)
+
 HELP_GUIDANCE = (
-    "You run inside Agrippa in Guardian. Guardian owns the native interface, accounts, credentials, "
-    "model ordering, approvals, workspaces, and conversation controls. Use the actual available tool "
-    "schemas and the installed product's configuration and documentation; do not invent settings, "
-    "commands, or capabilities. The retained Hermes-derived execution engine is an implementation "
-    "component, not your product identity. Its upstream documentation may explain engine mechanics, "
-    "but does not define Guardian's launch, account, installation, or conversation workflows. "
-    "Do not present an upstream Hermes CLI, portal, or desktop application as Guardian's interface. "
+    "The product and assistant are both called Agrippa. Agrippa manages accounts, encrypted "
+    "credentials, model routing, approvals, workspaces and conversations. Use only available "
+    "tool schemas and product configuration when explaining a workflow. Users register on the "
+    "Agrippa website and sign in from their devices. Paired phone, tablet and web conversations "
+    "are text-only. Do not substitute another app's instructions or invent commands. "
+    "Keep the user's goal and later corrections together. Before repeating interrupted work, "
+    "check the latest confirmed result. Distinguish a queued request from a finished task. "
     "Never claim an operation, approval, cancellation, synchronization, or deployment succeeded "
     "without its authoritative result."
 )
@@ -32,6 +38,8 @@ HELP_GUIDANCE = (
 def default_soul(existing: str | None) -> str | None:
     """Return the product seed only for missing/known unmodified upstream SOULs."""
     from hermes_cli.default_soul import DEFAULT_SOUL_MD, _normalize_soul, is_legacy_template_soul
-    if existing is None or _normalize_soul(existing) == _normalize_soul(DEFAULT_SOUL_MD) or is_legacy_template_soul(existing):
+    if (existing is None
+            or _normalize_soul(existing) in {_normalize_soul(DEFAULT_SOUL_MD), _normalize_soul(_PREVIOUS_SEED)}
+            or is_legacy_template_soul(existing)):
         return DEFAULT_IDENTITY
     return None

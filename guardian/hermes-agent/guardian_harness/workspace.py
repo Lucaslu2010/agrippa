@@ -16,7 +16,7 @@ from guardian_harness.blocks import CHUNK_SIZE, BlockStore, canonical, private_d
 
 MAX_FILES = 10000
 MAX_BYTES = 64 * 1024 * 1024
-EXCLUDED_DIRS = {'.git', '.guardian', '.hermes', '.ssh', '.aws', '.gnupg', '.venv', 'venv',
+EXCLUDED_DIRS = {'.git', '.agrippa', '.guardian', '.hermes', '.ssh', '.aws', '.gnupg', '.venv', 'venv',
                  'node_modules', '__pycache__', 'target', '.DS_Store'}
 EXCLUDED_NAMES = {'credentials.json', 'auth.json', 'auths.json', 'id_rsa', 'id_ed25519',
                   'cookies.sqlite', 'cookies.txt', '.npmrc', '.pypirc', '.netrc', '.gitconfig'}
@@ -54,8 +54,8 @@ class Workspace:
         self.env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
         self.env.update({'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull,
                          'GIT_TERMINAL_PROMPT': '0', 'GIT_OPTIONAL_LOCKS': '0',
-                         'GIT_AUTHOR_NAME': 'Guardian Checkpoint', 'GIT_AUTHOR_EMAIL': 'checkpoint@localhost',
-                         'GIT_COMMITTER_NAME': 'Guardian Checkpoint', 'GIT_COMMITTER_EMAIL': 'checkpoint@localhost',
+                         'GIT_AUTHOR_NAME': 'Agrippa Checkpoint', 'GIT_AUTHOR_EMAIL': 'checkpoint@localhost',
+                         'GIT_COMMITTER_NAME': 'Agrippa Checkpoint', 'GIT_COMMITTER_EMAIL': 'checkpoint@localhost',
                          'GIT_AUTHOR_DATE': '2000-01-01T00:00:00Z', 'GIT_COMMITTER_DATE': '2000-01-01T00:00:00Z'})
         if not (self.git_dir / 'HEAD').exists():
             self._git('init', '--bare', '--quiet', str(self.git_dir), plain=True)
@@ -164,14 +164,15 @@ class Workspace:
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
                 if exists.returncode == 0:
                     parents = ['-p', previous['commit']]
-            commit = self._git('commit-tree', tree, *parents, data=b'Guardian private checkpoint\n').strip().decode()
+            commit = self._git('commit-tree', tree, *parents, data=b'Agrippa private checkpoint\n').strip().decode()
             self._git('update-ref', 'refs/guardian/checkpoint', commit)
             return {'version': 1, 'tree': tree, 'commit': commit, 'files': rows,
                     'directories': directories, 'excluded': omitted, 'blocks': sorted(ids),
                     'deleted': sorted(set((previous or {}).get('files', {})) - set(rows))}
 
     @staticmethod
-    def restore(descriptor: dict, destination: Path, git_dir: Path, blocks: BlockStore) -> None:
+    def validate_manifest(descriptor: dict) -> int:
+        """Shared by preview and restore. Never create paths or run Git here."""
         if descriptor.get('version') != 1 or not isinstance(descriptor.get('files'), dict):
             raise ValueError('unsupported workspace snapshot')
         paths = list(descriptor['files']) + list(descriptor.get('directories', []))
@@ -184,6 +185,25 @@ class Workspace:
             if normalized in folded:
                 raise ValueError('snapshot path collision')
             folded.add(normalized)
+        total = 0
+        for row in descriptor['files'].values():
+            if type(row['size']) is not int or row['size'] < 0 or row['mode'] not in (0o644, 0o755):
+                raise ValueError('invalid workspace file metadata')
+            total += row['size']
+        if total > MAX_BYTES or len(descriptor['files']) > MAX_FILES:
+            raise ValueError('workspace snapshot exceeds limits')
+        return total
+
+    @staticmethod
+    def read_verified(row: dict, blocks: BlockStore) -> bytes:
+        data = blocks.unpack(row['chunks'], MAX_BYTES)
+        if len(data) != row['size'] or hashlib.sha256(data).hexdigest() != row['hash']:
+            raise ValueError('workspace file integrity failure')
+        return data
+
+    @staticmethod
+    def restore(descriptor: dict, destination: Path, git_dir: Path, blocks: BlockStore) -> None:
+        Workspace.validate_manifest(descriptor)
         destination = Path(destination).absolute()
         if destination.exists() or destination.is_symlink():
             raise FileExistsError('restore destination already exists; choose a new directory')
@@ -194,11 +214,7 @@ class Workspace:
             for name in descriptor.get('directories', []):
                 (staging / name).mkdir(parents=True, exist_ok=True)
             for name, row in descriptor['files'].items():
-                data = blocks.unpack(row['chunks'], MAX_BYTES)
-                if len(data) != row['size'] or hashlib.sha256(data).hexdigest() != row['hash']:
-                    raise ValueError('workspace file integrity failure')
-                if row['mode'] not in (0o644, 0o755):
-                    raise ValueError('invalid portable file mode')
+                data = Workspace.read_verified(row, blocks)
                 target = staging / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with target.open('xb') as output:
