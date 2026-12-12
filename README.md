@@ -10,7 +10,7 @@ Coding-agent work is often tied to the laptop, terminal, and session where it be
 
 It also addresses a smaller, everyday problem: exploring a subproblem can fill the main conversation with tangents. Agrippa's **side tasks** provide a separate conversation for that work and merge back a concise result when requested.
 
-**Current status:** the macOS app bundles its agent runtime and supports conversation-linked side tasks. Experimental account-scoped device discovery, peer connectivity, encrypted relay fallback and synchronization components are also present. The full multi-device execution experience remains a development target.
+**Current status:** the macOS app bundles its agent runtime and supports local conversations, conversation-linked side tasks, and canonical conversation branches. Experimental account-scoped device discovery, peer connectivity, encrypted relay fallback and synchronization components are also present. The full multi-device execution experience remains a development target.
 
 ## Planned structure
 
@@ -44,6 +44,8 @@ The intended experience includes closing the initiating MacBook, continuing exec
 - Provider configuration, model discovery, and a user-ordered execution-model hierarchy.
 - A separate reviewer-model hierarchy for automatic approval review, with human approval controls when review cannot resolve a request.
 - Conversation-linked side tasks with separate transcripts and an **End & merge** handoff.
+- Canonical conversation branches from a completed assistant reply, with an explicit preview and confirmation before returning a generated summary to the parent.
+- An encrypted native credential vault with a Keychain-protected root key, and local or account-scoped runtime homes.
 
 The desktop app launches its own authenticated loopback gateway and bundled runtime. Its current chat/side-task workflow does **not** require deploying the distributed relay.
 
@@ -100,13 +102,19 @@ If **End & merge** is clicked during a running turn, the task enters an ending s
 
 This isolates conversation history. It does not create a separate filesystem sandbox or worktree: coordinate concurrent file edits when agents share a workspace.
 
+### Canonical conversation branches
+
+For an eligible completed assistant reply, **Continue…** can create a canonical child conversation from the selected point. The runtime preserves a frozen model and tool-history snapshot; the inherited text shown in the UI is display provenance, not a replacement for that execution context. Parent and child share workspace files, not filesystem isolation.
+
+A child can generate a return summary, but it is not attached to the parent until explicitly previewed and confirmed. This is distinct from the side-task **End & merge** flow above. Saved operations with unknown outcomes require reconciliation rather than automatic replay; cancellation is not proof that work was rolled back. Legacy display-only branches cannot execute as canonical children, and incompatible saved runtime snapshots may be rejected.
+
 ## Harness foundation
 
 Agrippa's agent harness is based on **[Hermes Agent by Nous Research](https://github.com/NousResearch/hermes-agent)**.
 
 The vendored, version-pinned source lives in `guardian/hermes-agent/`. Hermes provides the agent loop, tools, session mechanics, streaming, and approval protocol. Agrippa supplies its product UI, persisted desktop state, provider credentials, model ordering, and side-task lifecycle.
 
-The Mac app bundles its own harness snapshot and Python environment. It launches `GuardianHarness/guardian-harness` and uses a Agrippa-specific runtime home; a separately installed Hermes Desktop or CLI is not required. See [the harness integration notes](guardian/HERMES_HARNESS_NOTES.md).
+The Mac app bundles its own harness snapshot and Python environment. It launches `GuardianHarness/guardian-harness` through an authenticated, loopback-only Agrippa runtime and uses a local or account-scoped runtime home; a separately installed Hermes Desktop or CLI is not required. See [the harness integration notes](guardian/HERMES_HARNESS_NOTES.md).
 
 ## Platform support
 
@@ -138,7 +146,7 @@ python3.13 -m venv .venvs/hermes-harness
 open build/Guardian.app
 ```
 
-The script builds the native shell and `agrippa-device`, bundles the harness and Python runtime, and creates a ZIP with a checksum. It refuses to overwrite an existing app, archive, or checksum; remove or relocate old outputs yourself, or pass unused app and archive paths as the first two arguments. Packaging is verified by the build script, but test the resulting app on the intended macOS environment.
+The script builds the native shell and `agrippa-device`, bundles the harness and Python runtime, and creates a ZIP with a checksum. It refuses to overwrite an existing app, archive, or checksum; remove or relocate old outputs yourself, or pass unused app and archive paths as the first two arguments. Without a signing identity it creates a development build. Set `GUARDIAN_SIGNING_IDENTITY` to a persistent certificate identity for signing and `GUARDIAN_REQUIRE_SIGNED=1` to require it; cross-update Keychain trust still requires verification. Test the resulting app on the intended macOS environment.
 
 ### First launch
 
@@ -172,11 +180,11 @@ Run the roles on their respective machines:
 
 | Role | Command |
 | --- | --- |
-| Relay server | `./target/release/gap-bus 0.0.0.0:9500` |
+| Relay server | `./target/release/gap-bus 127.0.0.1:9500` behind a TLS reverse proxy |
 | Project worker | `./target/release/guardian-agent` |
 | macOS/Windows coordinator | `./target/release/guardian-hub "your task"` |
 
-Windows executables are under `target\release\` with `.exe` suffixes. Allow the configured relay TCP port through the server firewall. Worker machines need the relevant `claude` or `codex` executable and its configured account; the relay does not. The worker discovers project directories from local Claude/Codex session records.
+Windows executables are under `target\release\` with `.exe` suffixes. Expose only the TLS proxy's configured port through the server firewall, not the plaintext relay listener. Worker machines need the relevant `claude` or `codex` executable and its configured account; the relay does not. The worker discovers project directories from local Claude/Codex session records.
 
 See the [service reference](guardian/README.md) for provider configuration, workspace destinations, task inspection, and protocol operations. Treat multi-device deployment as experimental and validate its recovery behavior for your setup.
 
@@ -188,7 +196,7 @@ From `guardian/`, with Rust, Node.js, and the macOS developer tools installed:
 ./scripts/check.sh
 ```
 
-The gate covers Rust formatting, selected dependency security-version baselines, strict Clippy and workspace tests; it also runs UI checks when Node is available and Swift type checking on macOS when `swiftc` is available. The baseline is not a complete vulnerability scan. Python harness tests and real cross-device deployment are separate from this gate.
+The gate covers Rust formatting, selected dependency security-version baselines, strict Clippy and workspace tests; it also runs UI and signing-script checks when Node is available, and Swift type checking plus native conversation regression checks on macOS when `swiftc` is available. The baseline is not a complete vulnerability scan. Python harness tests, signed app validation and real cross-device deployment are separate from this gate.
 
 ## License
 

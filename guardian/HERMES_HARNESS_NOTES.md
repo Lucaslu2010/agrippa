@@ -29,7 +29,7 @@ Agrippa is the default assistant identity; Guardian remains the native product. 
 
 At the product callback boundary, synthetic spinner labels become plain `Thinking` (with empty clear signals retained) and affection overlays are disabled. Actual reasoning, user/model text, semantic symbols and tool events are not filtered. Native/UI assistant labels use Agrippa; Local only descriptions distinguish device networking from the available local assistant and separately configured model APIs.
 
-The existing macOS source-copy step uses `scripts/bundle-harness-source.py` to exclude only scoped alternate-front-end/development assets. Python execution/CLI helpers, skills and runtime resources stay included; installed dependencies and pins are unchanged. The unchanged runtime fingerprint remains strict, including all skill files except `__pycache__`. The bundle checker additionally compares the complete source projection. No source checkout deletion or app build/sign/install/deploy occurred.
+The existing macOS source-copy step uses `scripts/bundle-harness-source.py` to exclude only scoped alternate-front-end/development assets. Python execution/CLI helpers, skills and runtime resources stay included; installed dependencies and pins are unchanged. The unchanged runtime fingerprint remains strict, including all skill files except `__pycache__`. The bundle checker additionally compares the complete source projection.
 
 ## Model hierarchy
 
@@ -75,4 +75,4 @@ The WebView layout keeps the thread and side-task transcript as bounded scroll r
 - Use the generated gateway contracts and test through the bundled launcher with a temporary `GUARDIAN_HARNESS_HOME`.
 - Keep comments near the bridge and update this document whenever a new cross-process field is added.
 
-The checked-in `hermes-agent/` tree is the upstream base snapshot. Guardian-specific changes live beside comments marked `Guardian` and are copied into the app at build time. Treat that tree as a forked harness base, not an external runtime dependency.
+The checked-in `hermes-agent/` tree is a forked harness base, including the `guardian_harness` integration package and changes to upstream modules. Its selected runtime source is copied into the app at build time; it is not an external runtime dependency.

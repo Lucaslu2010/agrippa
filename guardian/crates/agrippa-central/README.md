@@ -47,7 +47,7 @@ Cookie-authenticated mutations require an `Origin` exactly matching `AGRIPPA_PUB
 
 ### Synchronization
 
-`POST /v1/sync` accepts an authenticated `SyncRequest` signed by a registered device in the same account. Requests include a timestamp and nonce; the server validates the signature and rejects expired or replayed requests. `sync_signing_bytes` in `agrippa-protocol/src/sync.rs` defines the canonical signed representation.
+`POST /v1/sync` accepts an authenticated `SyncRequest` signed by a registered device in the same account. Requests include a timestamp and nonce; the server validates the signature and rejects expired or replayed requests. Unexpired replay records are retained subject to a per-device nonce quota; requests exceeding that quota are rejected. `sync_signing_bytes` in `agrippa-protocol/src/sync.rs` defines the canonical signed representation.
 
 Operations cover session creation, listing, retrieval and leases; snapshot publication and retrieval; bounded encrypted blob storage; event polling; extension publication; and account device-key registration and sharing. The server applies account-scoped limits and stores synchronization data separately from its live WebSocket relay. See `agrippa-central/src/sync.rs` for operation payloads and limits. Synchronization is not arbitrary remote execution.
 

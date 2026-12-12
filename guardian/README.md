@@ -143,10 +143,11 @@ Run the reproducible project gate from the repository root:
 ```
 
 It checks Rust formatting, selected dependency security-version baselines,
-strict Clippy and workspace tests. When available it also runs Node/UI resource
-checks and, on macOS, Swift type checking. Python harness tests and real
-cross-device deployment are separate; the version baseline is not a full
-vulnerability scan.
+strict Clippy and workspace tests. When Node is available it also runs UI,
+user-journey, resource and signing-script checks; on macOS with `swiftc`, it
+runs Swift type checking and native conversation regression checks. Python
+harness tests, signed app validation and real cross-device deployment are
+separate; the version baseline is not a full vulnerability scan.
 
 The ignored Hub forwarding/workspace process suite uses isolated loopback
 processes, temporary state and synthetic keys. It needs prebuilt relay and agent
@@ -173,7 +174,7 @@ replace TLS or make a weak group passphrase resistant to offline guessing.
 Hub model providers are bootstrapped once from `~/.guardian/hub.toml`; thereafter
 the local profile controls active providers, endpoints and key references.
 Deleting or pausing a profile entry is honored after restart, and an intentionally
-empty profile is not repopulated from TOML. See the local settings guide.
+empty profile is not repopulated from TOML.
 
 The source tree includes [config.example.toml](config.example.toml) as a
 starting point for the legacy Hub.
