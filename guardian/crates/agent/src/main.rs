@@ -326,11 +326,41 @@ async fn serve(
                         });
                     }
                     Kind::TaskCancel => {
-                        let task_id = frame.task_id.clone().or_else(|| body.get("task_id").and_then(|value| value.as_str()).map(|value| TaskId(value.to_string())));
+                        let task_id = frame.task_id.clone()
+                            .or_else(|| body.get("task_id").and_then(|value| value.as_str()).map(|value| TaskId(value.to_string())))
+                            .filter(|task_id| !task_id.0.trim().is_empty());
                         if let Some(task_id) = task_id {
-                            if let Some(cancel) = cancellations.lock().await.get(&task_id.0) { let _ = cancel.send(true); }
-                            let _ = tasks.lock().await.transition(&task_id, TaskState::Cancelled);
-                            let _ = tx.reply(&frame, Kind::TaskStatus, json!({"task_id": task_id, "state": TaskState::Cancelled})).await;
+                            // Check and persist under one lock, before notifying execution.
+                            // Terminal tasks retain their actual durable state.
+                            let outcome = {
+                                let mut store = tasks.lock().await;
+                                match store.get(&task_id).map(|task| task.state) {
+                                    None => Ok(None),
+                                    Some(state) if state.is_terminal() => Ok(Some((state, false))),
+                                    Some(_) => store.transition(&task_id, TaskState::Cancelled)
+                                        .map(|()| Some((TaskState::Cancelled, true))),
+                                }
+                            };
+                            match outcome {
+                                Ok(Some((state, signal))) => {
+                                    if signal
+                                        && let Some(cancel) = cancellations.lock().await.get(&task_id.0)
+                                    {
+                                        let _ = cancel.send(true);
+                                    }
+                                    let _ = tx.reply(&frame, Kind::TaskStatus, json!({"task_id": task_id, "state": state})).await;
+                                }
+                                Ok(None) => {
+                                    let _ = tx.reply(&frame, Kind::TaskStatus, json!({"task_id": task_id, "error": "task not found"})).await;
+                                }
+                                Err(error) => {
+                                    let _ = tx.reply(&frame, Kind::TaskStatus, json!({"task_id": task_id, "error": format!("could not persist task cancellation: {error}"), "retryable": true})).await;
+                                    // Persistence rolled back: leave this delivery unacknowledged.
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let _ = tx.reply(&frame, Kind::TaskStatus, json!({"error": "TaskCancel requires a nonempty task_id"})).await;
                         }
                     }
                     Kind::TaskStatus => {
@@ -396,8 +426,8 @@ async fn serve(
                             }
                             let chunk = serde_json::from_value(body.get("chunk").cloned().unwrap_or_else(|| body.clone())).context("invalid workspace chunk")?;
                             let base = body.get("expected_base_hash").and_then(|v| v.as_str());
-                            let path = workspace::apply_chunk(std::path::Path::new(&root), &chunk, base)?;
-                            Ok(json!({"applied": path}))
+                            let receipt = workspace::apply_chunk(std::path::Path::new(&root), &chunk, base)?;
+                            Ok(serde_json::to_value(receipt)?)
                         })();
                         match response {
                             Ok(payload) => { let _ = tx.reply(&frame, Kind::WorkspaceApplied, payload).await; }
@@ -675,16 +705,12 @@ mod security_tests {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
-    #[tokio::test]
-    async fn agent_dispatch_is_durable_and_rejects_cross_task_frame_replay() {
+    async fn authenticated_connection() -> (
+        gap::Tx,
+        gap::Rx,
+        tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    ) {
         let key = [3; 32];
-        let directory = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("guardian-agent-replay-{}", uuid::Uuid::new_v4()));
-        gap::ensure_private_dir(&directory).unwrap();
-        let path = directory.join("tasks.json");
-        let tasks = Arc::new(Mutex::new(task_store::TaskStore::open(&path).unwrap()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let relay = tokio::spawn(async move {
@@ -727,7 +753,20 @@ mod security_tests {
         )
         .await
         .unwrap();
-        let mut wire = relay.await.unwrap();
+        (tx, rx, relay.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn agent_dispatch_is_durable_and_rejects_cross_task_frame_replay() {
+        let key = [3; 32];
+        let directory = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("guardian-agent-replay-{}", uuid::Uuid::new_v4()));
+        gap::ensure_private_dir(&directory).unwrap();
+        let path = directory.join("tasks.json");
+        let tasks = Arc::new(Mutex::new(task_store::TaskStore::open(&path).unwrap()));
+        let (tx, rx, mut wire) = authenticated_connection().await;
         let (_events, mut events) = tokio::sync::mpsc::unbounded_channel();
         let worker_tasks = tasks.clone();
         let worker = tokio::spawn(async move {
@@ -819,6 +858,242 @@ mod security_tests {
         assert_eq!(task.request_frame_id, original.id);
         assert_eq!(task.attempts.len(), 1);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    struct CancellationHarness {
+        directory: std::path::PathBuf,
+        path: std::path::PathBuf,
+        tasks: Arc<Mutex<task_store::TaskStore>>,
+        cancellations: Arc<Mutex<std::collections::HashMap<String, watch::Sender<bool>>>>,
+        wire: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        worker: tokio::task::JoinHandle<()>,
+    }
+
+    impl CancellationHarness {
+        async fn new() -> Self {
+            let directory = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("guardian-agent-cancel-{}", uuid::Uuid::new_v4()));
+            gap::ensure_private_dir(&directory).unwrap();
+            let path = directory.join("tasks.json");
+            let tasks = Arc::new(Mutex::new(task_store::TaskStore::open(&path).unwrap()));
+            let cancellations = Arc::new(Mutex::new(std::collections::HashMap::new()));
+            let (tx, rx, wire) = authenticated_connection().await;
+            let worker_tasks = tasks.clone();
+            let worker_cancellations = cancellations.clone();
+            let worker = tokio::spawn(async move {
+                let (_events, mut events) = tokio::sync::mpsc::unbounded_channel();
+                serve(
+                    "agent",
+                    tx,
+                    rx,
+                    &Arc::new(RwLock::new(Vec::new())),
+                    &worker_tasks,
+                    &worker_cancellations,
+                    &Arc::new(Semaphore::new(1)),
+                    &mut events,
+                )
+                .await;
+            });
+            Self {
+                directory,
+                path,
+                tasks,
+                cancellations,
+                wire,
+                worker,
+            }
+        }
+
+        async fn insert(&self, state: TaskState) -> (TaskId, watch::Receiver<bool>) {
+            let task_id = TaskId::new();
+            let mut task = task_store::DurableTask::new(
+                task_id.clone(),
+                gap::ConversationId::new(),
+                uuid::Uuid::new_v4().to_string(),
+                "hub".into(),
+                json!({"prompt":"synthetic task; never dispatched"}),
+            );
+            task.state = state;
+            self.tasks.lock().await.insert(task).unwrap();
+            let (sender, receiver) = watch::channel(false);
+            self.cancellations
+                .lock()
+                .await
+                .insert(task_id.0.clone(), sender);
+            (task_id, receiver)
+        }
+
+        async fn next_frame(&mut self) -> (gap::Frame, serde_json::Value) {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Message::Text(text) = self.wire.next().await.unwrap().unwrap() {
+                        let frame: gap::Frame = serde_json::from_str(&text).unwrap();
+                        let body = frame.open_body(&[3; 32]).unwrap();
+                        return (frame, body);
+                    }
+                }
+            })
+            .await
+            .expect("agent response timed out")
+        }
+
+        async fn request(&mut self, request: &gap::Frame) -> serde_json::Value {
+            self.wire
+                .send(Message::Text(serde_json::to_string(request).unwrap()))
+                .await
+                .unwrap();
+            let (frame, body) = self.next_frame().await;
+            assert_eq!(frame.kind, Kind::TaskStatus);
+            assert_eq!(frame.reply_to.as_deref(), Some(request.id.as_str()));
+            body
+        }
+
+        async fn ack(&mut self) {
+            assert_eq!(self.next_frame().await.0.kind, Kind::DeliveryAck);
+        }
+
+        async fn close(mut self) {
+            self.wire.close(None).await.unwrap();
+            self.worker.await.unwrap();
+            std::fs::remove_dir_all(self.directory).unwrap();
+        }
+    }
+
+    fn cancel_request(task_id: Option<&TaskId>, body: serde_json::Value) -> gap::Frame {
+        let mut frame = gap::Frame::draft("hub", "agent", Kind::TaskCancel, &body);
+        if let Some(task_id) = task_id {
+            frame = frame.with_task(task_id.clone());
+        }
+        frame.seal(&[3; 32]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancellation_reports_unknown_and_preserves_terminal_states() {
+        let mut harness = CancellationHarness::new().await;
+        let unknown = TaskId::new();
+        let (sender, receiver) = watch::channel(false);
+        harness
+            .cancellations
+            .lock()
+            .await
+            .insert(unknown.0.clone(), sender);
+        let response = harness
+            .request(&cancel_request(Some(&unknown), json!({})))
+            .await;
+        assert!(response["error"].as_str().is_some());
+        assert!(response.get("state").is_none());
+        assert!(!receiver.has_changed().unwrap());
+        harness.ack().await;
+
+        for body in [json!({}), json!({"task_id":""}), json!({"task_id":42})] {
+            let response = harness.request(&cancel_request(None, body)).await;
+            assert!(response["error"].as_str().is_some());
+            assert!(response.get("state").is_none());
+            harness.ack().await;
+        }
+        for state in [
+            TaskState::Completed,
+            TaskState::Failed,
+            TaskState::Cancelled,
+        ] {
+            let (task_id, receiver) = harness.insert(state).await;
+            let before = std::fs::read(&harness.path).unwrap();
+            let response = harness
+                .request(&cancel_request(Some(&task_id), json!({})))
+                .await;
+            assert_eq!(response["task_id"], json!(task_id));
+            assert_eq!(response["state"], json!(state));
+            assert!(response.get("error").is_none());
+            harness.ack().await;
+            assert!(!receiver.has_changed().unwrap());
+            assert_eq!(
+                harness.tasks.lock().await.get(&task_id).unwrap().state,
+                state
+            );
+            assert_eq!(std::fs::read(&harness.path).unwrap(), before);
+        }
+        harness.close().await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_is_durable_and_duplicate_is_idempotent() {
+        let mut harness = CancellationHarness::new().await;
+        let (task_id, mut receiver) = harness.insert(TaskState::Running).await;
+        // Exercise the legacy body ID fallback as well as authenticated metadata IDs.
+        let request = cancel_request(None, json!({"task_id":task_id}));
+        let response = harness.request(&request).await;
+        assert_eq!(response["state"], json!(TaskState::Cancelled));
+        harness.ack().await;
+        assert!(receiver.has_changed().unwrap());
+        assert!(*receiver.borrow_and_update());
+        let persisted = task_store::TaskStore::open(&harness.path).unwrap();
+        assert_eq!(persisted.get(&task_id).unwrap().state, TaskState::Cancelled);
+        let before = std::fs::read(&harness.path).unwrap();
+        let duplicate = harness.request(&request).await;
+        assert_eq!(duplicate, response);
+        harness.ack().await;
+        assert!(!receiver.has_changed().unwrap());
+        assert_eq!(std::fs::read(&harness.path).unwrap(), before);
+        harness.close().await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_write_failure_is_retryable_without_signal_or_ack() {
+        let mut harness = CancellationHarness::new().await;
+        let (task_id, receiver) = harness.insert(TaskState::Running).await;
+        let before =
+            serde_json::to_value(harness.tasks.lock().await.get(&task_id).unwrap()).unwrap();
+        let durable_before = std::fs::read(&harness.path).unwrap();
+        // A directory at the snapshot destination forces atomic state-write failure,
+        // independently of file permissions (including when tests run as root).
+        let backup = harness.directory.join("saved-tasks.json");
+        std::fs::rename(&harness.path, &backup).unwrap();
+        std::fs::create_dir(&harness.path).unwrap();
+        let request = cancel_request(Some(&task_id), json!({}));
+        let response = harness.request(&request).await;
+        assert_eq!(response["retryable"], true);
+        assert!(response["error"].as_str().unwrap().contains("persist"));
+        assert!(response.get("state").is_none());
+        assert!(!receiver.has_changed().unwrap());
+        assert_eq!(
+            serde_json::to_value(harness.tasks.lock().await.get(&task_id).unwrap()).unwrap(),
+            before
+        );
+        assert_eq!(std::fs::read(&backup).unwrap(), durable_before);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), harness.wire.next())
+                .await
+                .is_err(),
+            "failed cancellation must not receive a DeliveryAck"
+        );
+
+        std::fs::remove_dir(&harness.path).unwrap();
+        std::fs::rename(&backup, &harness.path).unwrap();
+        assert_eq!(
+            task_store::TaskStore::open(&harness.path)
+                .unwrap()
+                .get(&task_id)
+                .unwrap()
+                .state,
+            TaskState::Running
+        );
+        // Retry the identical delivery: the receive loop must still be live and
+        // there must be no failed-request ACK queued ahead of this response.
+        let response = harness.request(&request).await;
+        assert_eq!(response["state"], json!(TaskState::Cancelled));
+        harness.ack().await;
+        assert!(receiver.has_changed().unwrap());
+        assert_eq!(
+            task_store::TaskStore::open(&harness.path)
+                .unwrap()
+                .get(&task_id)
+                .unwrap()
+                .state,
+            TaskState::Cancelled
+        );
+        harness.close().await;
     }
 
     #[tokio::test]

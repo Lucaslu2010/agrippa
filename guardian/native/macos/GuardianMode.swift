@@ -12,13 +12,19 @@ struct AppPreferences: Codable {
     var reducedMotion = false
     var notifications = true
     var autoMode = false
+    // Keep the two choices independent. Older stores keep their ranked routes.
+    var singleModelMode = false
+    var singleModel: String?
+    var usesChinese: Bool {
+        language == "Chinese" || (language == "System" && Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") == true)
+    }
     var approvalReviewerHierarchy: [String] = []
     var commandReviewerModel: String?
     var connectionMode: GuardianMode = .localOnly
 
     private enum CodingKeys: String, CodingKey {
         case appearance, language, density, reducedMotion, notifications, autoMode
-        case approvalReviewerHierarchy, commandReviewerModel, connectionMode
+        case approvalReviewerHierarchy, commandReviewerModel, connectionMode, singleModelMode, singleModel
     }
     init() {}
     init(from decoder: Decoder) throws {
@@ -29,6 +35,8 @@ struct AppPreferences: Codable {
         reducedMotion = try values.decodeIfPresent(Bool.self, forKey: .reducedMotion) ?? reducedMotion
         notifications = try values.decodeIfPresent(Bool.self, forKey: .notifications) ?? notifications
         autoMode = try values.decodeIfPresent(Bool.self, forKey: .autoMode) ?? autoMode
+        singleModelMode = try values.decodeIfPresent(Bool.self, forKey: .singleModelMode) ?? false
+        singleModel = try values.decodeIfPresent(String.self, forKey: .singleModel)
         approvalReviewerHierarchy = try values.decodeIfPresent([String].self, forKey: .approvalReviewerHierarchy) ?? []
         commandReviewerModel = try values.decodeIfPresent(String.self, forKey: .commandReviewerModel)
         // Old, unknown, and malformed mode values must not discard the enclosing store.

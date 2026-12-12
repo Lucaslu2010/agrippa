@@ -37,7 +37,9 @@ def safe_relative(name: str) -> str:
 
 def excluded(name: str) -> bool:
     return (name in EXCLUDED_DIRS or name in EXCLUDED_NAMES or name == '.env'
-            or name.startswith('.env.') or name.endswith(('.pem', '.key', '.p12', '.pfx', '.keychain-db')))
+            or name.startswith('.env.') or name.casefold() == 'credentialvault'
+            or name.casefold().startswith(('credentials.v1.enc', '.credentials.v1.enc', '.vault-'))
+            or name.endswith(('.pem', '.key', '.p12', '.pfx', '.keychain-db')))
 
 
 class Workspace:

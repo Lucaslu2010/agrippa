@@ -28,7 +28,7 @@ const MAX_EVENTS: i64 = 10_000;
 const MAX_BLOBS: i64 = 20_000;
 const MAX_MANIFESTS: i64 = 10_000;
 const MAX_SHARES: i64 = 4096;
-const MAX_NONCES: i64 = 32768;
+const MAX_NONCES_PER_DEVICE: i64 = 32768;
 
 pub(crate) fn migrate(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS sync_nonces (account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, device_id TEXT NOT NULL, nonce TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(account_id,device_id,nonce));
@@ -337,7 +337,13 @@ pub(crate) async fn handle(
         if request.timestamp_ms.abs_diff(now)>WINDOW_MS {return Err(ApiError::bad("Expired sync request"));}
         tx.execute("DELETE FROM sync_nonces WHERE expires<?1",[now])?;
         if tx.query_row("SELECT EXISTS(SELECT 1 FROM sync_nonces WHERE account_id=?1 AND device_id=?2 AND nonce=?3)",params![account,request.device_id,request.nonce],|r|r.get::<_,bool>(0))? {return Err(conflict("Request replay"));}
-        limit_count(&tx,"SELECT count(*) FROM sync_nonces WHERE account_id=?1",account,MAX_NONCES)?;
+        // Replay records are never evicted while valid. Scope admission to the
+        // authenticated signing device, so a flooding sibling cannot block the account.
+        let nonce_count: i64 = tx.query_row(
+            "SELECT count(*) FROM sync_nonces WHERE account_id=?1 AND device_id=?2",
+            params![account, request.device_id], |row| row.get(0),
+        )?;
+        if nonce_count >= MAX_NONCES_PER_DEVICE { return Err(conflict("Device nonce quota reached")); }
         tx.execute("INSERT INTO sync_nonces(account_id,device_id,nonce,expires) VALUES(?1,?2,?3,?4)",params![account,request.device_id,request.nonce,request.timestamp_ms.saturating_add(WINDOW_MS)])?;
         // Roll back operation changes on error while still consuming the signed nonce.
         tx.execute_batch("SAVEPOINT sync_operation")?;

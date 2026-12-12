@@ -1,10 +1,75 @@
 import Foundation
 import CryptoKit
 
-/// Thin client for Hermes' supported TUI-gateway WebSocket protocol.
-/// Guardian intentionally owns no tool loop here: Hermes owns turns, tools,
+/// Private child-pipe demultiplexer. Never forwards credential frames to RPC,
+/// replay, UI, or startup diagnostics. Byte framing also handles split UTF-8.
+struct HermesPrivateOutputParser {
+    struct CredentialUpdate {
+        let providerID: String
+        let epoch: String
+        let tokens: [String: Any]
+    }
+    static let prefix = Data("GUARDIAN_PRIVATE_CREDENTIAL_UPDATE ".utf8)
+    private var line = Data()
+    private var discarding = false
+    private static let maximumLineBytes = 131_072
+
+    mutating func consume(_ bytes: Data, normal: (String) -> Void, credential: (CredentialUpdate) -> Void) {
+        for byte in bytes {
+            if byte == 10 {
+                if !discarding {
+                    if line.starts(with: Self.prefix) {
+                        if let update = Self.decode(line.dropFirst(Self.prefix.count)) { credential(update) }
+                    } else if let text = String(data: line, encoding: .utf8) { normal(text + "\n") }
+                }
+                line.removeAll(keepingCapacity: false); discarding = false
+            } else if !discarding {
+                if line.count >= Self.maximumLineBytes {
+                    line.removeAll(keepingCapacity: false); discarding = true
+                } else { line.append(byte) }
+            }
+        }
+    }
+
+    private static func decode(_ data: Data) -> CredentialUpdate? {
+        guard let frame = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let id = frame["provider_id"] as? String, !id.isEmpty, id.utf8.count <= 256,
+              let epoch = frame["credential_epoch"] as? String, UUID(uuidString: epoch) != nil,
+              let tokens = frame["tokens"] as? [String: Any],
+              let access = tokens["access_token"] as? String, !access.isEmpty,
+              let encoded = try? JSONSerialization.data(withJSONObject: tokens), encoded.count <= 65_536 else { return nil }
+        return CredentialUpdate(providerID: id, epoch: epoch, tokens: tokens)
+    }
+}
+
+/// Native/runtime protocol negotiation, independent of execution-engine identity.
+struct AgrippaRuntimeContract {
+    static let arguments = ["runtime", "--port", "0", "--parent-pid", String(ProcessInfo.processInfo.processIdentifier)]
+    static func readyPort(_ line: String) -> Int? {
+        let parts = line.trimmingCharacters(in: .newlines).components(separatedBy: " ")
+        guard parts.count == 3, parts[0] == "AGRIPPA_RUNTIME_READY", parts[1] == "version=1",
+              parts[2].hasPrefix("port=") else { return nil }
+        let digits = String(parts[2].dropFirst(5))
+        guard !digits.isEmpty, digits.utf8.allSatisfy({ (48...57).contains($0) }),
+              let port = Int(digits), (1...65535).contains(port) else { return nil }
+        return port
+    }
+    private struct Manifest: Decodable {
+        let product: String
+        let api_version: Int
+        let rpc_protocol: String
+        let websocket_path: String
+    }
+    static func accepts(_ data: Data) -> Bool {
+        guard data.count <= 131_072, let value = try? JSONDecoder().decode(Manifest.self, from: data) else { return false }
+        return value.product == "agrippa" && value.api_version == 1 && value.rpc_protocol == "tui-jsonrpc" && value.websocket_path == "/api/ws"
+    }
+}
+
+/// Thin native client for Agrippa's private host and the retained core RPC wire.
+/// Guardian owns no tool loop here: the vendored core owns turns, tools,
 /// approvals, and fallback behavior. This class only starts the local runtime,
-/// performs JSON-RPC, and exposes product-friendly callbacks.
+/// verifies its API contract, performs JSON-RPC, and exposes native callbacks.
 final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
     struct Approval {
         let rpcID: String
@@ -16,6 +81,8 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
 
     var onDelta: ((String, String) -> Void)?
     var onComplete: ((String, String) -> Void)?
+    var onManagedComplete: (([String: Any], String) -> Void)?
+    var onRequestCancelled: ((String, String) -> Void)?
     /// Short progress events emitted by the harness between tool calls and
     /// output deltas. They are product-visible process summaries, not logs.
     var onStatus: ((String, String, String) -> Void)?
@@ -27,6 +94,8 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
     var onFailure: ((String, String) -> Void)?
     var onSyncRequest: ((String, String, String, [String: Any], @escaping ([String: Any]) -> Void) -> Void)?
     var onGuardianUpdate: ((String, [String: Any]) -> Void)?
+    /// Private native-only channel; never enters the ordinary event handler.
+    var onPrivateCredentials: ((String, String, [String: Any]) -> Void)?
     private let callbackFence = GuardianCallbackFence()
     private var activeTurns: [String: UUID] = [:]
     private var userOperations = Set<UUID>()
@@ -51,10 +120,11 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
             callback()
         }
     }
-    func checkIdle(_ completion: @escaping (Bool) -> Void) {
+    func checkIdle(forRouteChange: Bool = false, _ completion: @escaping (Bool) -> Void) {
         queue.async {
             let idle = self.activeTurns.isEmpty && self.userOperations.isEmpty && self.approvals.isEmpty
-            DispatchQueue.main.async { completion(idle) }
+            let ready = idle && (!forRouteChange || (self.pending.isEmpty && !self.configuring && self.configurationWaiters.isEmpty))
+            DispatchQueue.main.async { completion(ready) }
         }
     }
     private var accountID: String?
@@ -114,7 +184,7 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
         if let process, process.isRunning { process.terminate() }
         process = nil; port = nil; runtimeConfiguration = nil; session?.invalidateAndCancel(); session = nil
         localToRuntime.removeAll(); runtimeToLocal.removeAll(); buffers.removeAll()
-        approvals.removeAll()
+        approvals.removeAll(); userOperations.removeAll()
     }
 
     private func configureAccount() {
@@ -163,6 +233,42 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
                 }
             } else if self.task != nil || self.injectedStarted { invoke() }
             else { finish(["error": "Guardian Harness is not running."]) }
+        }
+    }
+
+    /// Local-only managed conversations do not require Agrippa account transport.
+    /// RPC results are fenced by the same runtime generation as ordinary turns.
+    func conversationCall(_ method: String, params: [String: Any], configuration: String,
+                          environment: [String: String], requiresConfiguration: Bool = false,
+                          completion: @escaping ([String: Any]) -> Void) {
+        queue.async {
+            let generation = self.configureGeneration, token = UUID()
+            self.userOperations.insert(token)
+            if method == "agrippa.conversation.submit", let local = params["conversation_id"] as? String {
+                self.activeTurns[local] = UUID()
+            }
+            self.ensureStarted(configuration: configuration, environment: environment) { started in
+                guard generation == self.configureGeneration else { return }
+                let finish: ([String: Any]) -> Void = { result in
+                    self.userOperations.remove(token)
+                    guard generation == self.configureGeneration else { return }
+                    self.deliverToMain { completion(result) }
+                }
+                guard case .success = started else { finish(["error": "Agrippa runtime is unavailable.", "not_dispatched": true]); return }
+                if requiresConfiguration || method == "agrippa.conversation.sync" {
+                    self.whenConfigured { ready in
+                        guard ready else { finish(["error": "Account synchronization is unavailable."]); return }
+                        self.call(method, params: params, completion: finish)
+                    }
+                } else { self.call(method, params: params, completion: finish) }
+            }
+        }
+    }
+
+    func endManagedTurn(_ localID: String) {
+        queue.async {
+            self.activeTurns.removeValue(forKey: localID)
+            self.approvals = self.approvals.filter { $0.value != localID }
         }
     }
 
@@ -232,6 +338,9 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func ensureStarted(configuration: String, environment: [String: String], generation: Int? = nil, completion: @escaping (Result<Void, Error>) -> Void) {
+        if (task != nil || process != nil || injectedStarted), let current = runtimeConfiguration, current != configuration {
+            completion(.failure(NSError(domain: "GuardianHarness", code: 10, userInfo: [NSLocalizedDescriptionKey: "Model routing changed. Restart Guardian to apply it without altering active sessions."]))); return
+        }
         if generation == nil {
             if injectedStarted { completion(.success(())); return }
             let epoch = configureGeneration
@@ -246,7 +355,9 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
             }
             if let startBoundary {
                 startBoundary { result in self.queue.async {
-                    if case .success = result, self.configureGeneration == epoch { self.injectedStarted = true }
+                    if case .success = result, self.configureGeneration == epoch {
+                        self.injectedStarted = true; self.runtimeConfiguration = configuration
+                    }
                     finish(result)
                 } }
             } else {
@@ -257,12 +368,6 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
         let generation = generation ?? configureGeneration
         guard generation == configureGeneration else {
             completion(.failure(NSError(domain: "GuardianHarness", code: 9, userInfo: [NSLocalizedDescriptionKey: "Runtime identity changed."]))); return
-        }
-        // Guardian owns routing policy. Refresh its non-secret projection before
-        // every submit so newly created harness sessions observe a reordered
-        // execution/reviewer hierarchy without restarting the desktop app.
-        if (task != nil || process != nil), let current = runtimeConfiguration, current != configuration {
-            completion(.failure(NSError(domain: "GuardianHarness", code: 10, userInfo: [NSLocalizedDescriptionKey: "Model routing changed. Restart Guardian to apply it without altering active sessions."]))); return
         }
         let home: URL
         do { home = try prepareHome(configuration: configuration) }
@@ -277,40 +382,41 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
             let executable = try hermesExecutable()
             let child = Process()
             child.executableURL = executable
-            child.arguments = ["serve", "--port", "0"]
+            child.arguments = AgrippaRuntimeContract.arguments
             var childEnvironment = ProcessInfo.processInfo.environment
-            childEnvironment["GUARDIAN_HARNESS_HOME"] = home.path
-            // Hermes protects even loopback WebSocket endpoints. Guardian mints
-            // a process-lifetime token and passes it only to its child process.
-            sessionToken = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-            childEnvironment["HERMES_DASHBOARD_SESSION_TOKEN"] = sessionToken
             for (key, value) in environment { childEnvironment[key] = value }
+            childEnvironment["GUARDIAN_HARNESS_HOME"] = home.path
+            // The private native host requires a fresh process credential. It
+            // consumes this before core imports; tools never inherit the token.
+            sessionToken = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+            childEnvironment["AGRIPPA_RUNTIME_TOKEN"] = sessionToken
+            childEnvironment.removeValue(forKey: "HERMES_DASHBOARD_SESSION_TOKEN")
             child.environment = childEnvironment
             let stdout = Pipe(); let stderr = Pipe()
             child.standardOutput = stdout; child.standardError = stderr
             process = child
             runtimeConfiguration = configuration
             var output = ""
-            var startupError = ""
+            var privateOutput = HermesPrivateOutputParser()
             stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
-                let text = String(data: handle.availableData, encoding: .utf8) ?? ""
+                let bytes = handle.availableData
                 self?.queue.async {
                     guard let self, self.process === child, generation == self.configureGeneration else { return }
-                    self.consumeStartup(text, output: &output, completion: completion)
+                    privateOutput.consume(bytes, normal: { text in
+                        self.consumeStartup(text, output: &output, completion: completion)
+                    }, credential: { update in
+                        self.onPrivateCredentials?(update.providerID, update.epoch, update.tokens)
+                    })
                 }
             }
-            stderr.fileHandleForReading.readabilityHandler = { [weak self] handle in
-                let text = String(data: handle.availableData, encoding: .utf8) ?? ""
-                self?.queue.async { startupError += text }
-            }
+            // Child stderr may contain third-party authentication diagnostics.
+            // Drain it, but never retain or publish it as a user-facing error.
+            stderr.fileHandleForReading.readabilityHandler = { handle in _ = handle.availableData }
             child.terminationHandler = { [weak self] terminated in
                 self?.queue.async {
                     guard let self, self.process === terminated else { return }
                     if self.task == nil {
-                        let detail = startupError.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let message = detail.isEmpty
-                            ? "Guardian Harness stopped before its gateway was ready."
-                            : "Guardian Harness failed to start: \(String(detail.suffix(2_000)))"
+                        let message = "Guardian Harness stopped before its gateway was ready. Check the runtime installation and reconnect your model account if needed."
                         completion(.failure(NSError(domain: "GuardianHarness", code: Int(terminated.terminationStatus), userInfo: [NSLocalizedDescriptionKey: message])))
                     }
                     self.process = nil
@@ -324,26 +430,47 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func consumeStartup(_ text: String, output: inout String, completion: @escaping (Result<Void, Error>) -> Void) {
-        output += text
-        guard port == nil,
-              let match = output.range(of: "GUARDIAN_HARNESS_READY port=", options: .regularExpression) else { return }
-        let tail = output[match.upperBound...]
-        let digits = tail.prefix { $0.isNumber }
-        guard let foundPort = Int(digits) else { return }
+        output = String((output + text).suffix(4_096))
+        guard port == nil, let foundPort = text.split(separator: "\n").compactMap({ AgrippaRuntimeContract.readyPort(String($0)) }).first else { return }
         port = foundPort
         connect(port: foundPort, completion: completion)
     }
 
     private func connect(port: Int, completion: @escaping (Result<Void, Error>) -> Void) {
-        guard let url = URL(string: "ws://127.0.0.1:\(port)/api/ws?token=\(sessionToken)") else { completion(.failure(URLError(.badURL))); return }
-        let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+        guard let manifestURL = URL(string: "http://127.0.0.1:\(port)/api/runtime"),
+              let wsURL = URL(string: "ws://127.0.0.1:\(port)/api/ws?token=\(sessionToken)") else { completion(.failure(URLError(.badURL))); return }
+        let generation = configureGeneration
+        let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
         self.session = session
-        let task = session.webSocketTask(with: url)
-        self.task = task
-        task.resume()
-        receive(completion: completion)
-        configureAccount()
-        completion(.success(()))
+        var request = URLRequest(url: manifestURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        request.setValue("Bearer \(sessionToken)", forHTTPHeaderField: "Authorization")
+        session.dataTask(with: request) { [weak self] data, response, error in
+            guard let self else { return }
+            self.queue.async {
+                guard self.session === session, generation == self.configureGeneration, self.port == port else { return }
+                guard error == nil, (response as? HTTPURLResponse)?.statusCode == 200,
+                      let data, AgrippaRuntimeContract.accepts(data) else {
+                    self.shutdownRuntime()
+                    completion(.failure(NSError(domain: "AgrippaRuntime", code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "The bundled Agrippa runtime API is unavailable or incompatible."])))
+                    return
+                }
+                let task = session.webSocketTask(with: wsURL)
+                self.task = task
+                task.resume()
+                self.receive(completion: completion)
+                self.configureAccount()
+                completion(.success(()))
+            }
+        }.resume()
+    }
+
+    // The process credential must never follow redirects, even to another
+    // loopback service. A bundled runtime has no redirect-based API negotiation.
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 
     private func receive(completion: @escaping (Result<Void, Error>) -> Void) {
@@ -363,7 +490,7 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
                     let waiters = self.configurationWaiters; self.configurationWaiters.removeAll()
                     for waiter in waiters { waiter(false) }
                     self.failAll(error.localizedDescription)
-                    self.localToRuntime.removeAll(); self.runtimeToLocal.removeAll(); self.approvals.removeAll()
+                    self.localToRuntime.removeAll(); self.runtimeToLocal.removeAll(); self.approvals.removeAll(); self.userOperations.removeAll()
                 case .success(let message):
                     let data: Data?
                     switch message { case .string(let string): data = string.data(using: .utf8); case .data(let bytes): data = bytes; @unknown default: data = nil }
@@ -391,7 +518,7 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
             if self.configureGeneration != generation || (sync != nil && self.accountID != sync?.accountID) {
                 self.fail(localSessionID, "Account changed before session creation completed."); return
             }
-            guard let runtime = result["session_id"] as? String else { self.fail(localSessionID, "Hermes did not create a session."); return }
+            guard let runtime = result["session_id"] as? String else { self.fail(localSessionID, "Agrippa did not create a session."); return }
             self.localToRuntime[localSessionID] = runtime; self.runtimeToLocal[runtime] = localSessionID
             self.submitPrompt(runtimeSessionID: runtime, localSessionID: localSessionID, text: prompt)
         }
@@ -452,7 +579,7 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
         if method == "guardian.update", let accountID, let params = frame["params"] as? [String: Any] { onGuardianUpdate?(accountID, params); return }
         if method == "approval", let id = frame["id"] as? String, let params = frame["params"] as? [String: Any] {
             let runtime = params["session_id"] as? String ?? ""
-            let approval = Approval(rpcID: id, sessionID: runtimeToLocal[runtime] ?? runtime, requestID: params["request_id"] as? String ?? "", command: params["command"] as? String ?? "", description: params["description"] as? String ?? "Hermes requires approval.")
+            let approval = Approval(rpcID: id, sessionID: runtimeToLocal[runtime] ?? runtime, requestID: params["request_id"] as? String ?? "", command: params["command"] as? String ?? "", description: params["description"] as? String ?? "Agrippa requires approval.")
             approvals[id] = approval.sessionID
             onApproval?(approval); return
         }
@@ -461,6 +588,10 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
         let local = runtimeToLocal[runtime] ?? runtime
         let payload = params["payload"] as? [String: Any] ?? [:]
         switch type {
+        case "request.cancel":
+            if let id = payload["id"] as? String, approvals[id] == local {
+                approvals.removeValue(forKey: id); onRequestCancelled?(local, id)
+            }
         case "guardian.update":
             if let accountID, let update = params["payload"] as? [String: Any] {
                 onGuardianUpdate?(accountID, update)
@@ -477,16 +608,30 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
             } else {
                 activeTurns.removeValue(forKey: local)
                 approvals = approvals.filter { $0.value != local }
-                onComplete?(local, text)
+                if let metadata = payload["agrippa"] as? [String: Any] {
+                    if payload["status"] as? String == "complete" { onManagedComplete?(metadata, text) }
+                    else { fail(local, "Managed terminal outcome requires operation reconciliation.") }
+                } else { onComplete?(local, text) }
             }
         case "tool.start", "tool.complete", "tool.generating":
             onTool?(local, type, (payload["name"] as? String) ?? (payload["tool"] as? String) ?? "tool", payload)
-        case "error": fail(local, (payload["message"] as? String) ?? "Hermes reported an error.")
+        case "error": fail(local, (payload["message"] as? String) ?? "Agrippa reported an error.")
         default: break
         }
     }
 
     #if GUARDIAN_MODE_TESTS
+    // Exercise the real HTTP negotiation/WebSocket path without locating an app
+    // bundle or preparing a user's runtime home. No production caller can attach.
+    func connectForTesting(port: Int, token: String, completion: @escaping (Result<Void, Error>) -> Void) {
+        queue.async {
+            self.port = port; self.sessionToken = token
+            self.connect(port: port, completion: completion)
+        }
+    }
+    func rpcForTesting(_ method: String, completion: @escaping ([String: Any]) -> Void) {
+        queue.async { self.call(method, params: [:], completion: completion) }
+    }
     func barrierForTesting(_ callback: @escaping () -> Void) { queue.async(execute: callback) }
     func enqueueFrameForTesting(_ frame: [String: Any]) { queue.async { self.handle(frame) } }
     func expireRequestsForTesting() {
@@ -552,7 +697,9 @@ final class HermesGateway: NSObject, URLSessionWebSocketDelegate {
 
     private func fail(_ localID: String, _ message: String) {
         activeTurns.removeValue(forKey: localID)
+        let withdrawn = approvals.filter { $0.value == localID }.map(\.key)
         approvals = approvals.filter { $0.value != localID }
+        for rpcID in withdrawn { onRequestCancelled?(localID, rpcID) }
         onFailure?(localID, message)
     }
     private func failAll(_ message: String) {

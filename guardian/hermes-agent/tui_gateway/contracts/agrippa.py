@@ -1,0 +1,80 @@
+"""Native Agrippa canonical conversations and durable operation receipts."""
+from typing import Literal
+from pydantic import Field
+from .base import JsonValue, Params, Result
+from .registry import method
+from .guardian import GuardianSessionResult
+
+
+class ConversationParams(Params):
+    conversation_id: str = Field(min_length=1, max_length=128)
+
+
+class SeedMessage(Params):
+    role: Literal['user', 'assistant', 'system']
+    content: str = Field(max_length=1048576)
+
+
+class OpenParams(ConversationParams):
+    title: str = Field(default='', max_length=200)
+    cwd: str | None = None
+    require_existing: bool = False
+    messages: list[SeedMessage] = Field(default_factory=list, max_length=10000)
+
+
+class OpenResult(Result):
+    conversation_id: str
+    session_id: str
+    stored_session_id: str
+    status: Literal['ready']
+    parent_conversation_id: str | None = None
+
+
+class OperationParams(Params):
+    operation_id: str = Field(min_length=1, max_length=128)
+
+
+class OperationResult(Result):
+    operation_id: str
+    kind: Literal['hatch', 'submit', 'summary.attach']
+    conversation_id: str
+    status: Literal['complete', 'running', 'unknown', 'failed', 'not_found', 'cancel_requested']
+    text: str | None = None
+    anchor_id: str | None = None
+    purpose: Literal['normal', 'summary'] | None = None
+    error: str | None = None
+
+
+class HatchParams(OperationParams):
+    parent_conversation_id: str = Field(min_length=1, max_length=128)
+    anchor_id: str = Field(min_length=1, max_length=128)
+    child_conversation_id: str = Field(min_length=1, max_length=128)
+    title: str = Field(default='', max_length=200)
+
+
+class SubmitParams(ConversationParams, OperationParams):
+    text: str = Field(min_length=1, max_length=1048576)
+    purpose: Literal['normal', 'summary'] = 'normal'
+
+
+class CancelParams(ConversationParams, OperationParams):
+    pass
+
+
+class SummaryAttachParams(OperationParams):
+    parent_conversation_id: str = Field(min_length=1, max_length=128)
+    child_conversation_id: str = Field(min_length=1, max_length=128)
+    summary_operation_id: str = Field(min_length=1, max_length=128)
+
+
+class SyncParams(ConversationParams):
+    workspace_id: str | None = Field(default=None, max_length=128)
+
+
+method('agrippa.conversation.open', params=OpenParams, result=OpenResult)
+method('agrippa.conversation.hatch', params=HatchParams, result=OperationResult)
+method('agrippa.conversation.operation', params=OperationParams, result=OperationResult)
+method('agrippa.conversation.submit', params=SubmitParams, result=OperationResult)
+method('agrippa.conversation.cancel', params=CancelParams, result=OperationResult)
+method('agrippa.conversation.summary.attach', params=SummaryAttachParams, result=OperationResult)
+method('agrippa.conversation.sync', params=SyncParams, result=GuardianSessionResult)

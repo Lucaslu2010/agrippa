@@ -17,12 +17,14 @@ _boot_fingerprint: str | None = None
 
 
 def _fingerprint() -> str | None:
-    """Current checkout fingerprint via the CLI's worktree-aware git-rev reader
-    (``hermes_cli.main`` is always already imported in a gateway process)."""
-    try:
-        from hermes_cli.main import _read_git_revision_fingerprint
+    """Current checkout fingerprint without importing a CLI host assembly.
 
-        return _read_git_revision_fingerprint(_PROJECT_ROOT)
+    Guardian: both native and CLI hosts use the same worktree-aware reader.
+    """
+    try:
+        from hermes_cli.git_revision import read_git_revision_fingerprint
+
+        return read_git_revision_fingerprint(_PROJECT_ROOT)
     except Exception:
         return None
 

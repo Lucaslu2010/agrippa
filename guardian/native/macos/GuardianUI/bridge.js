@@ -11,6 +11,19 @@ let modeTransitionSeen = false;
 let actionNotice = null;
 let pendingOperation = null;
 let pendingTimer = null;
+// Covers the bridge handoff before native publishes its global pending state.
+let codexVersionInFlight = false;
+let codexVersionRequestState = '';
+// Authorization is explicit and independent of ordinary work/mode requests.
+// Do not unlock this latch on unrelated state pushes or a UI timeout.
+let credentialVaultInFlight = false;
+let credentialVaultRequestState = '';
+const credentialVaultStatus = () => ['uninitialized', 'ready', 'authorization_required', 'error'].includes(connection.credentialVault?.status) ? connection.credentialVault.status : '';
+const credentialVaultReason = () => credentialVaultStatus() && credentialVaultStatus() !== 'ready' ? tr("Authorize encrypted credential storage in Settings before signing in or saving credentials.") : '';
+function credentialVaultObservation() { return JSON.stringify([credentialVaultStatus(), connection.credentialVault?.message]); }
+function authorizeCredentialVault() {
+  if (credentialVaultStatus() && credentialVaultStatus() !== 'ready' && !credentialVaultInFlight) send('credentialVault.authorize', {});
+}
 
 const esc = value => String(value ?? '').replace(/[&<>"']/g, character => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
@@ -23,7 +36,7 @@ const task = () => state.sideTasks.find(item => item.id === state.selectedSideTa
 const isConnectedMode = () => connection.mode === 'connected';
 const isOnline = () => isConnectedMode() && connection.agrippa?.status === 'online' && !!connection.agrippa?.account?.id;
 const transitionPending = () => !!modeRequest || connection.transition?.pending === true;
-const nativeBusyReason = () => connection.transition?.busyReason || '';
+const nativeBusyReason = () => tr(connection.transition?.busyReason) || '';
 const tip = label => `title="${esc(label)}" aria-label="${esc(label)}"`;
 
 function callAttrs(name, args = []) {
@@ -33,34 +46,34 @@ function actionAttrs(action, payload = {}) {
   return `data-action="${esc(action)}" data-payload="${jsonAttr(payload)}"`;
 }
 function button(label, action, payload = {}, options = {}) {
-  const reason = options.reason || (pendingOperation?.action === action ? 'Waiting for native confirmation.' : '');
-  return `<button type="button" class="${esc(options.className || 'secondary')}" ${actionAttrs(action, payload)} ${reason ? `disabled title="${esc(reason)}"` : ''} ${options.label ? tip(options.label) : ''}>${label}</button>`;
+  const reason = options.reason || (pendingOperation?.action === action ? tr("Waiting for native confirmation.") : '');
+  return `<button type="button" class="${esc(options.className || 'secondary')}" ${actionAttrs(action, payload)} ${reason ? `disabled title="${esc(reason)}"` : ''} ${options.className === 'menuitem' ? 'role="menuitem"' : ''} ${options.label ? `aria-label="${esc(options.label)}"` : ''} ${options.pressed == null ? '' : `aria-pressed="${options.pressed}"`}>${label}</button>`;
 }
 function uiButton(label, name, args = [], className = 'secondary', extra = '') {
   return `<button type="button" class="${esc(className)}" ${callAttrs(name, args)} ${extra}>${label}</button>`;
 }
 
 function connectionStatus() {
-  if (!isConnectedMode()) return { label: 'Local only', detail: 'Agrippa transport and cross-device sync are off.', tone: 'neutral' };
+  if (!isConnectedMode()) return { label: tr("Local only"), detail: tr("Agrippa device transport and cross-device sync are off. The assistant remains available locally."), tone: 'neutral' };
   const status = connection.agrippa?.status;
-  if (status === 'signed_out') return { label: 'Signed out', detail: 'Connected mode is selected. Sign in to use your device network.', tone: 'neutral' };
-  if (status === 'connecting') return { label: 'Connecting', detail: 'Waiting for Agrippa. Your runtime profile has not been changed by a network retry.', tone: 'pending' };
-  if (status === 'online' && connection.agrippa?.account?.id) return { label: 'Online', detail: 'Your account device network is available. Conversations are not enrolled automatically.', tone: 'success' };
-  if (status === 'offline' || status === 'error' || status === 'disconnected') return { label: 'Offline', detail: 'The account connection is unavailable. Your account runtime remains separate from local history.', tone: 'warning' };
-  return { label: 'Connection unknown', detail: 'Waiting for confirmed account and transport status. No connection success has been reported.', tone: 'neutral' };
+  if (status === 'signed_out') return { label: tr("Signed out"), detail: tr("Connected mode is selected. Sign in to use your device network."), tone: 'neutral' };
+  if (status === 'connecting') return { label: tr("Connecting"), detail: tr("Waiting for Agrippa. Your runtime profile has not been changed by a network retry."), tone: 'pending' };
+  if (status === 'online' && connection.agrippa?.account?.id) return { label: tr("Online"), detail: tr("Your account device network is available. Conversations are not enrolled automatically."), tone: 'success' };
+  if (status === 'offline' || status === 'error' || status === 'disconnected') return { label: tr("Offline"), detail: tr("The account connection is unavailable. Your account runtime remains separate from local history."), tone: 'warning' };
+  return { label: tr("Connection unknown"), detail: tr("Waiting for confirmed account and transport status. No connection success has been reported."), tone: 'neutral' };
 }
 function transportReason(requireOnline = true) {
-  if (!isConnectedMode()) return 'Choose Connected mode to use Agrippa. Remote model APIs are configured separately.';
-  if (transitionPending()) return 'Wait for the current mode transition.';
-  if (requireOnline && !isOnline()) return 'An online Agrippa account is required.';
+  if (!isConnectedMode()) return tr("Choose Connected mode to use Agrippa device sync. Remote model APIs are configured separately.");
+  if (transitionPending()) return tr("Wait for the current mode transition.");
+  if (requireOnline && !isOnline()) return tr("An online Agrippa account is required.");
   return '';
 }
 function workBusyReason() {
-  if (transitionPending()) return 'Wait for the current mode transition.';
+  if (transitionPending()) return tr("Wait for the current mode transition.");
   if (nativeBusyReason()) return nativeBusyReason();
-  if (Object.values(state.runtimeStatuses || {}).some(status => status?.active)) return 'Wait for all running work to finish.';
-  if (list(state.pendingApprovals).length) return 'Resolve the pending command approvals first.';
-  if (state.sideTasks.some(item => ['running', 'intervened', 'ending', 'summarizing'].includes(item.state))) return 'Wait for side tasks to finish or use End & merge.';
+  if (Object.values(state.runtimeStatuses || {}).some(status => status?.active)) return tr("Wait for all running work to finish.");
+  if (list(state.pendingApprovals).length) return tr("Resolve the pending command approvals first.");
+  if (state.sideTasks.some(item => ['running', 'intervened', 'ending', 'summarizing'].includes(item.state))) return tr("Wait for side tasks to finish or use End & merge.");
   return '';
 }
 function extensionRevision() {
@@ -71,31 +84,57 @@ function extensionRevision() {
 function takeoverReason(metadata) {
   const unavailable = transportReason() || workBusyReason();
   if (unavailable) return unavailable;
-  if (!metadata?.logical_session_id) return 'Refresh sync to load this session identifier.';
-  if (metadata.executor !== 'hermes' || metadata.runtime_version !== 'guardian-hermes-snapshot-1') return 'Automatic resume unsupported for this executor or runtime version.';
-  if (metadata.revision == null || metadata.revision === '' || metadata.revision === 0 || metadata.revision === '0') return 'No committed snapshot is available to restore.';
+  if (!metadata?.logical_session_id) return tr("Refresh sync to load this session identifier.");
+  if (metadata.executor !== 'hermes' || metadata.runtime_version !== 'guardian-hermes-snapshot-1') return tr("Automatic resume unsupported for this executor or runtime version.");
+  if (metadata.revision == null || metadata.revision === '' || metadata.revision === 0 || metadata.revision === '0') return tr("No committed snapshot is available to restore.");
   return '';
 }
 function repairReason(issue) {
-  return transportReason() || workBusyReason() || (!issue?.ticket_id ? 'Refresh sync to load this issue.' : '') ||
-    (['resolved', 'closed'].includes(issue.status) ? 'This issue is already closed.' : '');
+  return transportReason() || workBusyReason() || (!issue?.ticket_id ? tr("Refresh sync to load this issue.") : '') ||
+    (['resolved', 'closed'].includes(issue.status) ? tr("This issue is already closed.") : '');
 }
 function enableSyncReason() {
   const session = active();
-  return transportReason() || workBusyReason() || (!session ? 'Select a conversation first.' : '') ||
-    (session?.repairTicketID ? 'Isolated repair sessions cannot be synchronized.' : '') ||
-    (session?.logicalSessionID || session?.syncAccountID ? 'This conversation is already enrolled.' : '');
+  return transportReason() || workBusyReason() || (!session ? tr("Select a conversation first.") : '') ||
+    (session?.canonicalBinding && !session.workspacePath ? tr("This conversation began without a selected project workspace. Choose a workspace before the first turn of a new conversation; home-directory sync is blocked.") : '') ||
+    (session?.fork && !session?.canonicalBinding ? tr("Legacy display-only hatch cannot be synchronized.") : '') ||
+    (session?.repairTicketID ? tr("Isolated repair sessions cannot be synchronized.") : '') ||
+    (session?.logicalSessionID || session?.syncAccountID ? tr("This conversation is already enrolled.") : '');
 }
+function validModelComparisonVersion(version) {
+  return typeof version === 'string' && version === version.trim() && /^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$/.test(version) && version.split('.').some(part => Number(part) !== 0);
+}
+function eligibleCodexProviders() { return state.providers.filter(provider => !provider.paused && provider.adapter === 'openai_codex'); }
+function codexVersionPending() { return codexVersionInFlight || connection.codexVersion?.status === 'pending'; }
 function actionBlockReason(action, payload) {
+  if (action === 'credentialVault.authorize') {
+    if (!credentialVaultStatus() || credentialVaultStatus() === 'ready') return tr("Encrypted credential storage does not need authorization.");
+    if (credentialVaultInFlight) return tr("Waiting for credential storage authorization.");
+  }
+  if (['provider.connect', 'provider.reconnect', 'provider.credentials', 'agrippa.login', 'agrippa.register'].includes(action) ||
+      (['provider.create', 'provider.add'].includes(action) && (payload.apiKey || payload.kind === 'subscription'))) {
+    const reason = credentialVaultReason();
+    if (reason) return reason;
+  }
+  if (action === 'codex.version.refresh') {
+    if (!eligibleCodexProviders().length) return tr("Add or resume a Codex provider to update the official version.");
+    if (codexVersionPending()) return tr("Wait for the official Codex version update to finish.");
+  }
+  if (action === 'provider.compareModels') {
+    const provider = state.providers.find(item => item.id === payload.id);
+    if (!provider || provider.paused || provider.adapter !== 'openai_codex') return tr("Choose an unpaused Codex provider for this diagnostic.");
+    if (connection.modelComparison?.[provider.id]?.status === 'pending') return tr("Wait for this diagnostic comparison to finish.");
+    if (!validModelComparisonVersion(payload.version)) return tr("Enter a numeric major.minor.patch version, up to 3 digits per part, other than 0.0.0.");
+  }
   if (action === 'models.refresh') {
     const eligible = state.providers.filter(provider => !provider.paused);
-    if (!eligible.length) return 'Add or resume a provider to refresh its models.';
-    if (eligible.some(provider => connection.modelRefresh?.[provider.id]?.status === 'pending')) return 'Wait for the current model refresh to finish.';
+    if (!eligible.length) return tr("Add or resume a provider to refresh its models.");
+    if (eligible.some(provider => connection.modelRefresh?.[provider.id]?.status === 'pending')) return tr("Wait for the current model refresh to finish.");
   }
   if (action === 'provider.refresh') {
     const provider = state.providers.find(item => item.id === payload.id);
-    if (!provider || provider.paused) return 'Add or resume this provider to refresh its models.';
-    if (connection.modelRefresh?.[provider.id]?.status === 'pending') return 'Refreshing models for this provider.';
+    if (!provider || provider.paused) return tr("Add or resume this provider to refresh its models.");
+    if (connection.modelRefresh?.[provider.id]?.status === 'pending') return tr("Refreshing models for this provider.");
   }
   if (action === 'connection.setMode') return '';
   if (action.startsWith('agrippa.')) {
@@ -109,10 +148,17 @@ function actionBlockReason(action, payload) {
     if (action === 'guardian.enableSync') return enableSyncReason();
     if (action === 'guardian.takeover') return takeoverReason(list(connection.guardian?.sessions).find(item => item.logical_session_id === payload.logical_session_id));
     if (action === 'guardian.repair') return repairReason(list(connection.guardian?.issues).find(item => item.ticket_id === payload.ticket_id));
-    if (action === 'guardian.extensions.rescan' && !extensionRevision()) return 'Refresh sync to load a valid extension revision first.';
+    if (action === 'guardian.extensions.rescan' && !extensionRevision()) return tr("Refresh sync to load a valid extension revision first.");
+  }
+  if (action.startsWith('conversation.')) {
+    if (transitionPending()) return tr("Wait for the mode transition.");
+    if (action === 'conversation.hatch') {
+      const parent = state.sessions.find(item => item.id === payload.parentSessionID);
+      if (!parent || parent.transcriptRevision !== payload.expectedRevision || conversationBusy(parent)) return tr("Refresh the completed parent reply before hatching.");
+    }
   }
   if (['message.send', 'task.start', 'task.message'].includes(action)) return executionBlockReason();
-  if (transitionPending() && action === 'session.new') return 'Wait for the current mode transition.';
+  if (transitionPending() && action === 'session.new') return tr("Wait for the current mode transition.");
   return '';
 }
 
@@ -129,13 +175,21 @@ function operationObservation(action) {
   return '';
 }
 function send(action, payload = {}) {
+  // These native contracts carry only the named fields. Never retain a secret
+  // payload in pending state, DOM attributes, drafts, or authorization state.
+  if (action === 'credentialVault.authorize') payload = {};
+  if (action === 'provider.credentials') payload = { id: payload.id, apiKey: payload.apiKey };
   const reason = actionBlockReason(action, payload);
   if (reason) { showActionError({ action, message: reason }); return false; }
   const native = window.webkit?.messageHandlers?.guardian;
-  if (!native) { showActionError({ action, message: 'The native bridge is unavailable. No action was sent.' }); return false; }
-  if (['session.new', 'session.select', 'task.select'].includes(action)) {
+  if (!native) { showActionError({ action, message: tr("The native bridge is unavailable. No action was sent.") }); return false; }
+  if (['session.new', 'session.select', 'session.duplicate', 'task.select'].includes(action)) {
+    clearVisibleSecrets();
+    providerForm = null;
     view = 'chat'; openMenu = null; sidebarOpen = false;
+    hierarchyPopoverOpen = false;
   }
+  if (action === 'model.select' && payload.single === !!state.preferences.singleModelMode && !payload.model) return false;
   const tracked = /^(agrippa\.|guardian\.|provider\.(create|connect))/.test(action);
   if (tracked && pendingOperation?.action === action) return false;
   if (tracked) {
@@ -144,14 +198,22 @@ function send(action, payload = {}) {
     pendingTimer = setTimeout(() => {
       if (pendingOperation?.action !== action) return;
       pendingOperation = null;
-      actionNotice = { tone: 'warning', text: 'No confirmation received yet. Check the current status before retrying; the native operation may still be running.' };
+      actionNotice = { tone: 'warning', text: tr("No confirmation received yet. Check the current status before retrying; the native operation may still be running.") };
       render();
     }, 20000);
   }
   actionNotice = null;
+  if (action === 'credentialVault.authorize') {
+    credentialVaultInFlight = true;
+    credentialVaultRequestState = credentialVaultObservation();
+  }
+  if (action === 'codex.version.refresh') {
+    codexVersionInFlight = true;
+    codexVersionRequestState = JSON.stringify(connection.codexVersion || {});
+  }
   try { native.postMessage({ action, payload }); }
   catch (_) {
-    showActionError({ action, message: 'Could not send the action to Guardian. Try again.' });
+    showActionError({ action, message: tr("Could not send the action to Guardian. Try again.") });
     return false;
   }
   render();
@@ -167,8 +229,15 @@ function requestMode(mode) {
   render();
 }
 function showActionError(error) {
-  const action = String(error?.action || 'Action');
-  actionNotice = { tone: 'error', text: `${action}: ${String(error?.message || 'Action failed. Try again.')}` };
+  const action = String(error?.action || tr("Action"));
+  if (action === 'credentialVault.authorize' || action === 'credentialVault') credentialVaultInFlight = false;
+  if (action === 'codex.version.refresh') codexVersionInFlight = false;
+  // message.send errors are native pre-admission rejections. Preserve the DOM
+  // draft; never restore an already admitted message after a runtime failure.
+  if (action === 'message.send') pendingMainSend = null;
+  if (action === 'task.start' || action === 'store.save') pendingTaskStart = null;
+  if (action === 'task.message') pendingSideSend = null;
+  actionNotice = { tone: 'error', text: String(tr(error?.message) || tr("Action failed. Try again.")) };
   if (action === 'connection.setMode' || action === 'connection') { modeRequest = null; modeTransitionSeen = false; }
   if (pendingOperation && (action === pendingOperation.action || action === 'guardian' || action === 'agrippa')) {
     pendingOperation = null;
@@ -177,7 +246,7 @@ function showActionError(error) {
   render();
 }
 function receive(next, incoming) {
-  const priorOwner = connection.runtimeOwner;
+  const priorOwner = connection.runtimeOwner, priorSession = state.selectedSessionID;
   state = { ...next, sessions: list(next?.sessions), sideTasks: list(next?.sideTasks), providers: list(next?.providers), modelHierarchy: list(next?.modelHierarchy), preferences: next?.preferences || {} };
   connection = { ...incoming, mode: incoming?.mode === 'connected' ? 'connected' : 'localOnly', transition: incoming?.transition || { pending: false, busyReason: null } };
   if (modeRequest) {
@@ -188,6 +257,15 @@ function receive(next, incoming) {
     }
   }
   if (priorOwner !== undefined && priorOwner !== connection.runtimeOwner) resetPrivateSurface();
+  if (priorSession !== state.selectedSessionID) {
+    sideTaskDraftOpen = false;
+    hierarchyPopoverOpen = false;
+  }
+  acknowledgeMainSend();
+  acknowledgeSideWork();
+  if (credentialVaultInFlight && credentialVaultStatus() && credentialVaultObservation() !== credentialVaultRequestState) credentialVaultInFlight = false;
+  if (connection.codexVersion?.status === 'pending') codexVersionRequestState = '';
+  if (['success', 'error'].includes(connection.codexVersion?.status) && JSON.stringify(connection.codexVersion) !== codexVersionRequestState) codexVersionInFlight = false;
   if (!isConnectedMode()) clearVisibleSecrets('agrippa');
   if (pendingOperation && operationObservation(pendingOperation.action) !== pendingOperation.baseline) {
     pendingOperation = null;
@@ -195,8 +273,10 @@ function receive(next, incoming) {
   }
   if (awaitingDeletedSessionID && !state.sessions.some(session => session.id === awaitingDeletedSessionID)) {
     awaitingDeletedSessionID = null;
-    actionNotice = { tone: 'success', text: 'Conversation deleted' };
+    actionNotice = { tone: 'success', text: tr("Conversation deleted") };
   }
+  if (hatchChoice && list(state.hatchReceipts).some(item => item.request?.operationID === hatchChoice.operationID && item.state === 'created')) { hatchChoice = null; }
+  if (summaryPreview && list(state.conversationIntents).some(item => item.id === summaryPreview.operationID && item.status === 'complete')) { summaryPreview = null; }
   applyAppearance();
   render();
 }

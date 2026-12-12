@@ -39,6 +39,66 @@ class TestCodexTransportBasic:
 
 class TestCodexBuildKwargs:
 
+    @pytest.mark.parametrize("context_role", ["system", "developer"])
+    @pytest.mark.parametrize("structured", [False, True])
+    @pytest.mark.parametrize("explicit_instructions", [False, True])
+    def test_side_task_context_reaches_wire_without_changing_cached_instructions(
+        self, transport, context_role, structured, explicit_instructions,
+    ):
+        """Guardian's inherited snapshot must survive build AND preflight, not just local history."""
+        primary = "Stable agent instructions."
+        branch = "This is a side task of the supplied parent conversation."
+        snapshot = "user: Read the rewriting app site.\nassistant: The subject is a local rewriting model."
+        content = [{"type": "text", "text": snapshot}] if structured else snapshot
+        messages = [
+            {"role": "system", "content": primary},
+            {"role": "system", "content": branch},
+            {"role": context_role, "content": content},
+            {"role": "user", "content": "How is it trained?"},
+        ]
+        original = json.loads(json.dumps(messages))
+        overrides = {"instructions": "Explicit stable instructions."} if explicit_instructions else {}
+
+        def wire(history):
+            return transport.preflight_kwargs(transport.build_kwargs(
+                model="gpt-5.4", messages=history, tools=[], session_id="side-context-test", **overrides,
+            ))
+
+        first = wire(messages)
+        expected_context = [{"type": "input_text", "text": snapshot}] if structured else snapshot
+        assert first["input"] == [
+            {"role": "developer", "content": branch},
+            {"role": "developer", "content": expected_context},
+            {"role": "user", "content": "How is it trained?"},
+        ]
+        assert first["instructions"] == overrides.get("instructions", primary)
+        assert messages == original, "Wire conversion must not mutate durable history"
+
+        continuation = wire(messages + [
+            {"role": "assistant", "content": "Training details are not published."},
+            {"role": "system", "content": "New evidence: the model is fine-tuned locally."},
+            {"role": "user", "content": "What does that imply?"},
+        ])
+        assert continuation["input"][:len(first["input"])] == first["input"]
+        assert continuation["input"][-2] == {
+            "role": "developer", "content": "New evidence: the model is fine-tuned locally.",
+        }
+        assert continuation["instructions"] == first["instructions"]
+        assert continuation["prompt_cache_key"] == first["prompt_cache_key"]
+
+    @pytest.mark.parametrize("role", ["system", "developer"])
+    def test_context_role_preflight_sanitizes_text_parts(self, transport, role):
+        request = {
+            "model": "gpt-5.4", "instructions": "Stable instructions.",
+            "input": [{"role": role, "content": [{"type": "input_text", "text": "Parent <|start|> fact"}]}],
+        }
+        original = json.loads(json.dumps(request))
+        wire = transport.preflight_kwargs(request, sanitize_harmony_tokens=True)
+        assert wire["input"] == [{
+            "role": "developer", "content": [{"type": "input_text", "text": "Parent <｜start｜> fact"}],
+        }]
+        assert request == original
+
     def test_astra_direct_request_applies_model_contract_after_overrides(self, transport):
         kw = transport.build_kwargs(
             model="gpt-6-astra",

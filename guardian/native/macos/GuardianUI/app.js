@@ -6,6 +6,10 @@ let openMenu = null;
 let menuPoint = { x: 8, y: 8 };
 let sidebarOpen = false;
 let sessionSearch = '';
+let messageTarget = null;
+let pendingSideSend = null;
+let pendingTaskStart = null;
+let lastNavigation = '';
 let sideTaskDraftOpen = false;
 let hierarchyPopoverOpen = false;
 let pendingDeleteSessionID = null;
@@ -15,70 +19,230 @@ let editor = null;
 let confirmProviderID = null;
 let returnFocus = null;
 let composing = false;
+let hatchChoice = null;
+let summaryPreview = null;
+// One WebKit handoff at a time, only until native publishes its saved user row.
+// This is ephemeral UI state, not a runtime operation or permission to retry.
+let pendingMainSend = null;
+let continueHereSessionID = null;
+function operationID() { return crypto.randomUUID(); }
 let renderDeferred = false;
 const draftNodes = new Map();
 const scrollPositions = new Map();
 
 function sessionBadge(session) {
-  return session.repairTicketID ? 'Isolated repair' : session.logicalSessionID ? 'Sync enabled' : 'Local';
+  return session.repairTicketID ? tr("Isolated repair") : session.logicalSessionID ? tr("Sync enabled") : tr("Local");
+}
+// These paths are fixed UI symbols. No conversation text is used as SVG markup.
+const symbols = {
+  compose: 'M12 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7 M10 14l1-4L19 2l3 3-8 8-4 1Z',
+  search: 'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0ZM15 15l6 6',
+  settings: 'M3 7h9m4 0h5M3 17h4m4 0h10M16 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM11 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z',
+  folder: 'M3 6a1 1 0 0 1 1-1h6l2 2h8a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1ZM3 10h18',
+  branch: 'M6 3v18M6 15c0-7 12 0 12-9M15 6a3 3 0 1 0 6 0 3 3 0 1 0-6 0Z',
+  down: 'M6 9l6 6 6-6',
+  up: 'M12 20V4m-7 7 7-7 7 7',
+  device: 'M4 4h16v12H4ZM8 20h8m-4-4v4',
+  pin: 'M9 3h6M10 3v6l-4 5h12l-4-5V3M12 14v7',
+};
+function icon(name) {
+  return `<svg class="icon" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="${symbols[name]}"></path></svg>`;
+}
+function conversationTitle(session) {
+  const title = session.title;
+  return !title || ['Untitled', 'New session', 'New conversation'].includes(title) ? tr("New conversation") : title;
 }
 function sessionRow(session) {
-  const selected = session.id === state.selectedSessionID;
-  return `<div class="session-row" data-session-id="${esc(session.id)}"><button type="button" class="session ${selected ? 'selected' : ''}" aria-current="${selected ? 'page' : 'false'}" ${actionAttrs('session.select', { id: session.id })}><span class="name">${session.pinned ? '<span aria-label="Pinned">◆ </span>' : ''}${esc(session.title || 'Untitled')}</span><span class="session-state">${sessionBadge(session)}</span></button>${uiButton('…', 'openSessionMenu', [session.id], 'ellipsis', `${tip('Conversation actions')} aria-haspopup="menu" aria-expanded="${openMenu === session.id}"`)}</div>`;
+  const selected = view === 'chat' && !session.archived && session.id === state.selectedSessionID;
+  const title = esc(conversationTitle(session));
+  const approval = list(state.pendingApprovals).some(item => item.gatewaySessionID === session.id);
+  const status = approval ? tr("Approval needed") : state.runtimeStatuses?.[session.id]?.active ? tr("Working…") : sessionBadge(session);
+  const label = session.archived
+    ? `<div class="session archived" title="${title}"><span class="name">${title}</span></div>${uiButton(tr("Restore"), 'sessionMenuAction', ['session.archive', session.id], 'restore', tip(`${tr("Restore")} ${session.title || 'conversation'}`))}`
+    : `<button type="button" class="session ${selected ? 'selected' : ''}" title="${title}" aria-current="${selected ? 'page' : 'false'}" ${actionAttrs('session.select', { id: session.id })}><span class="name">${title}</span>${status === tr("Local") ? '' : `<span class="session-state">${status}</span>`}</button>`;
+  return `<div class="session-row" data-session-id="${esc(session.id)}">${label}${uiButton('…', 'openSessionMenu', [session.id], 'ellipsis', `${tip(tr("Conversation actions"))} aria-haspopup="menu" aria-expanded="${openMenu === session.id}"`)}</div>`;
 }
-function taskRow(item) {
-  const parent = state.sessions.find(session => session.id === item.sessionID && !session.archived);
-  if (!parent) return '';
-  return `<button type="button" class="session ${item.id === state.selectedSideTaskID && item.sessionID === state.selectedSessionID ? 'selected' : ''}" ${actionAttrs('task.select', { id: item.id })}><span class="name">${esc(item.title)}</span><span class="session-state">${esc(item.state)} · ${esc(parent.title)}</span></button>`;
+function taskRow(item, parent) {
+  const selected = view === 'chat' && item.id === task()?.id;
+  const status = list(state.pendingApprovals).some(approval => approval.gatewaySessionID === item.id) ? tr("Approval needed") : tr(item.state);
+  return `<button type="button" class="session ${selected ? 'selected' : ''}" title="${esc(item.title)}" ${actionAttrs('task.select', { id: item.id })}><span class="name">${esc(item.title)}</span><span class="session-state">${esc(status)} · ${esc(parent.title)}</span></button>`;
+}
+function messageMatches(parents, query) {
+  if (!query) return '';
+  const hits = [];
+  const scan = (owner, items, side) => {
+    list(items).forEach((message, index) => {
+      if (!['user', 'assistant'].includes(message.role)) return;
+      const text = String(message.text || ''), start = text.toLocaleLowerCase().indexOf(query);
+      if (start < 0) return;
+      const snippet = (start > 20 ? '…' : '') + text.slice(Math.max(0, start - 20), start + query.length + 50);
+      hits.push(uiButton(`<span class="name">${esc(owner.title)}</span><span class="snippet">${esc(snippet)}</span>`,
+        'locateMessage', [owner.id, side, message.id || '', index], 'session hit'));
+    });
+  };
+  for (const session of parents.values()) scan(session, session.messages, false);
+  for (const side of state.sideTasks) if (parents.has(side.sessionID)) scan(side, list(side.transcript).filter(item => item.role !== 'system'), true);
+  return hits.length ? `<h2 class="list-heading">${tr("Messages ·")} ${hits.length}</h2>${hits.join('')}` : '';
+}
+function locateMessage(id, side, messageID, index) {
+  messageTarget = { id, side, messageID, index, reveal: true };
+  if (!send(side ? 'task.select' : 'session.select', { id })) messageTarget = null;
+}
+function revealMatch() {
+  if (!messageTarget || view !== 'chat') return;
+  const { id, side, messageID, index } = messageTarget;
+  if ((side ? task()?.id : active()?.id) !== id || (!side && task())) return;
+  const rows = document.querySelectorAll(side ? '.sidebody .message' : '.thread .message');
+  const row = Array.from(rows).find(node => node.dataset.owner === id &&
+    (messageID ? node.dataset.messageId === messageID : Number(node.dataset.index) === index));
+  if (!row) return;
+  row.classList.add('match');
+  if (messageTarget.reveal) {
+    row.scrollIntoView({ block: 'center' });
+    row.focus({ preventScroll: true });
+    messageTarget.reveal = false;
+  }
 }
 function sidebar() {
-  const query = sessionSearch.toLocaleLowerCase();
-  const matches = session => !query || String(session.title || '').toLocaleLowerCase().includes(query);
-  const visible = state.sessions.filter(session => !session.archived && matches(session));
+  const query = sessionSearch.trim().toLocaleLowerCase();
+  const matches = item => !query || conversationTitle(item).toLocaleLowerCase().includes(query);
+  const parents = new Map(state.sessions.filter(item => !item.archived).map(item => [item.id, item]));
+  const visible = [...parents.values()].filter(matches);
   const archived = state.sessions.filter(session => session.archived && matches(session));
-  const tasks = state.sideTasks.filter(item => !query || String(item.title || '').toLocaleLowerCase().includes(query));
-  const status = connectionStatus();
-  return `<aside class="sidebar" aria-label="Conversations"><div class="brand"><strong>Guardian</strong>${uiButton('Close', 'toggleSidebar', [], 'secondary mobile-only')}</div>
-    ${button('New conversation', 'session.new', {}, { className: 'primary new', reason: transitionPending() ? 'Wait for the mode change.' : '' })}
-    ${uiButton('Settings', 'openView', ['settings', 'connection'], 'navbtn', view === 'settings' ? 'aria-current="page"' : '')}
-    <label class="search-label" for="session-search">Search conversations</label><input class="search" id="session-search" type="search" data-draft="session-search" placeholder="Search…" value="${esc(sessionSearch)}">
-    <div class="session-list" data-scroll-key="sidebar">
-      ${visible.some(session => session.pinned) ? `<h2 class="list-heading">Pinned</h2>${visible.filter(session => session.pinned).map(sessionRow).join('')}` : ''}
-      <h2 class="list-heading">Conversations</h2>${visible.filter(session => !session.pinned).map(sessionRow).join('') || '<p class="sidebar-empty">No matching conversations</p>'}
-      ${tasks.length ? `<h2 class="list-heading">Side tasks</h2>${tasks.map(taskRow).join('')}` : ''}
-      ${archived.length ? `<h2 class="list-heading">Archived</h2>${archived.map(sessionRow).join('')}` : ''}
-    </div>
-    <button type="button" class="connection-summary" ${callAttrs('openView', ['settings', 'connection'])}><strong>${isConnectedMode() ? 'Connected mode' : 'Local only'}</strong><span>${isConnectedMode() ? status.label : 'This device · model APIs separate'}</span><span class="caption">${transitionPending() ? 'Mode change pending' : 'Connection settings'}</span></button>
+  const tasks = state.sideTasks.filter(item => parents.has(item.sessionID) && matches(item));
+  const group = (label, rows) => rows.length ? `<h2 class="list-heading">${label}</h2>${rows.join('')}` : '';
+  const groups = group(icon('pin') + tr("Pinned"), visible.filter(item => item.pinned).map(sessionRow)) +
+    group(tr("Conversations"), visible.filter(item => !item.pinned).map(sessionRow)) +
+    group(tr("Side tasks"), tasks.map(item => taskRow(item, parents.get(item.sessionID)))) +
+    messageMatches(parents, query) + group(tr("Archived"), archived.map(sessionRow));
+  return `<aside class="sidebar" aria-label="${tr("Conversations")}"><div class="brand"><strong>Guardian</strong>${uiButton(tr("Close"), 'toggleSidebar', [], 'secondary mobile-only')}</div>
+    ${button(icon('compose') + tr('New conversation') + '<kbd>⌘N</kbd>', 'session.new', {}, { className: 'new', reason: transitionPending() ? tr("Wait for the mode change.") : '' })}
+    <label class="search-label" for="session-search">${icon('search')}<span class="sr-only">${tr("Search conversations and side tasks")}</span><input class="search" id="session-search" type="search" data-draft="session-search" placeholder="${tr("Search chats and tasks")}" value="${esc(sessionSearch)}"></label>
+    <div class="session-list" data-scroll-key="sidebar">${groups || `<p class="sidebar-empty">${query ? tr("No results") : tr("No conversations yet")}</p>`}</div>
+    <footer class="sidebar-footer">
+      ${uiButton(icon('settings') + tr('Settings'), 'openView', ['settings', 'connection'], 'navbtn', view === 'settings' ? 'aria-current="page"' : '')}
+      <button type="button" class="connection-summary" ${tip(tr("Connection settings"))} ${callAttrs('openView', ['settings', 'connection'])}>${icon('device')}${isConnectedMode() ? tr("Connected") : tr("Local only")}<span>${transitionPending() ? tr("Switching…") : isConnectedMode() ? connectionStatus().label : tr("This Mac")}</span></button>
+    </footer>
   </aside>`;
 }
-function sidebarToggle() { return uiButton('Conversations', 'toggleSidebar', [], 'secondary mobile-only', 'aria-label="Open conversation sidebar"'); }
+function sidebarToggle() { return uiButton(tr("Conversations"), 'toggleSidebar', [], 'secondary mobile-only', tip(tr('Open conversation sidebar'))); }
 function executionBlockReason() {
-  if (transitionPending()) return 'Wait for the mode transition before starting work.';
-  if (isConnectedMode() && !connection.agrippa?.account?.id) return 'Sign in to Agrippa, or switch to Local only, before starting work in this mode.';
+  if (transitionPending()) return tr("Wait for the mode transition before starting work.");
+  if (isConnectedMode() && !connection.agrippa?.account?.id) return tr("Sign in to Agrippa, or switch to Local only, before starting work in this mode.");
   return '';
 }
 function sessionSyncSummary(session) {
   if (!session) return '';
   const metadata = list(connection.guardian?.sessions).find(item => item.logical_session_id === session.logicalSessionID);
   const reason = enableSyncReason();
-  return `<div class="session-sync"><span class="badge">${sessionBadge(session)}</span><span class="caption">${session.repairTicketID ? 'Changes are isolated from the active extension.' : session.logicalSessionID ? `Last committed revision: ${esc(metadata?.revision ?? 'not reported')}. Pending edits and live processes may not transfer.` : 'Only on this device. Sign-in does not enroll this conversation.'}</span>${!session.logicalSessionID && !session.repairTicketID ? button('Enable sync', 'guardian.enableSync', {}, { reason, label: 'Enable sync for this conversation' }) : ''}${!session.logicalSessionID && reason ? `<span class="disabled-reason">${esc(reason)}</span>` : ''}</div>`;
+  const canSync = !session.logicalSessionID && !session.repairTicketID;
+  const detail = session.repairTicketID ? tr("Changes are isolated from the active extension.") : session.logicalSessionID ?
+    `${tr("Last committed revision:")} ${esc(metadata?.revision ?? tr("not reported"))} · ${tr("Pending edits and live processes may not transfer.")}` :
+    tr("This conversation stays on this Mac until you enable sync.");
+  return `<details class="session-sync" data-detail-key="sync:${esc(session.id)}"><summary>${sessionBadge(session)} ${icon('down')}</summary>
+    <div class="sync-panel"><h3>${tr("Conversation sync")}</h3><p>${detail}</p>
+    ${session.workspacePath ? `<p class="caption">${esc(session.workspacePath)}</p>` : ''}
+    ${canSync && reason ? `<p class="disabled-reason">${esc(reason)}</p>` : ''}
+    ${canSync && !isOnline() ? uiButton(tr("Connection settings"), 'openView', ['settings', 'connection']) : canSync ? button(tr("Enable sync"), 'guardian.enableSync', {}, { reason, label: tr("Enable sync for this conversation") }) : ''}</div></details>`;
+}
+function workspaceChoice(session) {
+  if (!session || session.canonicalBinding || session.fork || session.logicalSessionID || session.messages?.length || session.repairTicketID) return '';
+  const path = session.workspacePath;
+  return `<div class="workspace-choice">${button(icon('folder') + (path ? tr("Change folder") : tr("Choose project folder")), 'conversation.workspace', { sessionID: session.id }, { reason: executionBlockReason() })}<span title="${esc(path)}">${path ? esc(path) : tr("Optional · choose before your first message")}</span></div>`;
+}
+function conversationOperations(session) {
+  return list(state.conversationIntents).filter(item => item.conversationID === session?.id || item.parentID === session?.id);
+}
+function operationUnresolved(item) { return !['complete', 'failed'].includes(item.status); }
+function conversationBusy(session) {
+  return !!state.runtimeStatuses?.[session?.id]?.active || conversationOperations(session).some(operationUnresolved) ||
+    list(state.pendingApprovals).some(item => item.gatewaySessionID === session?.id) ||
+    state.sideTasks.some(item => item.sessionID === session?.id && ['running', 'intervened', 'ending', 'summarizing'].includes(item.state));
+}
+function conversationContext(session) {
+  if (!session) return '';
+  const inherited = session.fork ? `<details class="inherited-context" data-detail-key="inherited:${esc(session.id)}"><summary>${tr("Inherited context · frozen at the selected parent reply")}</summary><p class="caption">${tr("Display provenance only. The runtime keeps the canonical model and tool history separately. Workspace files are shared, not isolated.")}</p>${messages(session.fork.inheritedMessages, null)}</details><div class="row-actions">${button(tr("Back to parent"), 'session.select', { id: session.fork.parentSessionID })}${session.canonicalBinding ? button(tr("Generate return summary"), 'conversation.summary.generate', { sessionID: session.id }, { reason: conversationBusy(session) ? tr("Wait for saved operations and running work to finish.") : executionBlockReason() }) : `<span class="disabled-reason">${tr("Legacy display-only hatch: execution is unavailable.")}</span>`}</div>` : '';
+  const remoteParent = !session.fork && session.canonicalParentID ? `<div class="notice"><p>${tr("Recovered canonical child. Its inherited display prefix is not available on this device.")}</p>${state.sessions.some(item => item.id === session.canonicalParentID) ? button(tr("Back to parent"), 'session.select', { id: session.canonicalParentID }) : `<p class="caption">${tr("The immediate parent is not available in this profile on this device.")}</p>`}${button(tr("Generate return summary"), 'conversation.summary.generate', { sessionID: session.id }, { reason: conversationBusy(session) ? tr("Wait for current operations.") : '' })}</div>` : '';
+  return inherited + remoteParent;
+}
+function conversationUpdates(session) {
+  if (!session) return '';
+  const operations = conversationOperations(session);
+  const pending = operations.filter(operationUnresolved).map(item => `<section class="notice warning" role="status"><p>${esc(tr(item.kind))} · ${esc(tr(item.status))}. ${item.status === 'cancel_requested' ? tr("Cancellation requested; waiting for terminal confirmation. Tools already run are not undone.") : tr("Check the original operation. Do not resend or recreate it.")}</p><div class="row-actions">${button(tr("Check status"), 'conversation.reconcile', { operationID: item.id })}${item.kind === 'submit' ? button(tr("Cancel this turn"), 'conversation.cancel', { sessionID: item.conversationID, operationID: item.id }) : ''}</div></section>`).join('');
+  const failure = operations.at(-1)?.status === 'failed';
+  const failureNotice = failure ? `<div class="notice warning" role="status">${tr("The saved operation failed. No successful continuation anchor was created. Tools already run may still have effects.")}</div>` : '';
+  const summaries = operations.filter(item => item.conversationID === session.id && item.kind === 'submit' && item.purpose === 'summary' && item.status === 'complete' && item.text);
+  const summary = summaries.at(-1);
+  const returned = summary && operations.some(item => item.kind === 'summaryAttach' && item.summaryOperationID === summary.id);
+  return pending + failureNotice + (summary && !returned ? `<div class="notice"><p>${tr("A generated summary is saved. Nothing has been sent to the parent.")}</p>${uiButton(tr("Preview return summary"), 'previewSummary', [session.id, summary.id])}</div>` : '');
+}
+function mainSendBlockReason(session = active()) {
+  return executionBlockReason() ||
+    (!session ? tr("Start a conversation first.") : '') ||
+    (!currentModel() ? tr("Choose an available model before sending.") : '') ||
+    (pendingMainSend ? tr("Sending…") : '') ||
+    (session?.fork && !session.canonicalBinding ? tr("This legacy hatch contains display provenance only; execution is unavailable.") : '') ||
+    (conversationBusy(session) ? tr("Wait for the current work to finish.") : '');
+}
+function modelSetup() {
+  const providers = !state.providers.length || state.providers.every(item => item.paused);
+  return uiButton(providers ? state.providers.length ? tr("Manage providers") : tr("Add a model provider") : tr("Choose a model"),
+    'openView', ['settings', providers ? 'providers' : 'models'], 'primary');
+}
+function emptyThread(session, blocked) {
+  if (!session && !blocked) return `<div class="empty">${button(tr("New conversation"), 'session.new', {}, { className: 'primary' })}</div>`;
+  if (blocked) return `<div class="empty"><h1>${tr("Connection")}</h1><p>${esc(blocked)}</p>${uiButton(tr("Connection settings"), 'openView', ['settings', 'connection'], 'primary')}</div>`;
+  if (!currentModel()) return `<div class="empty"><h1>${tr("Set up your first conversation")}</h1><p>${!state.providers.length ? tr("Connect a subscription or an API, then choose a model. You can write your message now.") : tr("Choose a model to send your message. Your draft will stay here.")}</p>${modelSetup()}</div>`;
+  return `<div class="empty"><h1>${session.fork ? tr("Continue from the selected reply") : tr("What are we working on?")}</h1></div>`;
+}
+function composerNotice(session, blocked, reason) {
+  if (!reason) return '';
+  const approvals = list(state.pendingApprovals).some(item => item.gatewaySessionID === session?.id);
+  const pending = conversationOperations(session).some(operationUnresolved);
+  const side = state.sideTasks.find(item => item.sessionID === session?.id && ['running', 'intervened', 'ending', 'summarizing'].includes(item.state));
+  if (approvals || pending) return `<div class="composer-block">${uiButton(approvals ? tr("Review pending command") : tr("View turn controls"), 'showTurn')}</div>`;
+  if (side) return `<div class="composer-block">${button(tr("View running side task"), 'task.select', { id: side.id })}</div>`;
+  if (!session?.messages?.length && (blocked || !currentModel() || !session)) return '';
+  return `<div class="composer-block" role="status"><span>${esc(reason)}</span>${blocked ? uiButton(tr("Connection settings"), 'openView', ['settings', 'connection']) : !currentModel() ? modelSetup() : ''}</div>`;
+}
+function showTurn() {
+  const node = document.querySelector('.thread .command-approval') || document.querySelector('.turn-updates');
+  node?.scrollIntoView({ block: 'center' });
+  node?.focus({ preventScroll: true });
 }
 function chat() {
   const session = active(), side = task(), blocked = executionBlockReason();
-  const open = list(state.openSessionIDs || [session?.id]).map(id => state.sessions.find(item => item.id === id && !item.archived)).filter(Boolean);
-  const tabs = open.map(item => `<div class="tab ${item.id === session?.id ? 'active' : ''}"><button type="button" class="tab-label" ${actionAttrs('session.select', { id: item.id })} ${item.id === session?.id ? 'aria-current="page"' : ''}>${esc(item.title || 'Untitled')}</button>${button('×', 'session.closeTab', { id: item.id }, { className: 'tab-close', label: `Close ${item.title || 'conversation'} tab` })}</div>`).join('');
-  const draft = sideTaskDraftOpen ? `<div class="side-task-draft"><label for="side-task-title">New side task</label><input id="side-task-title" data-draft="task-title:${esc(session?.id || 'new')}" placeholder="Describe the parallel task"><div class="row-actions">${uiButton('Cancel', 'cancelTaskDraft')}${uiButton('Start task', 'createSideTask', [], 'primary', blocked ? `disabled title="${esc(blocked)}"` : '')}</div></div>` : '';
+  const sendBlocked = mainSendBlockReason(session);
+  const open = list(state.openSessionIDs).map(id => state.sessions.find(item => item.id === id && !item.archived)).filter(Boolean);
+  if (session && !open.includes(session)) open.push(session);
+  const tabs = open.map(item => `<div class="tab ${item === session ? 'active' : ''}"><button type="button" class="tab-label" title="${esc(conversationTitle(item))}" ${actionAttrs('session.select', { id: item.id })} ${item === session ? 'aria-current="page"' : ''}>${esc(conversationTitle(item))}</button>${button('×', 'session.closeTab', { id: item.id }, { className: 'tab-close', label: `${tr("Close tab")} · ${item.title || tr("Conversation")}` })}</div>`).join('');
+  const taskBlock = blocked || (!session || session.fork ? tr("Use Continue on a completed reply to start a new branch.") : '');
+  const starting = pendingTaskStart?.sessionID === session?.id && !!pendingTaskStart;
+  const draft = sideTaskDraftOpen ? `<div class="side-task-draft"><label for="side-task-title">${tr("New side task")}</label><input id="side-task-title" data-draft="task-title:${esc(session?.id)}" placeholder="${tr("What should this task investigate?")}"><div class="row-actions"><span class="caption">${tr("Only the summary returns to this chat when you merge.")}</span>${uiButton(tr("Cancel"), 'cancelTaskDraft')}${uiButton(starting ? tr("Sending…") : tr("Start task"), 'createSideTask', [], 'primary', taskBlock || starting ? 'disabled' : '')}</div></div>` : '';
+  const approvals = list(state.pendingApprovals).filter(item => item.gatewaySessionID === session?.id).map(safetyApprovalCard).join('');
+  const updates = conversationUpdates(session) + approvals;
+  const empty = !session?.messages?.length && !updates;
+  const key = currentModel(), model = key ? modelLabel(key) : tr("Models");
   return `<main class="workspace">
-    <header class="workspace-header tabs">${sidebarToggle()}${tabs || '<strong class="untitled-tab">Conversation</strong>'}${side ? `<div class="tab side-tab"><span class="tab-label">Side task: ${esc(side.title)}</span>${button('×', 'task.closePane', {}, { className: 'tab-close', label: 'Close side task pane' })}</div>` : ''}</header>
+    <header class="workspace-header tabs">${sidebarToggle()}<nav class="tab-strip" data-scroll-key="tabs" aria-label="${tr("Open conversations")}">${tabs}</nav>${sessionSyncSummary(session)}</header>
     <div class="content ${side ? 'has-side' : ''}">
-      <section class="chat" aria-label="Conversation">
-        <div class="thread" data-scroll-key="thread:${esc(session?.id || 'new')}" data-follow="true">${sessionSyncSummary(session)}${list(state.pendingApprovals).map(safetyApprovalCard).join('')}${session?.messages?.length ? messages(session.messages, session.id) : `<div class="empty"><h1>What are we working on?</h1><p>Start a conversation or run a focused side task beside it.</p>${!state.modelHierarchy.length ? uiButton('Choose an execution model', 'openView', ['settings', 'models'], 'primary') : ''}</div>`}</div>
-        <div class="composer-wrap">${hierarchyPopoverOpen ? hierarchyPreview() : ''}
-          ${blocked ? `<div class="composer-block notice warning"><span>${esc(blocked)}</span>${uiButton('Connection settings', 'openView', ['settings', 'connection'])}</div>` : ''}
-          <div class="composer"><label class="sr-only" for="prompt">Message Guardian</label><textarea id="prompt" data-draft="prompt:${esc(session?.id || 'new')}" rows="2" placeholder="Message Guardian"></textarea>
-            <div class="composer-actions"><div class="row-actions">${uiButton('Agent', 'openView', ['settings', 'agent'], 'secondary', tip('Global agent settings'))}${uiButton('Models', 'toggleHierarchyPreview', [], 'secondary', `aria-expanded="${hierarchyPopoverOpen}"`)}${uiButton('Side task', 'startTask', [], 'secondary', blocked ? `disabled title="${esc(blocked)}"` : '')}</div>${uiButton('Send', 'sendMain', [], 'primary send', blocked ? `disabled title="${esc(blocked)}"` : '')}</div>${draft}
-            <div class="composer-meta"><span>${state.modelHierarchy.length ? 'Execution route configured' : 'No execution model selected'}</span><span>Enter to send · Shift+Enter for a new line</span></div>
+      <section class="chat ${empty ? 'fresh' : ''}" aria-label="${tr("Conversation")}">
+        <div class="thread" data-scroll-key="thread:${esc(session?.id || 'new')}" data-follow="true">${conversationContext(session)}${empty ? emptyThread(session, blocked) : messages(session?.messages, session?.id)}${updates ? `<div class="turn-updates" tabindex="-1">${updates}</div>` : ''}</div>
+        <div class="composer-wrap">
+          ${hierarchyPopoverOpen ? hierarchyPreview() : ''}
+          ${composerNotice(session, blocked, sendBlocked)}
+          ${workspaceChoice(session)}
+          <div class="composer">
+            ${draft}
+            <label class="sr-only" for="prompt">${tr("Message Agrippa")}</label><textarea id="prompt" data-draft="prompt:${esc(session?.id || 'new')}" rows="2" placeholder="${tr("Message Agrippa")}"></textarea>
+            <div class="composer-actions">
+              ${uiButton(`<span>${esc(key ? key.slice(key.indexOf('/') + 1) : tr("Models"))}</span>${icon('down')}`, 'toggleHierarchyPreview', [], 'secondary model-toggle', `aria-expanded="${hierarchyPopoverOpen}" ${tip(model)}`)}
+              ${uiButton(icon('settings') + tr("Agent"), 'openView', ['settings', 'agent'], 'secondary', tip(tr("Global agent settings")))}
+              ${uiButton(icon('branch') + tr("Side task"), 'startTask', [], 'secondary', taskBlock ? `disabled title="${esc(taskBlock)}"` : '')}
+              ${uiButton(tr("Send") + icon('up'), 'sendMain', [], 'primary send', sendBlocked ? `disabled title="${esc(sendBlocked)}"` : '')}
+            </div>
           </div>
+          <div class="composer-meta"><span>${tr("Enter to send · Shift+Enter for a new line")}</span></div>
         </div>
       </section>${side ? sidePane(side) : ''}
     </div>
@@ -88,27 +252,34 @@ function sidePane(item) {
   const locked = ['running', 'intervened', 'ending', 'summarizing', 'merged'].includes(item.state);
   const canEnd = ['running', 'intervened', 'completed'].includes(item.state);
   const blocked = executionBlockReason();
-  const reason = blocked || (locked ? 'Wait for this task to finish before sending another message.' : '');
-  const label = { ending: 'Finishing reply…', summarizing: 'Summarizing…', merged: 'Merged' }[item.state] || 'End & merge';
+  const waiting = pendingSideSend?.id === item.id;
+  const needsModel = item.state === 'needs model' && !currentModel();
+  const reason = blocked || (waiting ? tr("Sending…") : needsModel ? tr("Choose an available model before sending.") : '') || (locked ? tr("Wait for this task to finish before sending another message.") : '');
+  const label = { ending: tr("Finishing reply…"), summarizing: tr("Summarizing…"), merged: tr("Merged") }[item.state] || tr("End & merge");
   const visible = list(item.transcript).filter(message => message.role !== 'system');
-  return `<aside class="side" aria-label="Side task"><header class="sidehead"><div><strong>Side task</strong><span class="badge">${esc(item.state)}</span></div>${button('Back to conversation', 'task.closePane', {}, { label: 'Hide side task' })}</header>
-    <div class="sidebody" data-scroll-key="side:${esc(item.id)}" data-follow="true"><h2>${esc(item.title)}</h2>${visible.length ? messages(visible, item.id) : `<p class="caption">Preparing this side task…</p>${runtimeStatusMarkup(item.id)}`}</div>
-    <div class="side-composer-wrap"><label class="sr-only" for="taskprompt">Message side task</label><textarea id="taskprompt" data-draft="taskprompt:${esc(item.id)}" placeholder="Message side task" rows="2" ${reason ? `disabled title="${esc(reason)}"` : ''}></textarea><div class="side-tools">${uiButton('Send', 'sendTask', [], 'primary', reason ? `disabled title="${esc(reason)}"` : '')}${button('Intervene', 'task.intervene', { id: item.id }, { reason: item.state === 'running' ? blocked : 'Only available while the task is running.' })}${button(label, 'task.end', { id: item.id }, { reason: canEnd ? blocked : 'This task cannot be ended again.' })}</div><p class="caption">Context from this conversation. End & merge waits for the reply, then summarizes into the parent.</p></div>
+  return `<aside class="side" aria-label="${tr("Side task")}"><header class="sidehead"><div><strong>${tr("Side task")}</strong><span class="badge">${esc(tr(item.state))}</span></div>${button(tr("Back to conversation"), 'task.closePane', {}, { label: tr("Hide side task") })}</header>
+    <div class="sidebody" data-scroll-key="side:${esc(item.id)}" data-follow="true"><h2>${esc(item.title)}</h2>${visible.length ? messages(visible, item.id) : `<p class="caption">${tr("Preparing this side task…")}</p>${runtimeStatusMarkup(item.id)}`}${list(state.pendingApprovals).filter(approval => approval.gatewaySessionID === item.id).map(safetyApprovalCard).join('')}</div>
+    <div class="side-composer-wrap">
+      ${item.state === 'merged' ? `<p>${tr('The summary is in the parent conversation.')}</p>${button(tr('Back to conversation'), 'task.closePane')}` : `
+      ${needsModel ? modelSetup() : ''}
+      <label class="sr-only" for="taskprompt">${tr("Message side task")}</label><textarea id="taskprompt" data-draft="taskprompt:${esc(item.id)}" placeholder="${tr('Message side task')}" rows="2" ${reason && !waiting ? `disabled title="${esc(reason)}"` : ''}></textarea><div class="side-tools">${uiButton(tr("Send"), 'sendTask', [], 'primary', reason ? `disabled title="${esc(reason)}"` : '')}${item.state === 'running' ? button(tr("Intervene"), 'task.intervene', { id: item.id }, { reason: blocked, label: tr("Mark this task as intervened. This does not stop it.") }) : ''}${button(label, 'task.end', { id: item.id }, { reason: canEnd ? blocked : tr("This task cannot be ended again.") })}</div><p class="caption">${tr("Context from this conversation. End & merge waits for the reply, then summarizes into the parent.")}</p>`}</div>
   </aside>`;
 }
 function messages(items, owner) {
   const xs = list(items);
-  let last = -1;
-  for (let index = xs.length - 1; index >= 0; index--) if (xs[index].role === 'assistant') { last = index; break; }
   const markup = xs.map((message, index) => {
     const role = ['assistant', 'user', 'system'].includes(message.role) ? message.role : 'system';
     const content = role === 'assistant' ? renderModelText(message.text) : esc(message.text).replace(/\n/g, '<br>');
-    return `<div class="message ${role}"><span class="message-role">${role === 'assistant' ? 'Guardian' : role === 'user' ? 'You' : 'System'}</span>${content}</div>${owner && index === last ? runtimeStatusMarkup(owner) : ''}`;
+    const session = state.sessions.find(item => item.id === owner);
+    const canHatch = session && message.canonicalAnchor?.conversationID === owner && message.completion === 'complete' && role === 'assistant' && message.text?.trim();
+    const hatch = canHatch ? uiButton(tr("Continue…"), 'chooseContinuation', [owner, message.id], 'secondary', conversationBusy(session) ? `disabled title="${tr('Wait for this conversation to become idle.')}"` : '') : '';
+    const copy = message.text && role === 'assistant' ? uiButton(tr("Copy reply"), 'copyReply', [owner, index], 'copy-reply') : '';
+    return `<div tabindex="-1" data-owner="${esc(owner)}" data-index="${index}" class="message ${role}" data-message-id="${esc(message.id || '')}"><span class="message-role">${role === 'assistant' ? 'Agrippa' : role === 'user' ? tr("You") : tr('System')}</span>${content}${hatch || copy ? `<div class="row-actions">${copy}${hatch}</div>` : ''}</div>`;
   }).join('');
-  return markup + (owner && last < 0 ? runtimeStatusMarkup(owner) : '');
+  return markup + (owner ? runtimeStatusMarkup(owner) : '');
 }
 function processLabel(phase) {
-  return { thinking: 'Thinking', writing: 'Writing response', running: 'Running command', reading: 'Reading files', searching: 'Searching files', writing_file: 'Writing files', tool: 'Using tool', waiting: 'Waiting for approval', ready: 'Response complete', error: 'Stopped' }[phase] || phase;
+  return { thinking: tr("Thinking"), writing: tr("Writing response"), running: tr("Running command"), reading: tr("Reading files"), searching: tr("Searching files"), writing_file: tr("Writing files"), tool: tr("Using tool"), waiting: tr("Waiting for approval"), ready: tr("Response complete"), error: tr("Stopped") }[phase] || phase;
 }
 function processElapsed(iso) {
   const date = new Date(iso).getTime();
@@ -121,43 +292,117 @@ function runtimeStatusMarkup(id) {
   if (!status) return '';
   const phase = String(status.phase || 'thinking');
   const steps = list(status.steps).length ? status.steps : [{ phase, detail: status.detail, active: status.active }];
-  const rows = steps.map(step => `<div class="trace-step ${step.active ? 'active' : ''}"><strong>${esc(processLabel(step.phase || 'tool'))}</strong>${step.detail ? `<span class="trace-detail">${esc(step.detail)}</span>` : ''}</div>`).join('');
+  const rows = steps.map(step => `<div class="trace-step ${step.active ? 'active' : ''}"><strong>${esc(processLabel(step.phase || 'tool'))}</strong>${step.detail ? `<span class="trace-detail">${esc(tr(step.detail))}</span>` : ''}</div>`).join('');
   return `<details class="process-trace ${['error', 'waiting'].includes(phase) ? phase : ''}" data-detail-key="trace:${esc(id)}" ${status.active ? 'open' : ''}><summary>${esc(processLabel(phase))}${status.active ? ` <span class="process-elapsed" data-started="${esc(status.startedAt || status.updatedAt || '')}">${processElapsed(status.startedAt || status.updatedAt)}</span>` : ''}</summary><div class="trace-steps">${rows}</div></details>`;
 }
 function safetyApprovalCard(approval) {
-  return `<section class="command-approval ${approval.reviewerFailure ? 'review-failed' : ''}"><div class="section-heading"><strong>${approval.reviewerFailure ? 'Review failed — approval required' : 'Command approval required'}</strong></div><pre>${esc(approval.command)}</pre><p>${esc(approval.reason)}</p>${approval.reviewerFailure ? `<p><strong>Reviewer unavailable:</strong> ${esc(approval.reviewerFailure)}</p>` : ''}<details data-detail-key="approval:${esc(approval.id)}"><summary>Why does Guardian want this?</summary><p>${esc(approval.context || 'No additional context.')}</p></details><div class="row-actions">${button('Reject', 'command.reject', { id: approval.id })}${button('Approve command', 'command.approve', { id: approval.id }, { className: 'primary' })}</div></section>`;
+  return `<section tabindex="-1" class="command-approval ${approval.reviewerFailure ? 'review-failed' : ''}"><div class="section-heading"><strong>${approval.reviewerFailure ? tr("Review failed — approval required") : tr("Command approval required")}</strong></div><pre>${esc(approval.command)}</pre><p>${esc(approval.reason)}</p>${approval.reviewerFailure ? `<p><strong>${tr("Reviewer unavailable:")}</strong> ${esc(approval.reviewerFailure)}</p>` : ''}<details data-detail-key="approval:${esc(approval.id)}"><summary>${tr("Why does Guardian want this?")}</summary><p>${esc(approval.context || tr("No additional context."))}</p></details><div class="row-actions">${button(tr("Reject"), 'command.reject', { id: approval.id })}${button(tr("Approve command"), 'command.approve', { id: approval.id }, { className: 'primary' })}</div></section>`;
+}
+function copyReply(owner, index) {
+  const items = owner === null ? active()?.fork?.inheritedMessages : owner === active()?.id ? active()?.messages : task()?.transcript?.filter(message => message.role !== 'system');
+  const message = items?.[index];
+  if (message?.role === 'assistant') copyText(message.text);
 }
 function hierarchyPreview() {
-  return `<section class="hierarchy-popover" aria-label="Model hierarchy"><div class="section-heading"><h2>Execution model priority</h2>${uiButton('Close', 'toggleHierarchyPreview')}</div>${state.modelHierarchy.map((key, index) => `<div class="model-row"><span class="rank">${index + 1}</span><span>${esc(modelLabel(key))}</span></div>`).join('') || '<p>No execution route selected.</p>'}${uiButton('Edit model routes', 'openView', ['settings', 'models'], 'primary')}</section>`;
+  return `<section class="hierarchy-popover" aria-label="${tr("Execution models")}">
+    <div class="section-heading"><h2>${tr("Execution models")}</h2>${uiButton(tr("Close"), 'toggleHierarchyPreview')}</div>
+    ${modelModes()}
+    ${state.preferences.singleModelMode ? '' : routeRows(state.modelHierarchy)}
+    ${catalogPicker()}
+    ${uiButton(tr("Model settings"), 'openView', ['settings', 'models'])}</section>`;
 }
-function toggleHierarchyPreview() { hierarchyPopoverOpen = !hierarchyPopoverOpen; render(); }
-function startTask() { if (executionBlockReason()) return; sideTaskDraftOpen = true; render(); document.getElementById('side-task-title')?.focus(); }
+function fitModelPicker() {
+  const picker = document.querySelector('.hierarchy-popover');
+  if (!picker) return;
+  const trigger = document.querySelector('.composer').getBoundingClientRect();
+  const bounds = document.querySelector('.chat').getBoundingClientRect();
+  picker.style.bottom = `${bounds.bottom - trigger.top + 6}px`;
+  picker.style.maxHeight = `${Math.max(100, trigger.top - bounds.top - 16)}px`;
+}
+window.addEventListener?.('resize', fitModelPicker);
+function toggleHierarchyPreview() {
+  hierarchyPopoverOpen = !hierarchyPopoverOpen;
+  modelSearch = '';
+  discardDrafts('model-search');
+  render();
+  document.querySelector(hierarchyPopoverOpen ? '.hierarchy-popover button' : '.model-toggle')?.focus();
+}
+function startTask() { if (executionBlockReason() || !active() || active().fork) return; hierarchyPopoverOpen = false; sideTaskDraftOpen = true; render(); document.getElementById('side-task-title')?.focus(); }
 function cancelTaskDraft() { sideTaskDraftOpen = false; render(); document.getElementById('prompt')?.focus(); }
 function createSideTask() {
   const field = document.getElementById('side-task-title'), title = field?.value.trim(), parent = active();
-  if (!title || !parent || executionBlockReason()) return;
-  if (send('task.start', { title, sessionID: parent.id })) { field.value = ''; sideTaskDraftOpen = false; render(); }
+  if (!title) { field?.focus(); return; }
+  if (!parent || parent.fork || executionBlockReason() || pendingTaskStart) return;
+  pendingTaskStart = { sessionID: parent.id, field, value: field.value, prior: new Set(state.sideTasks.map(item => item.id)) };
+  send('task.start', { title, sessionID: parent.id });
+}
+function acknowledgeSideWork() {
+  const start = pendingTaskStart;
+  if (start) {
+    const created = state.sideTasks.some(item => item.sessionID === start.sessionID && !start.prior.has(item.id) && item.title === start.value.trim());
+    if (created && start.field.value === start.value) {
+      start.field.value = '';
+      if (start.sessionID === state.selectedSessionID) sideTaskDraftOpen = false;
+    }
+    if (created || !state.sessions.some(item => item.id === start.sessionID)) pendingTaskStart = null;
+  }
+  const pending = pendingSideSend;
+  if (!pending) return;
+  const side = state.sideTasks.find(item => item.id === pending.id);
+  if (!side) { pendingSideSend = null; return; }
+  const accepted = list(side.transcript).slice(pending.count).some(item => item.role === 'user' && item.text === pending.value.trim());
+  if (!accepted) return;
+  if (pending.field.value === pending.value) pending.field.value = '';
+  pendingSideSend = null;
 }
 function sendMain() {
-  const field = document.getElementById('prompt'), text = field?.value.trim();
-  if (!text || executionBlockReason()) return;
-  if (send('message.send', { text })) field.value = '';
+  const field = document.getElementById('prompt'), text = field?.value.trim(), session = active();
+  if (!text) { field?.focus(); return; }
+  if (mainSendBlockReason(session)) return;
+  pendingMainSend = { owner: connection.runtimeOwner, sessionID: session?.id, field, value: field.value,
+    count: list(session?.messages).length, messageIDs: new Set(list(session?.messages).map(item => item.id).filter(Boolean)) };
+  if (!send('message.send', { text, sessionID: session?.id })) { pendingMainSend = null; render(); }
+}
+function acknowledgeMainSend() {
+  const pending = pendingMainSend;
+  if (!pending || pending.owner !== connection.runtimeOwner) return;
+  const session = state.sessions.find(item => item.id === pending.sessionID);
+  if (!session) { pendingMainSend = null; return; }
+  // A periodic push, old identical text or another conversation is not an ACK.
+  // Native's published user row confirms admission, not model success. An
+  // unknown/failed runtime intent still keeps its own fence.
+  const accepted = list(session?.messages).slice(pending.count).some(item => item.role === 'user' &&
+    String(item.text).trim() === pending.value.trim() && (!item.id || !pending.messageIDs.has(item.id)));
+  if (!accepted) return;
+  // The user may already be writing a different draft, even in another tab.
+  if (pending.field.value === pending.value) pending.field.value = '';
+  pendingMainSend = null;
 }
 function sendTask() {
   const item = task(), field = document.getElementById('taskprompt'), text = field?.value.trim();
-  if (!item || !text || field.disabled || executionBlockReason()) return;
-  if (send('task.message', { id: item.id, text })) field.value = '';
+  if (!text) { field?.focus(); return; }
+  if (!item || field.disabled || executionBlockReason() || pendingSideSend) return;
+  pendingSideSend = { id: item.id, count: list(item.transcript).length, field, value: field.value };
+  send('task.message', { id: item.id, text });
 }
 function openView(next, tab) {
   const nextTab = tab === 'agrippa' ? 'connection' : tab || settingTab;
+  const enteringModels = next === 'settings' && nextTab === 'models' && (view !== 'settings' || settingTab !== 'models');
   if (next !== view || nextTab !== settingTab) clearVisibleSecrets();
   if (next !== 'settings' || nextTab !== 'providers') providerForm = null;
+  if (enteringModels) { modelSearch = ''; discardDrafts('model-search'); }
   view = next;
   settingTab = nextTab;
   openMenu = null;
   hierarchyPopoverOpen = false;
   sidebarOpen = false;
+  // Entry is the only automatic request trigger; renders and state pushes never retry.
+  if (enteringModels && eligibleCodexProviders().length && !connection.codexVersion?.status && !codexVersionPending()) send('codex.version.refresh', {});
   render();
+  if (next === 'chat') {
+    const field = document.getElementById(task() ? 'taskprompt' : 'prompt');
+    if (field && !field.disabled) field.focus({ preventScroll: true });
+  }
 }
 function toggleSidebar() { sidebarOpen = !sidebarOpen; render(); }
 
@@ -214,12 +459,12 @@ function openEditor(kind, title, values, id) {
   if (!openMenu) rememberFocus();
   openMenu = null; editor = { kind, title, values, id }; render(); document.getElementById('editor-title')?.focus();
 }
-function renameSession(id) { const item = state.sessions.find(session => session.id === id); if (item) openEditor('session', 'Rename conversation', { title: item.title }, id); }
-function renameProvider(id) { const item = state.providers.find(provider => provider.id === id); if (item) openEditor('provider', 'Rename provider', { title: item.title }, id); }
-function addMemory() { openEditor('memory', 'Add memory', { title: '' }); }
-function editMemory(id) { const item = list(state.memories).find(memory => memory.id === id); if (item) openEditor('memory', 'Edit memory', { title: item.text }, id); }
-function addSkill() { openEditor('skill', 'Create skill', { title: '', content: '' }); }
-function editSkill(id) { const item = list(state.skills).find(skill => skill.id === id); if (item) openEditor('skill', 'Edit skill', { title: item.name, content: item.content }, id); }
+function renameSession(id) { const item = state.sessions.find(session => session.id === id); if (item) openEditor('session', tr("Rename conversation"), { title: item.title }, id); }
+function renameProvider(id) { const item = state.providers.find(provider => provider.id === id); if (item) openEditor('provider', tr("Rename provider"), { title: item.title }, id); }
+function addMemory() { openEditor('memory', tr("Add memory"), { title: '' }); }
+function editMemory(id) { const item = list(state.memories).find(memory => memory.id === id); if (item) openEditor('memory', tr("Edit memory"), { title: item.text }, id); }
+function addSkill() { openEditor('skill', tr("Create skill"), { title: '', content: '' }); }
+function editSkill(id) { const item = list(state.skills).find(skill => skill.id === id); if (item) openEditor('skill', tr("Edit skill"), { title: item.name, content: item.content }, id); }
 function saveEditor() {
   const title = document.getElementById('editor-title')?.value.trim();
   if (!title || !editor) return;
@@ -236,7 +481,38 @@ function saveEditor() {
   send(...actions[kind]);
   restoreFocus();
 }
+function chooseContinuation(sessionID, messageID) {
+  const session = state.sessions.find(item => item.id === sessionID);
+  const message = session?.messages.find(item => item.id === messageID);
+  if (!session || !message?.canonicalAnchor || conversationBusy(session)) return;
+  rememberFocus();
+  hatchChoice = { operationID: operationID(), parentSessionID: sessionID, parentMessageID: messageID,
+    expectedRevision: session.transcriptRevision, title: `Hatched: ${session.title || 'conversation'}`.slice(0, 200) };
+  render(); document.querySelector('[data-call="continueHere"]')?.focus();
+}
+function continueHere() {
+  const parent = hatchChoice?.parentSessionID;
+  hatchChoice = null; returnFocus = null; continueHereSessionID = parent || null;
+  if (parent && state.selectedSessionID !== parent) send('session.select', { id: parent });
+  render();
+}
+function continueHatched() {
+  if (!hatchChoice) return;
+  send('conversation.hatch', { ...hatchChoice });
+}
+function previewSummary(sessionID, summaryOperationID) {
+  const item = list(state.conversationIntents).find(item => item.id === summaryOperationID && item.conversationID === sessionID && item.purpose === 'summary' && item.status === 'complete');
+  if (!item) return;
+  rememberFocus(); summaryPreview = { sessionID, summaryOperationID, operationID: operationID(), text: item.text };
+  render(); document.querySelector('[data-call="closeDialog"]')?.focus();
+}
+function confirmSummaryReturn() {
+  if (!summaryPreview) return;
+  const { sessionID, summaryOperationID, operationID } = summaryPreview;
+  send('conversation.summary.attach', { sessionID, summaryOperationID, operationID });
+}
 function closeDialog() {
+  hatchChoice = null; summaryPreview = null;
   pendingDeleteSessionID = null;
   confirmProviderID = null;
   editor = null;
@@ -245,15 +521,25 @@ function closeDialog() {
   render(); restoreFocus();
 }
 function menu() {
+  if (hatchChoice) {
+    const pending = list(state.conversationIntents).find(item => item.id === hatchChoice.operationID);
+    const session = state.sessions.find(item => item.id === hatchChoice.parentSessionID);
+    const stale = session?.transcriptRevision !== hatchChoice.expectedRevision;
+    return dialogMarkup(tr("Where do you want to continue?"), `<p>${tr("The child inherits canonical model and tool context through this completed reply. Creating it sends no prompt. Your parent draft stays here; the child starts with its own empty draft.")}</p><p class="caption">${tr("Workspace references are shared; active processes and approvals are not copied.")}</p>${pending ? `<p role="status">${tr("Saved operation:")} ${esc(tr(pending.status))}${tr(". Close this dialog to check its status in the parent.")}</p>` : stale ? `<p role="alert">${tr("The parent changed. Close and choose a reply again.")}</p>` : ''}`, `${uiButton(tr("Continue here"), 'continueHere')}${uiButton(tr("Continue in hatched conversation"), 'continueHatched', [], 'primary', pending || stale ? 'disabled' : '')}`);
+  }
+  if (summaryPreview) {
+    const pending = list(state.conversationIntents).find(item => item.id === summaryPreview.operationID);
+    return dialogMarkup(tr("Return summary to parent?"), `<p>${tr("Only this saved summary will be queued for the immediate parent's next turn. No automatic merge, prompt submission, or rewrite of past context.")}</p><pre class="summary-preview">${esc(summaryPreview.text)}</pre>${pending ? `<p role="status">${tr("Return operation:")} ${esc(tr(pending.status))}</p>` : ''}`, `${uiButton(tr("Cancel"), 'closeDialog')}${uiButton(tr("Confirm return to parent"), 'confirmSummaryReturn', [], 'primary', pending ? 'disabled' : '')}`);
+  }
   if (pendingDeleteSessionID) {
     const session = state.sessions.find(item => item.id === pendingDeleteSessionID);
-    return dialogMarkup('Delete conversation?', `<p>“${esc(session?.title || 'This conversation')}” and its side tasks will be permanently deleted. This cannot be undone.</p>`, `${uiButton('Cancel', 'cancelSessionDelete')}${uiButton('Delete', 'confirmSessionDelete', [], 'primary confirm-delete')}`, true);
+    return dialogMarkup(tr("Delete conversation?"), `<p>“${esc(session?.title || tr("This conversation"))}${tr("” and its side tasks will be permanently deleted. This cannot be undone.")}</p>`, `${uiButton(tr("Cancel"), 'cancelSessionDelete')}${uiButton(tr("Delete"), 'confirmSessionDelete', [], 'primary confirm-delete')}`, true);
   }
-  if (confirmProviderID) return dialogMarkup('Delete provider?', '<p>This removes the provider and its execution routes. You can add it again later.</p>', `${uiButton('Cancel', 'closeDialog')}${uiButton('Delete provider', 'deleteProviderConfirmed', [], 'primary confirm-delete')}`, true);
-  if (editor) return dialogMarkup(editor.title, `<form id="editor-form" data-submit="editor"><label>${editor.kind === 'memory' ? 'Memory' : 'Name'}<input id="editor-title" data-draft="editor-title" value="${esc(editor.values.title)}" required></label>${editor.kind === 'skill' ? `<label>Instructions<textarea id="editor-content" data-draft="editor-content" rows="7" required>${esc(editor.values.content)}</textarea></label>` : ''}</form>`, `${uiButton('Cancel', 'closeDialog')}<button type="submit" form="editor-form" class="primary">Save</button>`);
+  if (confirmProviderID) return dialogMarkup(tr("Delete provider?"), `<p>${tr("This removes the provider and its execution routes. You can add it again later.")}</p>`, `${uiButton(tr("Cancel"), 'closeDialog')}${uiButton(tr("Delete provider"), 'deleteProviderConfirmed', [], 'primary confirm-delete')}`, true);
+  if (editor) return dialogMarkup(editor.title, `<form id="editor-form" data-submit="editor"><label>${editor.kind === 'memory' ? tr("Memory") : tr("Name")}<input id="editor-title" data-draft="editor-title" value="${esc(editor.values.title)}" required></label>${editor.kind === 'skill' ? `<label>${tr("Instructions")}<textarea id="editor-content" data-draft="editor-content" rows="7" required>${esc(editor.values.content)}</textarea></label>` : ''}</form>`, `${uiButton(tr("Cancel"), 'closeDialog')}<button type="submit" form="editor-form" class="primary">${tr("Save")}</button>`);
   const session = state.sessions.find(item => item.id === openMenu);
   if (!session) return '';
-  return `<div class="menu" role="menu" aria-label="Conversation actions" style="left:${menuPoint.x}px;top:${menuPoint.y}px">${uiButton('Rename', 'renameSession', [session.id], 'menuitem', 'role="menuitem"')}${uiButton(session.pinned ? 'Unpin' : 'Pin', 'sessionMenuAction', ['session.pin', session.id], 'menuitem', 'role="menuitem"')}${uiButton(session.archived ? 'Restore' : 'Archive', 'sessionMenuAction', ['session.archive', session.id], 'menuitem', 'role="menuitem"')}${uiButton('Duplicate', 'duplicateSession', [session.id], 'menuitem', 'role="menuitem"')}${uiButton('Delete', 'deleteSession', [session.id], 'menuitem danger', 'role="menuitem"')}</div>`;
+  return `<div class="menu" role="menu" aria-label="${tr("Conversation actions")}" style="left:${menuPoint.x}px;top:${menuPoint.y}px">${uiButton(tr("Rename"), 'renameSession', [session.id], 'menuitem', 'role="menuitem"')}${uiButton(session.pinned ? tr("Unpin") : tr("Pin"), 'sessionMenuAction', ['session.pin', session.id], 'menuitem', 'role="menuitem"')}${uiButton(session.archived ? tr("Restore") : tr("Archive"), 'sessionMenuAction', ['session.archive', session.id], 'menuitem', 'role="menuitem"')}${session.fork ? '' : uiButton(tr("Duplicate"), 'duplicateSession', [session.id], 'menuitem', 'role="menuitem"')}${button(tr("Export Markdown…"), 'session.export', { id: session.id }, { className: 'menuitem' })}${uiButton(tr("Delete"), 'deleteSession', [session.id], 'menuitem danger', 'role="menuitem"')}</div>`;
 }
 function dialogMarkup(title, body, actions, alert = false) {
   return `<div class="confirm-scrim"><section class="confirm-card" role="${alert ? 'alertdialog' : 'dialog'}" aria-modal="true" aria-labelledby="dialog-title" aria-describedby="dialog-body"><h2 id="dialog-title">${esc(title)}</h2><div id="dialog-body">${body}</div><div class="confirm-actions">${actions}</div></section></div>`;
@@ -270,18 +556,30 @@ function discardDrafts(prefix) {
   });
 }
 function resetPrivateSurface() {
+  if (pendingMainSend) pendingMainSend.field.value = '';
+  pendingMainSend = null; continueHereSessionID = null;
+  pendingSideSend = null; pendingTaskStart = null; lastNavigation = '';
   clearVisibleSecrets();
-  draftNodes.forEach(node => { node.value = ''; });
-  draftNodes.clear(); scrollPositions.clear();
+  discardDrafts('');
+  codexVersionInFlight = false;
+  codexVersionRequestState = '';
+  scrollPositions.clear();
   editor = null; confirmProviderID = null; pendingDeleteSessionID = null; openMenu = null;
+  hatchChoice = null; summaryPreview = null;
   providerForm = null; sideTaskDraftOpen = false; sessionSearch = '';
+  modelSearch = ''; messageTarget = null; hierarchyPopoverOpen = false;
 }
 function noticeMarkup() {
-  if (actionNotice) return `<div class="noticebar ${actionNotice.tone}" role="${actionNotice.tone === 'error' ? 'alert' : 'status'}"><span>${esc(actionNotice.text)}</span>${uiButton('Dismiss', 'dismissNotice')}</div>`;
-  if (pendingOperation) return `<div class="noticebar pending" role="status"><span>Request sent: ${esc(pendingOperation.action)}. Waiting for native confirmation.</span></div>`;
+  if (actionNotice) return `<div class="noticebar ${actionNotice.tone}" role="${actionNotice.tone === 'error' ? 'alert' : 'status'}"><span>${esc(actionNotice.text)}</span>${uiButton(tr("Dismiss"), 'dismissNotice')}</div>`;
+  if (pendingOperation) return `<div class="noticebar pending" role="status"><span>${tr("Request sent:")} ${esc(pendingOperation.action)}${tr(". Waiting for native confirmation.")}</span></div>`;
   return '';
 }
 function dismissNotice() { actionNotice = null; render(); }
+function fitPrompt(field) {
+  if (!field) return;
+  field.style.height = 'auto';
+  if (field.value) field.style.height = `${field.scrollHeight}px`;
+}
 function render() {
   if (composing) { renderDeferred = true; return; }
   const root = document.getElementById('root');
@@ -301,8 +599,15 @@ function render() {
     if (!existing) return;
     existing.disabled = placeholder.disabled;
     existing.placeholder = placeholder.placeholder;
+    for (const name of ['title', 'aria-label']) {
+      if (placeholder.hasAttribute(name)) existing.setAttribute(name, placeholder.getAttribute(name));
+      else existing.removeAttribute(name);
+    }
     placeholder.replaceWith(existing);
   });
+  fitPrompt(document.getElementById('prompt'));
+  // Reused draft nodes need explicit automatic-version updates.
+  document.querySelectorAll('[data-input="model-comparison-version"]').forEach(reconcileModelComparisonVersion);
   // Secret nodes are kept only in a local render variable. Reuse their exact DOM
   // node in the same open form; never read/copy the password during a receive.
   secrets.forEach(existing => {
@@ -311,12 +616,12 @@ function render() {
     else existing.value = '';
   });
   document.querySelectorAll('[data-detail-key]').forEach(node => { if (details.has(node.dataset.detailKey)) node.open = details.get(node.dataset.detailKey); });
-  if (pendingDeleteSessionID || confirmProviderID || editor) document.querySelector('.app-shell')?.setAttribute('inert', '');
+  if (pendingDeleteSessionID || confirmProviderID || editor || hatchChoice || summaryPreview) document.querySelector('.app-shell')?.setAttribute('inert', '');
   const focus = findFocus(identity);
   if (focus && !focus.disabled) {
     focus.focus({ preventScroll: true });
     if (selection && focus.setSelectionRange) focus.setSelectionRange(...selection);
-  } else if (identity && !pendingDeleteSessionID && !confirmProviderID && !editor) {
+  } else if (identity && !pendingDeleteSessionID && !confirmProviderID && !editor && !continueHereSessionID) {
     fallbackFocus()?.focus({ preventScroll: true });
   }
   document.querySelectorAll('[data-scroll-key]').forEach(node => {
@@ -324,6 +629,19 @@ function render() {
     if (prior) { node.scrollTop = prior.follow ? node.scrollHeight : prior.top; node.scrollLeft = prior.left; }
     else if (node.dataset.follow === 'true') node.scrollTop = node.scrollHeight;
   });
+  const locationKey = view === 'chat' ? `chat:${state.selectedSessionID}` : `settings:${settingTab}`;
+  if (lastNavigation !== locationKey) {
+    document.querySelector(view === 'chat' ? '.tab.active' : '.settings-link.selected')?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+    lastNavigation = locationKey;
+  }
+  fitModelPicker();
+  revealMatch();
+  if (continueHereSessionID && continueHereSessionID === active()?.id && view === 'chat') {
+    const thread = document.querySelector('.thread');
+    if (thread) thread.scrollTop = thread.scrollHeight;
+    document.getElementById('prompt')?.focus({ preventScroll: true });
+    continueHereSessionID = null;
+  }
   if (pendingArchiveFocusID) {
     const row = Array.from(document.querySelectorAll('[data-session-id]')).find(node => node.dataset.sessionId === pendingArchiveFocusID);
     row?.scrollIntoView({ block: 'nearest' });
@@ -385,8 +703,9 @@ function dropHierarchy(event, index) {
 }
 
 const uiHandlers = {
-  openView, toggleSidebar, requestMode, submitAgrippa, showProviderForm, createCodexProvider,
-  copyProviderCode, copySetupCommand, renameProvider, confirmDeleteProvider,
+  locateMessage, copyReply, showTurn, chooseContinuation, continueHere, continueHatched, previewSummary, confirmSummaryReturn,
+  openView, toggleSidebar, requestMode, submitAgrippa, showProviderForm, showProviderCredentials, createCodexProvider, authorizeCredentialVault,
+  copyProviderCode, copySetupCommand, compareProviderModels, renameProvider, confirmDeleteProvider,
   toggleHierarchyPreview, startTask, cancelTaskDraft, createSideTask, sendMain, sendTask,
   openSessionMenu, sessionMenuAction, duplicateSession, deleteSession, cancelSessionDelete,
   confirmSessionDelete, closeDialog, deleteProviderConfirmed, renameSession,
@@ -394,19 +713,41 @@ const uiHandlers = {
 };
 document.addEventListener('click', event => {
   const control = event.target.closest?.('[data-action], [data-call]');
+  if (hierarchyPopoverOpen && !event.target.closest?.('.hierarchy-popover, .model-toggle')) {
+    hierarchyPopoverOpen = false;
+    document.querySelector('.hierarchy-popover')?.remove();
+    document.querySelector('.model-toggle')?.setAttribute('aria-expanded', 'false');
+  }
+  const sync = document.querySelector('.session-sync');
+  if (sync && !sync.contains(event.target)) sync.open = false;
   if (control && !control.disabled) {
+    if (control.dataset.call === 'copyCode') {
+      copyText(control.closest('.code-block').querySelector('code').textContent);
+      return;
+    }
+    if (openMenu && !control.closest('.menu') && control.dataset.call !== 'openSessionMenu') openMenu = null;
+    if (control.dataset.action === 'session.export') openMenu = null;
+    if (control.dataset.action === 'session.new') {
+      sessionSearch = '';
+      discardDrafts('session-search');
+    }
+    if (['session.select', 'session.new', 'task.select'].includes(control.dataset.action)) messageTarget = null;
     if (control.dataset.action) send(control.dataset.action, JSON.parse(control.dataset.payload || '{}'));
     else if (control.dataset.call === 'openSessionMenu') openSessionMenu(...JSON.parse(control.dataset.args || '[]'), event);
     else uiHandlers[control.dataset.call]?.(...JSON.parse(control.dataset.args || '[]'));
     return;
   }
-  if (openMenu && !event.target.closest?.('.menu')) { openMenu = null; render(); restoreFocus(); }
+  if (openMenu && !event.target.closest?.('.menu')) {
+    openMenu = null;
+    document.querySelector('.menu')?.remove();
+    document.querySelectorAll('.ellipsis').forEach(node => node.setAttribute('aria-expanded', 'false'));
+  }
 });
 document.addEventListener('submit', event => {
   const kind = event.target.dataset.submit;
   if (!kind) return;
   event.preventDefault();
-  ({ agrippa: () => submitAgrippa(false), endpoint: submitEndpoint, editor: saveEditor })[kind]?.();
+  ({ agrippa: () => submitAgrippa(false), endpoint: submitEndpoint, 'provider-credentials': submitProviderCredentials, editor: saveEditor })[kind]?.();
 });
 document.addEventListener('change', event => {
   const node = event.target;
@@ -414,14 +755,36 @@ document.addEventListener('change', event => {
   if (node.dataset.change === 'reviewer' && node.value) { const model = node.value; node.value = ''; send('approvalReviewer.enable', { model }); }
 });
 document.addEventListener('input', event => {
-  if (event.target.id === 'session-search') { sessionSearch = event.target.value; render(); }
+  if (event.target.id === 'prompt') fitPrompt(event.target);
+  if (event.target.dataset.input === 'model-comparison-version') event.target.dataset.versionManaged = 'manual';
+  if (event.target.id === 'session-search') {
+    messageTarget = null;
+    sessionSearch = event.target.value;
+    render();
+    document.querySelector('.session-list').scrollTop = 0;
+  }
+  if (event.target.id === 'model-search') {
+    modelSearch = event.target.value;
+    if (!composing) refreshCatalog();
+    else renderDeferred = true;
+  }
 });
 document.addEventListener('compositionstart', () => { composing = true; });
 document.addEventListener('compositionend', () => { composing = false; if (renderDeferred) { renderDeferred = false; render(); } });
 document.addEventListener('keydown', event => {
   if (event.isComposing || composing || event.keyCode === 229) return;
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f' && !document.querySelector('.confirm-card')) {
+    event.preventDefault();
+    const models = document.getElementById('model-search');
+    if (!models && innerWidth <= 620 && !sidebarOpen) toggleSidebar();
+    const search = models || document.getElementById('session-search');
+    search?.focus(); search?.select?.();
+    return;
+  }
   if (event.key === 'Escape') {
-    if (pendingDeleteSessionID || confirmProviderID || editor || openMenu) { event.preventDefault(); closeDialog(); }
+    const sync = document.querySelector('.session-sync');
+    if (sync?.open) { sync.open = false; sync.querySelector('summary')?.focus(); return; }
+    if (pendingDeleteSessionID || confirmProviderID || editor || hatchChoice || summaryPreview || openMenu) { event.preventDefault(); closeDialog(); }
     else if (providerForm) { event.preventDefault(); showProviderForm(null); }
     else if (hierarchyPopoverOpen) { event.preventDefault(); toggleHierarchyPreview(); }
     else if (sideTaskDraftOpen) { event.preventDefault(); cancelTaskDraft(); }
@@ -441,6 +804,11 @@ document.addEventListener('keydown', event => {
     const current = items.indexOf(document.activeElement);
     const index = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (current + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
     event.preventDefault(); items[index]?.focus(); return;
+  }
+  if (event.key === 'Enter' && event.target.id === 'session-search' && sessionSearch.trim()) {
+    event.preventDefault();
+    document.querySelector('.session-list button.session')?.click();
+    return;
   }
   if (event.key === 'Enter' && !event.shiftKey && ['prompt', 'taskprompt', 'side-task-title'].includes(event.target.id)) {
     event.preventDefault();

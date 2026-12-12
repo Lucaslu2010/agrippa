@@ -125,7 +125,13 @@ def install(server):
         return {'sessions': result}
 
     def takeover(params):
-        return current().takeover(params['logical_session_id'], params['cwd'])
+        service = current()
+        result = service.takeover(params['logical_session_id'], params['cwd'])
+        from guardian_harness.conversations import manager
+        parent = manager(server).adopt_recovered(params['logical_session_id'], service)
+        if parent:
+            result['parent_conversation_id'] = parent
+        return result
 
     def status(params):
         service = current()
@@ -222,6 +228,8 @@ def install(server):
         return invoke
     for name, handler in handlers.items():
         server.register_method(name, server._profile_scoped(wrapper(handler)))
+    from guardian_harness.conversation_rpc import install as install_conversations
+    install_conversations(server, current)
 
 
 def shutdown():

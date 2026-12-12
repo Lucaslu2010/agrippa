@@ -311,6 +311,60 @@ class SyncService:
         # the watcher; a missing draft must not poison a valid first tool turn.
         return self._response(logical)
 
+    @_coordinated
+    def adopt(self, logical: str, stored_id: str, cwd: str, title: str, workspace_id=None,
+              *, runtime_session_id: str):
+        """Enroll existing canonical state; never seed a second runtime from display rows."""
+        from guardian_harness.session_adapter import export_session
+        from guardian_harness.pending_publication import finish
+        self._ensure_open()
+        path = Path(cwd)
+        if not path.is_absolute() or not path.is_dir() or path.is_symlink():
+            raise ValueError('choose a real absolute local workspace')
+        state = export_session(self.db_path, stored_id)
+        has_history = any(segment['messages'] for segment in state['segments'])
+        if state['blockers'] or state['pending_tool_calls']:
+            raise ValueError('canonical state is not portable')
+        if has_history:
+            self.rpc('guardian.runtime.validate', {'state': state})
+        if logical in self.records:
+            record = self.records[logical]
+            if (record['stored_session_id'] != stored_id or Path(record['cwd']) != path or
+                    record.get('runtime_fingerprint') != runtime_fingerprint()):
+                raise ValueError('existing synchronization binding differs')
+            _require_not_recovering(self, logical)
+            finish(self, logical)
+            meta = self.backend('session.get', {'session_id': logical})
+            if meta['revision'] != self.records[logical].get('revision'):
+                raise ValueError('remote revision changed; explicit takeover required')
+            claimed = self.backend('session.claim', {'session_id': logical, 'expected_revision': meta['revision']})
+            record = dict(self.records[logical], epoch=claimed['epoch'], runtime_session_id=runtime_session_id)
+        else:
+            if not self.replica.vault.key_ids():
+                self.replica.vault.create_key()
+            meta = self.backend('session.create', {'session_id': logical,
+                                'workspace_id': workspace_id or _namespace(str(path)),
+                                'executor': 'hermes', 'runtime_version': RUNTIME_VERSION})
+            if meta.get('revision'):
+                raise ValueError('remote history exists; explicit takeover required')
+            claimed = self.backend('session.claim', {'session_id': logical, 'expected_revision': None})
+            record = {'logical_session_id': logical, 'workspace_id': meta['workspace_id'],
+                      'stored_session_id': stored_id, 'runtime_session_id': runtime_session_id,
+                      'cwd': str(path), 'title': title[:200], 'epoch': claimed['epoch'],
+                      'revision': None, 'key_id': self.replica.vault.key_ids()[-1], 'workspace': None,
+                      'extension_revision': self.extension_status.get('revision'),
+                      'runtime_fingerprint': runtime_fingerprint()}
+        # Bind before checkpoint: failures then fence the existing agent too.
+        self.records[logical] = record
+        self.failures[logical] = 'Canonical synchronization enrollment is not yet committed.'
+        _bind(self, logical, stored_id)
+        self._save()
+        if has_history:
+            self.checkpoint(logical)
+        else:
+            self.failures.pop(logical, None)  # same lazy-draft boundary as create
+        return self._response(logical)
+
     def _response(self, logical):
         row = self.records[logical]
         return {'session_id': row['runtime_session_id'], 'logical_session_id': logical,
@@ -379,6 +433,10 @@ class SyncService:
         if needed_extension and self.extension_status.get('revision') != needed_extension:
             raise ValueError('required extension revision is not active on this device')
         state = json.loads(store.unpack(body['state_chunks']))
+        from guardian_harness.session_adapter import fork_origin
+        origin = fork_origin(state)
+        if origin and origin['conversation_id'] != logical:
+            raise ValueError('fork logical identity mismatch')
         if state.get('pending_tool_calls'):
             raise ValueError('snapshot contains uncertain tool calls; explicit reconciliation is required')
         self.rpc('guardian.runtime.validate', {'state': state})
@@ -429,8 +487,8 @@ class SyncService:
                 self._save()
                 recovery['phase'] = 'state_imported'
                 atomic_private(journal, canonical(recovery))
-                resumed = self.rpc('session.resume', {'session_id': stored_id, 'source': 'guardian',
-                                                      'eager_build': True})
+                resumed = self.rpc('session.resume', {'session_id': stored_id,
+                                      'source': 'guardian_hatch' if origin else 'guardian', 'eager_build': True})
                 lease.check()
                 self.records[logical]['runtime_session_id'] = resumed['session_id']
                 self._save()

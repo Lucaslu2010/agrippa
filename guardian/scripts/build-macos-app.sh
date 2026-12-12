@@ -11,6 +11,17 @@ case "$MACHINE" in
 esac
 
 ARCHIVE=${2:-"$ROOT/build/Guardian-macos-$ARCH.zip"}
+# Release trust must use an explicitly supplied, persistent certificate. Never
+# enumerate identities or manufacture a certificate as a build side effect.
+SIGNING_IDENTITY=${GUARDIAN_SIGNING_IDENTITY:-}
+if [ "${GUARDIAN_REQUIRE_SIGNED:-0}" = 1 ] && [ -z "$SIGNING_IDENTITY" ]; then
+  printf 'Signed release requires GUARDIAN_SIGNING_IDENTITY.\n' >&2
+  exit 2
+fi
+if [ "$SIGNING_IDENTITY" = '-' ]; then
+  printf 'A persistent certificate identity is required, not ad-hoc signing.\n' >&2
+  exit 2
+fi
 # A new build must never erase a previous app or archive.
 for destination in "$OUT" "$ARCHIVE" "$ARCHIVE.sha256"; do
   if [ -e "$destination" ] || [ -L "$destination" ]; then
@@ -23,9 +34,10 @@ mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources" "$(dirname "$ARCHIVE")"
 cargo build --manifest-path "$ROOT/Cargo.toml" --release --locked -p agrippa-device
 cp "$ROOT/target/release/agrippa-device" "$OUT/Contents/MacOS/agrippa-device"
 
-swiftc -O -framework AppKit -framework Security -framework WebKit -framework UserNotifications "$ROOT/native/macos/GuardianMode.swift" "$ROOT/native/macos/GuardianApp.swift" "$ROOT/native/macos/HermesHarness.swift" "$ROOT/native/macos/HermesGateway.swift" "$ROOT/native/macos/AgrippaConnection.swift" "$ROOT/native/macos/main.swift" \
+swiftc -O -framework AppKit -framework Security -framework WebKit -framework UserNotifications "$ROOT/native/macos/GuardianMode.swift" "$ROOT/native/macos/ConversationStore.swift" "$ROOT/native/macos/DesktopStore.swift" "$ROOT/native/macos/ManagedConversation.swift" "$ROOT/native/macos/CredentialVault.swift" "$ROOT/native/macos/GuardianApp.swift" "$ROOT/native/macos/HermesHarness.swift" "$ROOT/native/macos/HermesGateway.swift" "$ROOT/native/macos/AgrippaConnection.swift" "$ROOT/native/macos/main.swift" \
   -o "$OUT/Contents/MacOS/Guardian"
 
+cp "$ROOT/native/macos/roman-icon.icns" "$OUT/Contents/Resources/"
 cp "$ROOT/native/macos/GuardianUI.html" "$OUT/Contents/Resources/"
 cp -R "$ROOT/native/macos/GuardianUI" "$OUT/Contents/Resources/GuardianUI"
 python3 -I "$ROOT/scripts/check-ui-resources.py" "$OUT/Contents/Resources" --source "$ROOT/native/macos"
@@ -35,16 +47,10 @@ python3 -I "$ROOT/scripts/check-ui-resources.py" "$OUT/Contents/Resources" --sou
 # resolve to a separately installed or checkout-local Hermes instance.
 HARNESS="$OUT/Contents/Resources/GuardianHarness"
 mkdir -p "$HARNESS"
-rsync -a \
-  --exclude '.git' \
-  --exclude 'node_modules' \
-  --exclude '/tests' \
-  --exclude 'tests-js' \
-  --exclude 'website' \
-  --exclude 'apps' \
-  --exclude '.venv' \
-  --exclude '__pycache__' \
-  "$ROOT/hermes-agent/" "$HARNESS/source/"
+# One fixture-tested rsync policy, shared with the post-build source check.
+# Retain Python CLI/config helpers, tools, providers, plugins and their resources;
+# omit only identified alternate frontends and development/release-only trees.
+python3 -I "$ROOT/scripts/bundle-harness-source.py" copy "$ROOT/hermes-agent" "$HARNESS/source"
 cp -R "$ROOT/.venvs/hermes-harness" "$HARNESS/venv"
 # The development venv was installed editable, which leaves a fallback pointer
 # to this checkout.  The app always imports its bundled source, so remove that
@@ -65,6 +71,7 @@ cat > "$OUT/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>Guardian</string>
 <key>CFBundleIdentifier</key><string>dev.guardian.desktop</string>
 <key>CFBundleName</key><string>Guardian</string>
+<key>CFBundleIconFile</key><string>roman-icon.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
 <key>CFBundleVersion</key><string>0.1.0</string>
@@ -72,6 +79,12 @@ cat > "$OUT/Contents/Info.plist" <<'PLIST'
 <key>NSSpeechRecognitionUsageDescription</key><string>Guardian transcribes voice-first requests on this Mac.</string>
 </dict></plist>
 PLIST
+
+if [ -n "$SIGNING_IDENTITY" ]; then
+  python3 -I "$ROOT/scripts/sign-macos-app.py" "$OUT" --identity "$SIGNING_IDENTITY"
+else
+  printf 'Development build only: no persistent signature; cross-update Keychain trust is unverified.\n' >&2
+fi
 
 ditto -c -k --sequesterRsrc --keepParent "$OUT" "$ARCHIVE"
 (cd "$(dirname "$ARCHIVE")" && shasum -a 256 "$(basename "$ARCHIVE")" > "$(basename "$ARCHIVE").sha256")

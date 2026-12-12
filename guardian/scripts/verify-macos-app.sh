@@ -15,5 +15,10 @@ python3 -I "$ROOT/scripts/check-ui-resources.py" "$APP/Contents/Resources"
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 file "$APP/Contents/MacOS/Guardian" | grep -q 'Mach-O'
 unzip -t "$ARCHIVE" >/dev/null
+if [ "${GUARDIAN_REQUIRE_SIGNED:-0}" = 1 ] || [ -n "${GUARDIAN_SIGNING_IDENTITY:-}" ]; then
+  python3 -I "$ROOT/scripts/sign-macos-app.py" "$APP" --verify --archive "$ARCHIVE"
+else
+  printf 'Development artifact: persistent application trust not verified.\n' >&2
+fi
 echo "macOS app verified: $APP"
 echo "macOS archive verified: $ARCHIVE"

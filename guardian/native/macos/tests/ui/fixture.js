@@ -9,9 +9,9 @@
   const revision = 'a'.repeat(64);
   const baseState = {
     sessions: [
-      { id: 'fixture-local', title: 'Plan the field recorder', pinned: true, archived: false, messages: [
+      { id: 'fixture-local', title: 'Plan the field recorder', transcriptRevision: 'fixture-revision', canonicalBinding: { storedSessionID: 'synthetic-stored' }, pinned: true, archived: false, messages: [
         { role: 'user', text: 'Help me plan a small field recorder. Keep the current work on this device.' },
-        { role: 'assistant', text: '## A practical first pass\n\nStart with the capture path, then add controls.\n\n- [x] Choose a local workspace\n- [ ] Test recording on the device\n- [ ] Review the enclosure\n\n| Part | Next check |\n| --- | --- |\n| Microphone | Background noise |\n| Storage | Sustained write speed |\n\n```python\ndef capture(seconds):\n    return recorder.record(seconds)\n```\n\nA conversation stays **local** until you explicitly enable sync.' },
+        { id: 'fixture-anchor', completion: 'complete', canonicalAnchor: { conversationID: 'fixture-local', operationID: 'synthetic-op', anchorID: 'synthetic-anchor' }, role: 'assistant', text: '## A practical first pass\n\nStart with the capture path, then add controls.\n\n- [x] Choose a local workspace\n- [ ] Test recording on the device\n- [ ] Review the enclosure\n\n| Part | Next check |\n| --- | --- |\n| Microphone | Background noise |\n| Storage | Sustained write speed |\n\n```python\ndef capture(seconds):\n    return recorder.record(seconds)\n```\n\nA conversation stays **local** until you explicitly enable sync.' },
       ] },
       { id: 'fixture-synced', title: 'Review device handoff', pinned: false, archived: false, logicalSessionID: 'logical-fixture', syncAccountID: 'fixture-account', messages: [] },
       { id: 'fixture-repair', title: 'Repair extension candidate', pinned: false, archived: false, repairTicketID: 'ticket-fixture', messages: [] },
@@ -30,6 +30,7 @@
     memories: [{ id: 'fixture-memory', text: 'Prefer small, inspectable changes and clear verification steps.' }],
     skills: [{ id: 'fixture-skill', name: 'Review a prototype', enabled: true, usageCount: 2, content: 'Inspect the smallest testable path. Record failures before making changes.' }],
     activities: [{ tool: 'read_file', summary: 'Read the prototype checklist', state: 'completed' }],
+    conversationIntents: [], hatchReceipts: [],
     pendingApprovals: [], runtimeStatuses: {},
   };
   const baseConnection = {
@@ -45,19 +46,36 @@
     ], issues: [{ ticket_id: 'ticket-fixture', title: 'Extension scan needs attention', component: 'Skills', revision, status: 'blocked', summary: 'A synthetic candidate was blocked. Inspect it in an isolated repair session.' }], extensions: { status: 'incomplete', pending_revision: revision } },
   };
   let currentState = clone(baseState), currentConnection = clone(baseConnection);
-  let autoRespond = true, counter = 0, generation = 0;
+  let autoRespond = true, counter = 0, generation = 0, comparisonCandidateFails = false;
+  let versionResponse = null, versionWaiters = [];
+  let vaultAuthorizationResponse = { status: 'ready', message: 'Synthetic encrypted credential storage is ready.' };
   const recorded = [];
-  const sceneNames = ['localOnly', 'signedOut', 'connecting', 'online', 'offline', 'pending', 'busy', 'unknown', 'pendingApply', 'blocked', 'active', 'error'];
+  const sceneNames = ['localOnly', 'signedOut', 'connecting', 'online', 'offline', 'pending', 'busy', 'unknown', 'pendingApply', 'blocked', 'active', 'error', 'modelComparison', 'modelComparisonPartialFailure', 'codexVersion', 'codexVersionError', 'credentialVaultFirstUse', 'credentialVaultReady', 'credentialVaultDenied'];
   function publish() { window.guardian.receive(clone(currentState), clone(currentConnection)); }
   function seed(name = 'localOnly', options = {}) {
     if (!sceneNames.includes(name)) throw new Error(`Unknown synthetic scene: ${name}`);
     generation++;
     currentState = clone(baseState); currentConnection = clone(baseConnection);
+    comparisonCandidateFails = name === 'modelComparisonPartialFailure';
+    const codexScene = ['modelComparison', 'modelComparisonPartialFailure', 'codexVersion', 'codexVersionError'].includes(name);
+    versionResponse = options.codexVersionResponse ? clone(options.codexVersionResponse) : codexScene ? { status: name === 'codexVersionError' ? 'error' : 'success', version: '2.3.4' } : null;
+    versionWaiters = [];
+    if (codexScene) {
+      currentConnection.codexVersion = {};
+      currentState.providers.push({ id: 'fixture-codex', kind: 'subscription', adapter: 'openai_codex', title: 'Synthetic Codex account', endpoint: 'https://example.test/synthetic-codex', paused: false, models: ['synthetic-saved-model'], lastRefresh: 'Synthetic catalog' });
+    }
     if (name === 'localOnly' || name === 'pending') {
       currentConnection = { mode: 'localOnly', runtimeOwner: 'local', transition: { pending: name === 'pending', busyReason: null } };
       currentState.sessions = currentState.sessions.filter(session => !session.syncAccountID && !session.repairTicketID);
       currentState.openSessionIDs = ['fixture-local'];
     }
+    vaultAuthorizationResponse = clone(options.vaultAuthorizationResponse || (name === 'credentialVaultDenied'
+      ? { status: 'error', message: 'Synthetic authorization denied. You can retry in Settings.' }
+      : { status: 'ready', message: 'Synthetic encrypted credential storage is ready.' }));
+    if (name.startsWith('credentialVault')) currentConnection.credentialVault = name === 'credentialVaultFirstUse'
+      ? { status: 'uninitialized', message: 'Synthetic first-use authorization is required.' }
+      : name === 'credentialVaultReady' ? { status: 'ready', message: 'Synthetic encrypted credential storage is ready.' }
+      : clone(vaultAuthorizationResponse);
     if (name === 'signedOut') currentConnection.agrippa = { status: 'signed_out', devices: [] };
     if (name === 'connecting') currentConnection.agrippa = { status: 'connecting', devices: [] };
     if (name === 'offline') currentConnection.agrippa.status = 'offline';
@@ -88,11 +106,35 @@
   function redact(payload) {
     return Object.fromEntries(Object.entries(payload || {}).map(([key, value]) => [key, /password|api.?key|token|secret/i.test(key) ? '[redacted]' : value]));
   }
+  // Opt-in Codex scenes only. Coalesce the version panel and normal catalog
+  // refreshes into one synthetic lookup; no release service is contacted.
+  function resolveCodexVersion(completion) {
+    if (completion) versionWaiters.push(completion);
+    if (currentConnection.codexVersion?.status === 'pending') return;
+    const ownedGeneration = generation, response = clone(versionResponse);
+    currentConnection.codexVersion = { status: 'pending', message: 'Resolving the latest official stable Codex version…' };
+    setTimeout(() => { if (generation === ownedGeneration) publish(); }, 0);
+    setTimeout(() => {
+      if (generation !== ownedGeneration) return;
+      currentConnection.codexVersion = response.status === 'success' && validModelComparisonVersion(response.version)
+        ? { status: 'success', message: 'Latest official stable Codex version received.', version: response.version }
+        : { status: 'error', message: 'Could not resolve the latest official stable Codex version.' };
+      const completions = versionWaiters; versionWaiters = [];
+      publish();
+      completions.forEach(callback => callback());
+    }, 250);
+  }
   function respond(action, payload) {
+    const vault = currentConnection.credentialVault;
     const session = currentState.sessions.find(item => item.id === currentState.selectedSessionID);
     const provider = currentState.providers.find(item => item.id === payload.id);
     const side = currentState.sideTasks.find(item => item.id === payload.id);
     switch (action) {
+      case 'credentialVault.authorize':
+        currentConnection.credentialVault = clone(vaultAuthorizationResponse);
+        if (currentConnection.credentialVault.status !== 'ready') window.guardian.actionError({ action, message: currentConnection.credentialVault.message });
+        break;
+      case 'provider.credentials': break; // Native-only secret update; saved provider/catalog/routes stay intact.
       case 'connection.setMode':
         currentConnection = payload.mode === 'localOnly'
           ? { mode: 'localOnly', runtimeOwner: 'local', transition: { pending: false, busyReason: null } }
@@ -115,6 +157,26 @@
       case 'session.archive': { const target = currentState.sessions.find(item => item.id === payload.id); if (target) target.archived = !target.archived; break; }
       case 'session.delete': currentState.sessions = currentState.sessions.filter(item => item.id !== payload.id); currentState.sideTasks = currentState.sideTasks.filter(item => item.sessionID !== payload.id); currentState.openSessionIDs = currentState.openSessionIDs.filter(id => id !== payload.id); if (currentState.selectedSessionID === payload.id) currentState.selectedSessionID = currentState.sessions.find(item => !item.archived)?.id; break;
       case 'session.closeTab': currentState.openSessionIDs = currentState.openSessionIDs.filter(id => id !== payload.id); if (currentState.selectedSessionID === payload.id) currentState.selectedSessionID = currentState.openSessionIDs[0]; break;
+      case 'conversation.hatch': {
+        const parent = currentState.sessions.find(item => item.id === payload.parentSessionID);
+        const anchor = parent?.messages.findIndex(item => item.id === payload.parentMessageID);
+        if (!parent || anchor < 0 || parent.transcriptRevision !== payload.expectedRevision) break;
+        const childID = 'synthetic-child-' + ++counter;
+        currentState.sessions.push({ id: childID, title: payload.title, pinned: false, archived: false, messages: [], transcriptRevision: 'synthetic-child-revision', canonicalBinding: { storedSessionID: 'synthetic-stored-child' }, fork: { parentSessionID: parent.id, parentMessageID: payload.parentMessageID, parentRevision: payload.expectedRevision, inheritedMessages: clone(parent.messages.slice(0, anchor + 1)) } });
+        currentState.hatchReceipts.push({ owner: currentConnection.runtimeOwner, request: clone(payload), childSessionID: childID, state: 'created' });
+        currentState.conversationIntents.push({ id: payload.operationID, kind: 'hatch', conversationID: childID, parentID: parent.id, status: 'complete' });
+        currentState.selectedSessionID = childID; currentState.openSessionIDs.push(childID); break;
+      }
+      case 'conversation.summary.generate': {
+        currentState.conversationIntents.push({ id: 'synthetic-summary-' + ++counter, kind: 'submit', purpose: 'summary', conversationID: payload.sessionID, status: 'complete', text: 'Synthetic handoff: capture path selected; recording tests remain. No model or tool was called.' }); break;
+      }
+      case 'conversation.summary.attach': {
+        const child = currentState.sessions.find(item => item.id === payload.sessionID);
+        const parent = currentState.sessions.find(item => item.id === child?.fork?.parentSessionID);
+        const summary = currentState.conversationIntents.find(item => item.id === payload.summaryOperationID);
+        if (parent && summary) parent.messages.push({ role: 'system', text: 'Confirmed child summary — queued for the next parent turn (not yet consumed):\\n' + summary.text });
+        currentState.conversationIntents.push({ id: payload.operationID, kind: 'summaryAttach', conversationID: payload.sessionID, parentID: parent?.id, summaryOperationID: payload.summaryOperationID, status: 'complete' }); break;
+      }
       case 'message.send': if (session) session.messages.push({ role: 'user', text: payload.text }, { role: 'assistant', text: 'Synthetic response. No model or network was called.' }); break;
       case 'task.select': if (side) { currentState.selectedSideTaskID = side.id; currentState.selectedSessionID = side.sessionID; } break;
       case 'task.closePane': currentState.selectedSideTaskID = null; break;
@@ -130,6 +192,10 @@
       case 'provider.refresh': case 'models.refresh': {
         const targets = currentState.providers.filter(item => !item.paused && (action === 'models.refresh' || item.id === payload.id));
         for (const target of targets) {
+          if (versionResponse && target.adapter === 'openai_codex' && currentConnection.codexVersion?.status !== 'success') {
+            currentConnection.modelRefresh[target.id] = { status: 'error', message: 'Could not resolve the latest official stable Codex version. Saved models were kept.' };
+            continue;
+          }
           target.models = [...new Set([...target.models, 'synthetic-refreshed-model'])];
           target.lastRefresh = `Synthetic refresh ${++counter}`;
           currentConnection.modelRefresh[target.id] = { status: 'success', message: 'Models refreshed.' };
@@ -137,6 +203,10 @@
         break;
       }
       case 'provider.connect': if (provider) { provider.authCode = 'DEMO-ONLY'; provider.authURL = 'https://example.test/synthetic-sign-in'; } break;
+      case 'model.select':
+        currentState.preferences.singleModelMode = payload.single;
+        if (payload.single) currentState.preferences.singleModel = payload.model || currentState.preferences.singleModel || currentState.modelHierarchy[0];
+        break;
       case 'model.enable': if (!currentState.modelHierarchy.includes(payload.model)) currentState.modelHierarchy.splice(payload.index ?? currentState.modelHierarchy.length, 0, payload.model); break;
       case 'model.disable': currentState.modelHierarchy = currentState.modelHierarchy.filter(model => model !== payload.model); break;
       case 'model.reorder': { const [item] = currentState.modelHierarchy.splice(payload.from, 1); currentState.modelHierarchy.splice(payload.to, 0, item); break; }
@@ -158,6 +228,7 @@
       case 'skill.delete': currentState.skills = currentState.skills.filter(item => item.id !== payload.id); break;
       default: window.guardian.actionError({ action, message: 'Synthetic fixture recorded this action but does not simulate its native effect.' }); return;
     }
+    if (vault && action !== 'credentialVault.authorize') currentConnection.credentialVault = vault;
     publish();
   }
   window.webkit = { messageHandlers: { guardian: { postMessage({ action, payload = {} }) {
@@ -166,12 +237,51 @@
     const ownedGeneration = generation;
     // Credentials are never retained in timer closures or fixture snapshots.
     const safePayload = redact(payload);
+    if (action === 'codex.version.refresh' && versionResponse) {
+      resolveCodexVersion();
+      return;
+    }
+    if (action === 'provider.compareModels') {
+      const provider = currentState.providers.find(item => item.id === payload.id);
+      currentConnection.modelComparison ||= {};
+      if (!provider || provider.paused || provider.adapter !== 'openai_codex' || !validModelComparisonVersion(payload.version)) {
+        currentConnection.modelComparison[payload.id] = { status: 'error', message: 'Invalid diagnostic provider or client version.' };
+        setTimeout(() => { if (generation === ownedGeneration) publish(); }, 0);
+        return;
+      }
+      if (currentConnection.modelComparison[payload.id]?.status === 'pending') return;
+      const comparison = {
+        status: 'pending',
+        baseline: { version: '0.0.0', status: 'pending', message: 'Diagnostic request pending.' },
+        candidate: { version: payload.version, status: 'pending', message: 'Diagnostic request pending.' },
+      };
+      currentConnection.modelComparison[payload.id] = comparison;
+      const candidateFails = comparisonCandidateFails;
+      setTimeout(() => { if (generation === ownedGeneration) publish(); }, 0);
+      // Independently complete each synthetic response, without touching catalogs
+      // or either hierarchy. No network, credentials or execution are involved.
+      for (const [side, delay] of [['baseline', 125], ['candidate', 250]]) {
+        setTimeout(() => {
+          if (generation !== ownedGeneration) return;
+          const failed = side === 'candidate' && candidateFails;
+          comparison[side] = { version: comparison[side].version, status: failed ? 'error' : 'success', message: failed ? 'Synthetic diagnostic request failed.' : 'Diagnostic model IDs received.', ...(failed ? {} : { models: ['synthetic-common', `synthetic-${side}-only`] }) };
+          comparison.status = ['baseline', 'candidate'].some(key => comparison[key].status === 'pending') ? 'pending' : failed ? 'error' : 'success';
+          publish();
+        }, delay);
+      }
+      return;
+    }
     if (action === 'models.refresh' || action === 'provider.refresh') {
       currentConnection.modelRefresh ||= {};
-      for (const provider of currentState.providers.filter(item => !item.paused && (action === 'models.refresh' || item.id === payload.id))) {
+      const targets = currentState.providers.filter(item => !item.paused && (action === 'models.refresh' || item.id === payload.id));
+      for (const provider of targets) {
         currentConnection.modelRefresh[provider.id] = { status: 'pending', message: 'Refreshing models…' };
       }
       setTimeout(() => { if (generation === ownedGeneration) publish(); }, 0);
+      if (versionResponse && targets.some(provider => provider.adapter === 'openai_codex')) {
+        resolveCodexVersion(() => respond(action, safePayload));
+        return;
+      }
     }
     if (action === 'connection.setMode') {
       currentConnection.transition = { pending: true, busyReason: null };
@@ -185,6 +295,8 @@
     actions: () => clone(recorded),
     clearActions: () => { recorded.length = 0; },
     setAutoRespond: enabled => { autoRespond = !!enabled; },
+    setVaultAuthorizationResponse: response => { vaultAuthorizationResponse = clone(response); },
+    setCodexVersionResponse: response => { versionResponse = response ? clone(response) : null; },
     error: (action, message = 'Synthetic native action failure') => window.guardian.actionError({ action, message }),
   });
   document.addEventListener('DOMContentLoaded', () => {

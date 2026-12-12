@@ -35,7 +35,7 @@ _MESSAGE_FIELDS = (
     "_compressed_summary", "active", "compacted", "api_content", "display_kind",
     "display_metadata", "display_identity", "display_order",
 )
-_CONFIG_FIELDS = frozenset({"model", "provider", "base_url", "api_mode", "reasoning_config", "service_tier"})
+_CONFIG_FIELDS = frozenset({"model", "provider", "base_url", "api_mode", "reasoning_config", "service_tier", "_agrippa_fork"})
 _CONTROL_FIELDS = {
     "goal": frozenset({"goal", "status", "turns_used", "max_turns", "created_at", "last_turn_at", "last_verdict", "last_reason", "paused_reason", "consecutive_parse_failures", "consecutive_transport_failures", "subgoals", "waiting_on_pid", "waiting_on_session", "waiting_until", "waiting_on_delegations", "waiting_reason", "waiting_since", "contract", "gates"}),
     "loop": frozenset({"prompt", "status", "mode", "interval_seconds", "current_delay", "times", "until", "max_ticks", "ticks_fired", "created_at", "last_fired_at", "next_due_at", "awaiting_response", "last_response_digest", "paused_reason", "last_stop_reason", "route"}),
@@ -51,7 +51,12 @@ def _model_config(raw):
         raise ValueError("invalid model config")
     result = {key: value[key] for key in sorted(_CONFIG_FIELDS) if key in value}
     for key, item in result.items():
-        if key == "reasoning_config":
+        if key == "_agrippa_fork":
+            fields = {"conversation_id", "parent_conversation_id", "anchor_id"}
+            if (not isinstance(item, dict) or set(item) != fields
+                    or any(not isinstance(v, str) or not v or len(v) > 128 for v in item.values())):
+                raise ValueError("invalid Agrippa fork provenance")
+        elif key == "reasoning_config":
             if not isinstance(item, dict) or any(k not in {"effort", "enabled", "max_tokens", "exclude"} for k in item):
                 raise ValueError("unsupported reasoning configuration")
             if any(type(v) not in (str, int, bool, type(None)) for v in item.values()):
@@ -318,7 +323,20 @@ def validate_runtime(payload: dict, provider: str, model: str, base_url: str) ->
             raise ValueError("Guardian snapshot provider endpoint mismatch")
 
 
-def import_session(db, payload: dict, cwd: Path) -> str:
+def fork_origin(payload: dict) -> dict | None:
+    """Recover immutable origin through compression rotations that omit tip metadata."""
+    _validate(payload)
+    origins = [json.loads(segment['session']['model_config'] or '{}').get('_agrippa_fork')
+               for segment in payload['segments']]
+    origins = [origin for origin in origins if origin is not None]
+    if not origins:
+        return None
+    if any(origin != origins[0] for origin in origins[1:]):
+        raise ValueError('fork lineage contains conflicting provenance')
+    return dict(origins[0])
+
+
+def import_session(db, payload: dict, cwd: Path, *, on_import=None) -> str:
     """Import atomically under fresh local IDs; never revive source locks or grants."""
     _validate(payload)
     if payload["blockers"]:
@@ -352,6 +370,10 @@ def import_session(db, payload: dict, cwd: Path) -> str:
         for entry in payload["controls"]:
             conn.execute("INSERT INTO state_meta (key, value) VALUES (?, ?)",
                          (f"{entry['kind']}:{ids[entry['session_id']]}", entry["value"]))
-        return ids[payload["tip_id"]]
+        tip = ids[payload["tip_id"]]
+        if on_import is not None:
+            # Agrippa canonical fork receipts share the imported rows' commit.
+            on_import(conn, tip)
+        return tip
 
     return db._execute_write(write)

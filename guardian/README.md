@@ -143,10 +143,28 @@ Run the reproducible project gate from the repository root:
 ```
 
 It checks Rust formatting, selected dependency security-version baselines,
-strict Clippy and workspace tests. When available it also runs Node/UI resource
-checks and, on macOS, Swift type checking. Python harness tests and real
-cross-device deployment are separate; the version baseline is not a full
-vulnerability scan.
+strict Clippy and workspace tests. When Node is available it also runs UI,
+user-journey, resource and signing-script checks; on macOS with `swiftc`, it
+runs Swift type checking and native conversation regression checks. Python
+harness tests, signed app validation and real cross-device deployment are
+separate; the version baseline is not a full vulnerability scan.
+
+The ignored Hub forwarding/workspace process suite uses isolated loopback
+processes, temporary state and synthetic keys. It needs prebuilt relay and agent
+binaries (or `GAP_BUS_BIN` / `GUARDIAN_AGENT_BIN` overrides):
+
+```bash
+cargo build --locked -p gap --bin gap-bus -p guardian-agent --bin guardian-agent
+```
+
+```bash
+cargo test --locked -p guardian-hub --test reply_binding_e2e -- --ignored --nocapture
+```
+
+On Unix this includes empty-file creation/truncation through a real target agent,
+base-hash conflicts, mixed empty/multi-chunk counters and malformed chunk rejection.
+The source is a stand-in peer; no model-backed agent task or production service is
+needed for the workspace cases. Non-Unix workspace mutations still fail closed.
 
 The public relay requires the independent `GUARDIAN_BUS_AUTH_KEY` and verifies
 one-use, short-lived challenge-response proofs. It does not need `GUARDIAN_KEY`
@@ -156,7 +174,7 @@ replace TLS or make a weak group passphrase resistant to offline guessing.
 Hub model providers are bootstrapped once from `~/.guardian/hub.toml`; thereafter
 the local profile controls active providers, endpoints and key references.
 Deleting or pausing a profile entry is honored after restart, and an intentionally
-empty profile is not repopulated from TOML. See the local settings guide.
+empty profile is not repopulated from TOML.
 
 The source tree includes [config.example.toml](config.example.toml) as a
 starting point for the legacy Hub.
@@ -192,6 +210,47 @@ metadata, and terminal outcome for recovery diagnostics; result replay carries
 that history into another Hub as well, along with the latest meaningful
 progress message.
 
+### Security retention and approval limits
+
+Hub replies are authorized against the outbound request's peer, response kind,
+recipient and conversation/task headers before entering task history or model
+context. Unsolicited replies are not cached. Discovery is a separate, bounded,
+short-lived collection; it grants no authority to answer another peer's work.
+
+Hub and agent state remain atomic JSON snapshots, now capped at 32 MiB each.
+Hub history retains at most 512 events / 1 MiB per conversation and 8,192 events /
+8 MiB globally (256 KiB per event), while sequence high-water marks and relay
+cursors survive pruning. Hub collections have explicit admission limits,
+including 4,096 tasks and continuation receipts, 1,024 conversations, and
+131,072 seen event identities. Agent task admission stops at 4,096 durable
+records; captured artifacts are also capped cumulatively at 1 GiB / 4,096 objects.
+These are bounded snapshots, **not an append-only storage migration**.
+
+Replay-protection identities and accepted task receipts are never silently
+expired or evicted to make room. Capacity exhaustion rejects new admissions;
+old records remain available. Do not delete/reset identity ledgers to clear a
+quota on a live relay: that would allow old requests to execute again. Larger
+or oversized legacy state requires an explicit offline migration preserving
+identities, not an automatic empty-state reset. Retained event counts describe
+available history, not lifetime event totals.
+
+Auto-mode smart approval is intentionally conservative: a reviewer APPROVE is
+necessary but not sufficient. Only a small deterministically supported grammar
+may skip human approval (inert shell output and literal-print-only fresh Python
+invocations with mandatory `-I -S` to disable untrusted startup imports). Redirects,
+heredocs, execution flags and unsupported commands go
+to the existing human path. Persistent `execute_code` kernels can rebind even
+`print`, so their automatic ceiling permits only inert literal/pass statements;
+other code requires the configured human approval flow. Explicit user bypass
+and existing hard-deny floors are unchanged.
+
+Workspace mutations use pinned Unix directory descriptors, no-follow component
+traversal and descriptor-relative rename/deletion, including staging paths.
+They fail closed on non-Unix until an equivalent safe implementation exists.
+This prevents parent-symlink redirection, not arbitrary interference by a
+hostile same-user writer (such as moving an already-open directory).
+
+
 Task requests may include an explicit `artifact_paths` array (relative to the
 selected project), for example `{"artifact_paths":["build/test-report.json"]}`.
 The agent validates those paths, enforces per-file and per-task quotas, hashes
@@ -209,6 +268,14 @@ Remote messages can name a project and relative paths, but cannot choose this
 root or escape it through traversal or symlinks. Manifest-declared deletions
 also require the destination file to match the shared base hash; divergent
 local edits are surfaced as conflicts instead of being removed.
+
+`SyncWorkspace` transfers empty files as one verified zero-byte chunk using the
+existing workspace protocol. This creates missing files and truncates nonempty
+files only when `base_hashes[path]` matches their current contents; an already
+empty file is safe to reapply without a base. Successful counters include each
+acknowledged empty file in `files` and add zero to `bytes`. Conflicts return an
+error rather than successful counters; a sync is not a workspace-wide transaction,
+so files acknowledged before a later conflict may already have been applied.
 
 For multiple projects or devices, use
 `~/.guardian/workspace-destinations.json` (override with
@@ -273,11 +340,40 @@ chunks into one base64 payload, validating offsets and the advertised size.
 the caller does not provide one, so reconnecting clients request only missing
 events.
 
+`TaskCancel` records durable cancellation intent, not an immediate terminal
+execution outcome. Its reply reports the last known task state and
+`cancellation_pending`; inspection exposes `cancellation_requested_at_ms` while
+intent is pending. A send/registration failure leaves that intent visible and
+retryable, including after Hub restart. Repeat the cancellation request to
+retry forwarding; there is no automatic cancellation retry queue. An authorized
+terminal outcome clears the intent, and completion or failure may win the race.
+The agent persists cancellation before signaling its existing execution watcher
+or confirming `cancelled`; unknown tasks and failed writes are not success.
+Agent-confirmed durable cancellation is not proof of process-tree termination
+and cannot retract input already sent to an existing terminal session.
+
+Task-status projection rejects backward execution phases while allowing skipped
+forward observations and `running`/`waiting` changes. Four durable status
+watermarks separate assigned-agent/coordinator and conversation-event/direct-frame
+sequence domains. Only positive original authenticated sequences establish
+freshness; relay cursors and synthesized local history sequences do not.
+Unsequenced legal active-phase updates retain arrival-order semantics. A matching
+detailed terminal result can still supplement its status with an older or absent
+sequence.
+
 Side-task startup and messages are stored in the isolated side-task record and
 receive bounded-context model responses; only an explicit stop/compact
 operation emits one structured result into the main conversation.
 If no explicit compact fields are supplied on stop, the side agent generates
-that structured summary from its own isolated messages.
+that structured summary from its own isolated messages. Completion atomically
+stores one immutable result event sourced as the publishing Hub, preserving GAP
+header/body authentication. Repeated stops reuse that receipt without another
+summary call or event ID, even after history pruning or Hub restart. Publication
+precedes the success response and request ACK; replay retries a failed publication
+through the bounded completion cache. This is event-level idempotency, not proof
+that every peer durably projected the event or durable exactly-once execution
+for side-task startup/messages. Legacy completed sides without a stored receipt
+require explicit recovery; a retry fails rather than inventing a result.
 
 An optional Guardian-scoped mihomo can be configured in `hub.toml`. Guardian
 starts and stops only its own process, routes its provider HTTP through the

@@ -71,7 +71,7 @@ class TestSmartApproval:
 
     def test_smart_approval_does_not_allowlist_the_pattern_for_session(self, monkeypatch):
         session_key = "test-smart-per-command"
-        command = "python -c \"print('hello')\""
+        command = "python -I -S -c \"print('hello')\""
         dangerous, pattern_key, _ = detect_dangerous_command(command)
         assert dangerous is True
 
@@ -115,9 +115,11 @@ class TestDetectDangerousRm:
 
 
     def test_nonrecursive_verification_artifact_cleanup_is_not_dangerous(self):
-        with mock_patch("tempfile.gettempdir", return_value="/tmp"):
+        # macOS aliases /tmp to /private/tmp; exercise the canonical temp root.
+        temp_root = str(Path("/tmp").resolve())
+        with mock_patch("tempfile.gettempdir", return_value=temp_root):
             for prefix in ("hermes-verify-", "hermes-ad-hoc-"):
-                assert detect_dangerous_command(f"rm -f /tmp/{prefix}example.py") == (
+                assert detect_dangerous_command(f"rm -f {temp_root}/{prefix}example.py") == (
                     False,
                     None,
                     None,

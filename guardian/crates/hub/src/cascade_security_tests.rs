@@ -91,7 +91,9 @@ async fn discovery_inference_proxy_and_fallback_never_follow_redirects() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("307"), "{error}");
-    let fallback = Cascade::new(vec![target.clone()]).with_fallback_proxy(Some(&base));
+    let fallback = Cascade::new(vec![target.clone()])
+        .with_fallback_proxy(Some(&base))
+        .unwrap();
     let client = fallback
         .fallback_http
         .lock()

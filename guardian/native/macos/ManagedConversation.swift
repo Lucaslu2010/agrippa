@@ -1,0 +1,298 @@
+import Foundation
+
+/// These identities are runtime receipts, never inferred from display text.
+struct CanonicalAnchor: Codable, Equatable {
+    let conversationID: String
+    let operationID: String
+    let anchorID: String
+}
+struct CanonicalBinding: Codable, Equatable {
+    let storedSessionID: String?
+}
+struct ConversationIntent: Codable, Equatable, Identifiable {
+    enum Kind: String, Codable { case hatch, submit, summaryAttach }
+    let id: String
+    let owner: String
+    let kind: Kind
+    let conversationID: String
+    var status: String
+    var purpose: String? = nil
+    var messageID: String? = nil
+    var hatchRequest: HatchRequest? = nil
+    var inheritedMessages: [ChatMessage]? = nil
+    var anchorID: String? = nil
+    var parentID: String? = nil
+    var summaryOperationID: String? = nil
+    var text: String? = nil
+    var error: String? = nil
+    var unresolved: Bool { !["complete", "failed"].contains(status) }
+}
+
+/// A main-thread coordinator. All durable transitions publish a whole candidate
+/// only AFTER its checked write. An uncertain write fences this coordinator; it
+/// must be reconstructed from the persisted store, never retried from memory.
+final class ManagedConversationCoordinator {
+    typealias Reply = [String: Any]
+    let read: () -> DesktopStore
+    let publish: (DesktopStore) -> Void
+    let persist: (DesktopStore) -> Bool
+    let owner: () -> String
+    let allowed: (String) -> Bool
+    let call: (String, Reply, @escaping (Reply) -> Void) -> Void
+    let bind: (String, String) -> Void
+    let busy: (String) -> Bool
+    let stateChanged: () -> Void
+    let error: (String, String) -> Void
+    let turnStarted: (String) -> Void
+    let turnFinished: (String) -> Void
+    private var fenced = false
+    private var requests = Set<String>()
+
+    init(read: @escaping () -> DesktopStore, publish: @escaping (DesktopStore) -> Void,
+         persist: @escaping (DesktopStore) -> Bool, owner: @escaping () -> String,
+         allowed: @escaping (String) -> Bool, call: @escaping (String, Reply, @escaping (Reply) -> Void) -> Void,
+         bind: @escaping (String, String) -> Void, busy: @escaping (String) -> Bool,
+         stateChanged: @escaping () -> Void, error: @escaping (String, String) -> Void,
+         turnStarted: @escaping (String) -> Void, turnFinished: @escaping (String) -> Void) {
+        self.read = read; self.publish = publish; self.persist = persist; self.owner = owner
+        self.allowed = allowed; self.call = call; self.bind = bind; self.busy = busy
+        self.stateChanged = stateChanged; self.error = error
+        self.turnStarted = turnStarted; self.turnFinished = turnFinished
+    }
+    @discardableResult private func commit(_ candidate: DesktopStore) -> Bool {
+        guard !fenced else { return false }
+        guard persist(candidate) else {
+            fenced = true
+            error("conversation", "Desktop write outcome is uncertain. Restart to reload durable operations before continuing.")
+            return false
+        }
+        publish(candidate); stateChanged(); return true
+    }
+    private func session(_ id: String) -> Session? {
+        read().sessions.first { $0.id == id && !$0.archived && $0.effectiveRuntimeOwner == owner() }
+    }
+    func isManagedTurn(_ id: String) -> Bool {
+        read().conversationIntents.contains { $0.owner == owner() && $0.conversationID == id && $0.kind == .submit && $0.unresolved }
+    }
+    private func pending(_ id: String) -> Bool {
+        requests.contains("sync:" + id) || read().conversationIntents.contains { $0.owner == owner() && $0.unresolved && ($0.conversationID == id || $0.parentID == id) }
+    }
+    func hatch(_ request: HatchRequest) {
+        guard !fenced, allowed("conversation.hatch") else { return }
+        if let old = read().conversationIntents.first(where: { $0.owner == owner() && $0.id == request.operationID }) {
+            guard old.kind == .hatch, old.hatchRequest == request else { error("conversation.hatch", "Operation ID conflicts with saved intent."); return }
+            reconcile(old.id); return
+        }
+        guard let parent = session(request.parentSessionID), !busy(parent.id), !pending(parent.id),
+              parent.transcriptRevision == request.expectedRevision,
+              let index = parent.displayMessages.firstIndex(where: { $0.id == request.parentMessageID }),
+              let anchor = parent.displayMessages[index].canonicalAnchor,
+              anchor.conversationID == parent.id,
+              parent.displayMessages[index].role == "assistant",
+              !parent.displayMessages[index].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              parent.displayMessages[...index].allSatisfy({ $0.completion == .complete }),
+              !request.title.isEmpty, request.title.count <= 200,
+              !request.operationID.isEmpty else {
+            error("conversation.hatch", "Choose an idle conversation's runtime-confirmed completed reply. Refresh if the transcript changed."); return
+        }
+        var candidate = read()
+        guard candidate.conversationIntents.count < 4096, candidate.hatchReceipts.count < ConversationArchive.receiptLimit else { error("conversation.hatch", "Durable operation limit reached; no receipts were evicted."); return }
+        let intent = ConversationIntent(id: request.operationID, owner: owner(), kind: .hatch,
+            conversationID: UUID().uuidString, status: "pending", hatchRequest: request,
+            inheritedMessages: Array(parent.displayMessages[...index]), anchorID: anchor.anchorID, parentID: parent.id)
+        candidate.conversationIntents.append(intent)
+        guard commit(candidate) else { return }
+        invoke(intent, method: "agrippa.conversation.hatch", params: ["operation_id": intent.id,
+            "parent_conversation_id": parent.id, "anchor_id": anchor.anchorID,
+            "child_conversation_id": intent.conversationID, "title": request.title])
+    }
+    func submit(_ id: String, text: String, purpose: String = "normal") {
+        guard !fenced, allowed("message.send"), let selected = session(id), !busy(id), !pending(id),
+              selected.repairTicketID == nil, selected.logicalSessionID == nil || selected.canonicalBinding != nil,
+              selected.fork == nil || selected.canonicalBinding != nil,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            error("message.send", "This conversation is busy, unresolved, or lacks a canonical runtime binding."); return
+        }
+        var candidate = read()
+        guard candidate.conversationIntents.count < 4096,
+              let index = candidate.sessions.firstIndex(where: { $0.id == id }) else { return }
+        let reply = ChatMessage(role: "assistant", text: "", completion: .streaming)
+        let intent = ConversationIntent(id: UUID().uuidString, owner: owner(), kind: .submit,
+            conversationID: id, status: "pending", purpose: purpose, messageID: reply.id)
+        candidate.conversationIntents.append(intent)
+        candidate.sessions[index].messages.append(ChatMessage(role: "user", text: text))
+        candidate.sessions[index].messages.append(reply)
+        guard commit(candidate) else { return }
+        turnStarted(id)
+        var params: Reply = ["conversation_id": id, "title": selected.title,
+            "require_existing": selected.canonicalBinding != nil || selected.fork != nil,
+            "cwd": selected.workspacePath ?? FileManager.default.homeDirectoryForCurrentUser.path]
+        if selected.canonicalBinding == nil && selected.fork == nil {
+            params["messages"] = selected.messages.map { ["role": $0.role, "content": $0.text] }
+        }
+        let expectedOwner = owner()
+        call("agrippa.conversation.open", params) { [weak self] result in
+            guard let self, self.owner() == expectedOwner, !self.fenced else { return }
+            if result["not_dispatched"] as? Bool == true {
+                self.accept(intent.id, result: ["operation_id": intent.id, "conversation_id": id, "status": "failed"]); return
+            }
+            guard result["conversation_id"] as? String == id, result["status"] as? String == "ready",
+                  let runtime = result["session_id"] as? String, !runtime.isEmpty,
+                  let stored = result["stored_session_id"] as? String, !stored.isEmpty else { self.unknown(intent.id); return }
+            var next = self.read()
+            guard let i = next.sessions.firstIndex(where: { $0.id == id }) else { return }
+            next.sessions[i].canonicalBinding = CanonicalBinding(storedSessionID: stored)
+            if let parent = result["parent_conversation_id"] as? String { next.sessions[i].canonicalParentID = parent }
+            guard self.commit(next) else { return }
+            self.bind(id, runtime)
+            self.invoke(intent, method: "agrippa.conversation.submit", params: ["conversation_id": id,
+                "operation_id": intent.id, "text": text, "purpose": purpose])
+        }
+    }
+    private func invoke(_ intent: ConversationIntent, method: String, params: Reply) {
+        let key = method + "\u{0}" + intent.id
+        guard requests.insert(key).inserted else { return }
+        let expectedOwner = owner()
+        call(method, params) { [weak self] result in
+            guard let self else { return }
+            self.requests.remove(key)
+            guard self.owner() == expectedOwner else { return }
+            self.accept(intent.id, result: result)
+        }
+    }
+    func reconcile(_ operationID: String) {
+        guard !fenced, allowed("conversation.reconcile"),
+              let intent = read().conversationIntents.first(where: { $0.id == operationID && $0.owner == owner() }) else { return }
+        invoke(intent, method: "agrippa.conversation.operation", params: ["operation_id": operationID])
+    }
+    func cancel(_ id: String, operationID: String) {
+        guard !fenced, allowed("conversation.cancel"),
+              let intent = read().conversationIntents.first(where: { $0.id == operationID && $0.owner == owner() && $0.conversationID == id && $0.kind == .submit && $0.unresolved }) else { return }
+        invoke(intent, method: "agrippa.conversation.cancel", params: ["conversation_id": id, "operation_id": intent.id])
+    }
+    func generateSummary(_ id: String) {
+        guard let selected = session(id), selected.fork != nil || selected.canonicalParentID != nil else { return }
+        submit(id, text: "Prepare a concise handoff for the immediate parent conversation: findings, decisions, changed files, verification and unresolved risks. Do not claim the parent has received it; the user will preview and explicitly confirm its return.", purpose: "summary")
+    }
+    func attachSummary(childID: String, summaryID: String, operationID: String) {
+        guard !fenced, allowed("conversation.summary.attach"), !operationID.isEmpty,
+              let child = session(childID), let parentID = child.fork?.parentSessionID ?? child.canonicalParentID,
+              session(parentID) != nil, !busy(childID), !pending(childID), !busy(parentID),
+              let summary = read().conversationIntents.first(where: { $0.owner == owner() && $0.id == summaryID && $0.conversationID == childID && $0.kind == .submit && $0.purpose == "summary" && $0.status == "complete" }),
+              let text = summary.text, !text.isEmpty else { error("conversation.summary.attach", "A completed child summary and idle immediate parent are required."); return }
+        if let old = read().conversationIntents.first(where: { $0.owner == owner() && $0.id == operationID }) {
+            guard old.kind == .summaryAttach, old.conversationID == childID, old.summaryOperationID == summaryID else { error("conversation.summary.attach", "Operation ID conflicts with saved intent."); return }
+            reconcile(old.id); return
+        }
+        guard !read().conversationIntents.contains(where: { $0.owner == owner() && $0.kind == .summaryAttach && $0.summaryOperationID == summaryID }) else { error("conversation.summary.attach", "This summary already has a saved return operation. Reconcile that operation instead."); return }
+        var candidate = read()
+        guard candidate.conversationIntents.count < 4096 else { return }
+        let intent = ConversationIntent(id: operationID, owner: owner(), kind: .summaryAttach, conversationID: childID,
+            status: "pending", parentID: parentID, summaryOperationID: summaryID)
+        candidate.conversationIntents.append(intent)
+        guard commit(candidate) else { return }
+        invoke(intent, method: "agrippa.conversation.summary.attach", params: ["operation_id": operationID,
+            "parent_conversation_id": parentID, "child_conversation_id": childID, "summary_operation_id": summaryID])
+    }
+    static func scopedWorkspace(_ path: String) -> Bool {
+        guard path.hasPrefix("/") else { return false }
+        let workspace = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        let home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().standardizedFileURL.path
+        return workspace != "/" && workspace != home && !home.hasPrefix(workspace + "/")
+    }
+    func synchronize(_ id: String, account: String) {
+        guard !fenced, allowed("guardian.enableSync"), let selected = session(id),
+              selected.canonicalBinding != nil, selected.logicalSessionID == nil,
+              let workspace = selected.workspacePath, Self.scopedWorkspace(workspace),
+              !busy(id), !pending(id), requests.insert("sync:" + id).inserted else { return }
+        let expectedOwner = owner()
+        var params: Reply = ["conversation_id": id]
+        if let workspace = selected.workspaceID { params["workspace_id"] = workspace }
+        call("agrippa.conversation.sync", params) { [weak self] result in
+            guard let self else { return }
+            self.requests.remove("sync:" + id)
+            guard self.owner() == expectedOwner else { return }
+            guard let logical = result["logical_session_id"] as? String, !logical.isEmpty,
+                  let runtime = result["session_id"] as? String, !runtime.isEmpty else {
+                self.error("guardian.enableSync", "Canonical sync adoption is not confirmed. Refresh status before retrying; display history was not used to recreate the session."); return
+            }
+            var candidate = self.read()
+            guard let index = candidate.sessions.firstIndex(where: { $0.id == id }) else { return }
+            candidate.sessions[index].syncAccountID = account
+            candidate.sessions[index].logicalSessionID = logical
+            candidate.sessions[index].workspacePath = selected.workspacePath ?? FileManager.default.homeDirectoryForCurrentUser.path
+            guard self.commit(candidate) else { return }
+            self.bind(id, runtime)
+        }
+    }
+    func completed(_ metadata: Reply, text: String) {
+        guard let id = metadata["operation_id"] as? String,
+              let intent = read().conversationIntents.first(where: { $0.owner == owner() && $0.id == id && $0.kind == .submit }),
+              metadata["conversation_id"] as? String == intent.conversationID,
+              metadata["purpose"] as? String == intent.purpose else { return }
+        var result = metadata; result["status"] = "complete"; result["text"] = text
+        accept(id, result: result)
+    }
+    func unknownTurn(_ id: String) {
+        for intent in read().conversationIntents where intent.owner == owner() && intent.conversationID == id && intent.kind == .submit && intent.unresolved {
+            unknown(intent.id); reconcile(intent.id)
+        }
+    }
+    private func unknown(_ id: String) {
+        var candidate = read()
+        guard let index = candidate.conversationIntents.firstIndex(where: { $0.id == id && $0.owner == owner() }), candidate.conversationIntents[index].unresolved else { return }
+        candidate.conversationIntents[index].status = "unknown"
+        candidate.conversationIntents[index].error = "Outcome unresolved. Check status; do not resend or recreate."
+        _ = commit(candidate)
+    }
+    private func accept(_ id: String, result: Reply) {
+        var candidate = read()
+        guard !fenced, let index = candidate.conversationIntents.firstIndex(where: { $0.owner == owner() && $0.id == id }) else { return }
+        let intent = candidate.conversationIntents[index]
+        guard intent.unresolved else { return }
+        guard result["operation_id"] as? String == id,
+              let status = result["status"] as? String,
+              (result["conversation_id"] as? String == (intent.kind == .summaryAttach ? intent.parentID : intent.conversationID) || status == "not_found"),
+              ["complete", "running", "unknown", "failed", "not_found", "cancel_requested"].contains(status) else { unknown(id); return }
+        candidate.conversationIntents[index].status = status
+        candidate.conversationIntents[index].error = status == "failed" ? "The runtime operation failed. No successful anchor was created." : nil
+        if status == "complete" {
+            switch intent.kind {
+            case .hatch:
+                guard let request = intent.hatchRequest, let inherited = intent.inheritedMessages,
+                      let parent = candidate.sessions.first(where: { $0.id == request.parentSessionID && $0.effectiveRuntimeOwner == intent.owner }),
+                      !candidate.sessions.contains(where: { $0.id == intent.conversationID }) else { unknown(id); return }
+                let fork = ConversationFork(parentSessionID: parent.id, parentMessageID: request.parentMessageID,
+                    parentRevision: request.expectedRevision, inheritedMessages: inherited)
+                // The operation result proves mapping existence; open obtains the
+                // concrete stored identity later, never seeds this child.
+                candidate.sessions.append(Session(id: intent.conversationID, title: request.title, pinned: false, archived: false,
+                    messages: [], workspacePath: parent.workspacePath, workspaceID: parent.workspaceID,
+                    runtimeOwner: intent.owner, fork: fork, canonicalBinding: CanonicalBinding(storedSessionID: nil)))
+                candidate.hatchReceipts.append(HatchReceipt(owner: intent.owner, request: request, childSessionID: intent.conversationID, state: .created))
+                candidate.selectedSessionID = intent.conversationID; candidate.selectedSideTaskID = nil
+                if !candidate.openSessionIDs.contains(intent.conversationID) { candidate.openSessionIDs.append(intent.conversationID) }
+            case .submit:
+                guard let s = candidate.sessions.firstIndex(where: { $0.id == intent.conversationID }),
+                      let m = candidate.sessions[s].messages.firstIndex(where: { $0.id == intent.messageID }),
+                      let text = result["text"] as? String else { unknown(id); return }
+                candidate.sessions[s].messages[m].text = text
+                candidate.sessions[s].messages[m].completion = .complete
+                if let anchor = result["anchor_id"] as? String, !anchor.isEmpty {
+                    candidate.sessions[s].messages[m].canonicalAnchor = CanonicalAnchor(conversationID: intent.conversationID, operationID: id, anchorID: anchor)
+                }
+                candidate.conversationIntents[index].text = text
+            case .summaryAttach:
+                guard let parent = candidate.sessions.firstIndex(where: { $0.id == intent.parentID }),
+                      let text = result["text"] as? String else { unknown(id); return }
+                candidate.sessions[parent].messages.append(ChatMessage(role: "system", text: "Confirmed child summary — queued for the next parent turn (not yet consumed):\n" + text))
+            }
+        } else if status == "failed", intent.kind == .submit,
+                  let s = candidate.sessions.firstIndex(where: { $0.id == intent.conversationID }),
+                  let m = candidate.sessions[s].messages.firstIndex(where: { $0.id == intent.messageID }) {
+            candidate.sessions[s].messages[m].completion = .interrupted
+        }
+        guard commit(candidate) else { return }
+        if intent.kind == .submit && ["complete", "failed"].contains(status) { turnFinished(intent.conversationID) }
+    }
+}

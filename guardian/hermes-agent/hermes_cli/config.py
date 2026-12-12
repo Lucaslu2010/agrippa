@@ -631,14 +631,25 @@ def _ensure_default_soul_md(home: Path) -> None:
     """Seed DEFAULT_SOUL_MD on first run; upgrade a legacy comment-only scaffold in place.
     A SOUL.md the user actually customized is never touched."""
     soul_path = home / "SOUL.md"
+    agrippa = os.environ.get('GUARDIAN_HARNESS') == '1'
+    if agrippa and soul_path.is_symlink():
+        return  # an explicit user-owned link is not an auto-seed migration target
+    existing = None
     if soul_path.exists():
         try:
             existing = soul_path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             return
-        if not is_legacy_template_soul(existing):
+    if agrippa:
+        from guardian_harness.persona import default_soul
+        content = default_soul(existing)
+        if content is None:
             return
-    soul_path.write_text(DEFAULT_SOUL_MD, encoding="utf-8")
+    else:
+        if existing is not None and not is_legacy_template_soul(existing):
+            return
+        content = DEFAULT_SOUL_MD
+    soul_path.write_text(content, encoding="utf-8")
     _secure_file(soul_path)
 
 

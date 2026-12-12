@@ -25,6 +25,132 @@
       }
     },
     {
+      "name": "agrippa.conversation.cancel",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/CancelParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/OperationResult"
+        }
+      }
+    },
+    {
+      "name": "agrippa.conversation.hatch",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/HatchParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/OperationResult"
+        }
+      }
+    },
+    {
+      "name": "agrippa.conversation.open",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/OpenParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/OpenResult"
+        }
+      }
+    },
+    {
+      "name": "agrippa.conversation.operation",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/OperationParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/OperationResult"
+        }
+      }
+    },
+    {
+      "name": "agrippa.conversation.submit",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/SubmitParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/OperationResult"
+        }
+      }
+    },
+    {
+      "name": "agrippa.conversation.summary.attach",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/SummaryAttachParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/OperationResult"
+        }
+      }
+    },
+    {
+      "name": "agrippa.conversation.sync",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/SyncParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GuardianSessionResult"
+        }
+      }
+    },
+    {
       "name": "approval.pending",
       "summary": "Replay the approvals still waiting on this session (reconnect / polling).",
       "params": [
@@ -4408,6 +4534,46 @@
         "title": "AgentsListResult",
         "type": "object"
       },
+      "AgrippaCompletion": {
+        "additionalProperties": false,
+        "properties": {
+          "operation_id": {
+            "title": "Operation Id",
+            "type": "string"
+          },
+          "conversation_id": {
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "purpose": {
+            "enum": [
+              "normal",
+              "summary"
+            ],
+            "title": "Purpose",
+            "type": "string"
+          },
+          "anchor_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Anchor Id"
+          }
+        },
+        "required": [
+          "operation_id",
+          "conversation_id",
+          "purpose"
+        ],
+        "title": "AgrippaCompletion",
+        "type": "object"
+      },
       "ApprovalChoice": {
         "enum": [
           "once",
@@ -6946,6 +7112,29 @@
           "level"
         ],
         "title": "BrowserProgressPayload",
+        "type": "object"
+      },
+      "CancelParams": {
+        "additionalProperties": false,
+        "properties": {
+          "operation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Operation Id",
+            "type": "string"
+          },
+          "conversation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Conversation Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation_id",
+          "conversation_id"
+        ],
+        "title": "CancelParams",
         "type": "object"
       },
       "CapabilityEntry": {
@@ -12695,6 +12884,18 @@
             ],
             "default": null,
             "title": "Title"
+          },
+          "parent_conversation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Parent Conversation Id"
           }
         },
         "required": [
@@ -13003,6 +13204,49 @@
           "error"
         ],
         "title": "HandoffStateResult",
+        "type": "object"
+      },
+      "HatchParams": {
+        "additionalProperties": false,
+        "properties": {
+          "operation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Operation Id",
+            "type": "string"
+          },
+          "parent_conversation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Parent Conversation Id",
+            "type": "string"
+          },
+          "anchor_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Anchor Id",
+            "type": "string"
+          },
+          "child_conversation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Child Conversation Id",
+            "type": "string"
+          },
+          "title": {
+            "default": "",
+            "maxLength": 200,
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation_id",
+          "parent_conversation_id",
+          "anchor_id",
+          "child_conversation_id"
+        ],
+        "title": "HatchParams",
         "type": "object"
       },
       "HeartbeatSnapshot": {
@@ -15501,6 +15745,17 @@
             ],
             "default": null,
             "title": "Partial"
+          },
+          "agrippa": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgrippaCompletion"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "title": "MessageCompletePayload",
@@ -16556,6 +16811,53 @@
         "title": "OnboardingAnswers",
         "type": "object"
       },
+      "OpenParams": {
+        "additionalProperties": false,
+        "properties": {
+          "conversation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "title": {
+            "default": "",
+            "maxLength": 200,
+            "title": "Title",
+            "type": "string"
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cwd"
+          },
+          "require_existing": {
+            "default": false,
+            "title": "Require Existing",
+            "type": "boolean"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/tui_gateway_contracts_agrippa_SeedMessage"
+            },
+            "maxItems": 10000,
+            "title": "Messages",
+            "type": "array"
+          }
+        },
+        "required": [
+          "conversation_id"
+        ],
+        "title": "OpenParams",
+        "type": "object"
+      },
       "OpenRequestEntry": {
         "additionalProperties": false,
         "description": "One unanswered server\u2192client request (``server_requests.Request.snapshot``); the reconnecting\nclient re-delivers it to its request handlers.",
@@ -16580,6 +16882,158 @@
           "params"
         ],
         "title": "OpenRequestEntry",
+        "type": "object"
+      },
+      "OpenResult": {
+        "additionalProperties": false,
+        "properties": {
+          "conversation_id": {
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "stored_session_id": {
+            "title": "Stored Session Id",
+            "type": "string"
+          },
+          "status": {
+            "const": "ready",
+            "title": "Status",
+            "type": "string"
+          },
+          "parent_conversation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Parent Conversation Id"
+          }
+        },
+        "required": [
+          "conversation_id",
+          "session_id",
+          "stored_session_id",
+          "status"
+        ],
+        "title": "OpenResult",
+        "type": "object"
+      },
+      "OperationParams": {
+        "additionalProperties": false,
+        "properties": {
+          "operation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Operation Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation_id"
+        ],
+        "title": "OperationParams",
+        "type": "object"
+      },
+      "OperationResult": {
+        "additionalProperties": false,
+        "properties": {
+          "operation_id": {
+            "title": "Operation Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "hatch",
+              "submit",
+              "summary.attach"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "conversation_id": {
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "complete",
+              "running",
+              "unknown",
+              "failed",
+              "not_found",
+              "cancel_requested"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Text"
+          },
+          "anchor_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Anchor Id"
+          },
+          "purpose": {
+            "anyOf": [
+              {
+                "enum": [
+                  "normal",
+                  "summary"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Purpose"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error"
+          }
+        },
+        "required": [
+          "operation_id",
+          "kind",
+          "conversation_id",
+          "status"
+        ],
+        "title": "OperationResult",
         "type": "object"
       },
       "OptionalProjectResult": {
@@ -24334,57 +24788,6 @@
         "title": "SecretRequestParams",
         "type": "object"
       },
-      "SeedMessage": {
-        "additionalProperties": true,
-        "description": "One create-time transcript row (``session_history._coerce_seed_history``); ``text`` is the\nlegacy alias of ``content``; only ``display_kind: \"hidden\"`` is accepted from the wire. Clients\nforward stored rows verbatim (``_row_id``, ``timestamp``, \u2026) and the coercer drops what it does\nnot use, so the row stays open.",
-        "properties": {
-          "role": {
-            "title": "Role",
-            "type": "string"
-          },
-          "content": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Content"
-          },
-          "text": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Text"
-          },
-          "display_kind": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Display Kind"
-          }
-        },
-        "required": [
-          "role"
-        ],
-        "title": "SeedMessage",
-        "type": "object"
-      },
       "SessionActivateParams": {
         "additionalProperties": false,
         "properties": {
@@ -25576,7 +25979,7 @@
             "anyOf": [
               {
                 "items": {
-                  "$ref": "#/components/schemas/SeedMessage"
+                  "$ref": "#/components/schemas/tui_gateway_contracts_sessions_SeedMessage"
                 },
                 "type": "array"
               },
@@ -30003,6 +30406,45 @@
         "title": "SubagentTailResult",
         "type": "object"
       },
+      "SubmitParams": {
+        "additionalProperties": false,
+        "properties": {
+          "operation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Operation Id",
+            "type": "string"
+          },
+          "conversation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "text": {
+            "maxLength": 1048576,
+            "minLength": 1,
+            "title": "Text",
+            "type": "string"
+          },
+          "purpose": {
+            "default": "normal",
+            "enum": [
+              "normal",
+              "summary"
+            ],
+            "title": "Purpose",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation_id",
+          "conversation_id",
+          "text"
+        ],
+        "title": "SubmitParams",
+        "type": "object"
+      },
       "SubscriptionChangeEffect": {
         "enum": [
           "charge_now",
@@ -30750,6 +31192,72 @@
           "session_id"
         ],
         "title": "SudoRequestParams",
+        "type": "object"
+      },
+      "SummaryAttachParams": {
+        "additionalProperties": false,
+        "properties": {
+          "operation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Operation Id",
+            "type": "string"
+          },
+          "parent_conversation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Parent Conversation Id",
+            "type": "string"
+          },
+          "child_conversation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Child Conversation Id",
+            "type": "string"
+          },
+          "summary_operation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Summary Operation Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation_id",
+          "parent_conversation_id",
+          "child_conversation_id",
+          "summary_operation_id"
+        ],
+        "title": "SummaryAttachParams",
+        "type": "object"
+      },
+      "SyncParams": {
+        "additionalProperties": false,
+        "properties": {
+          "conversation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "workspace_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Workspace Id"
+          }
+        },
+        "required": [
+          "conversation_id"
+        ],
+        "title": "SyncParams",
         "type": "object"
       },
       "SystemBatteryParams": {
@@ -34133,6 +34641,82 @@
           }
         },
         "title": "_SessionScoped",
+        "type": "object"
+      },
+      "tui_gateway_contracts_agrippa_SeedMessage": {
+        "additionalProperties": false,
+        "properties": {
+          "role": {
+            "enum": [
+              "user",
+              "assistant",
+              "system"
+            ],
+            "title": "Role",
+            "type": "string"
+          },
+          "content": {
+            "maxLength": 1048576,
+            "title": "Content",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "content"
+        ],
+        "title": "SeedMessage",
+        "type": "object"
+      },
+      "tui_gateway_contracts_sessions_SeedMessage": {
+        "additionalProperties": true,
+        "description": "One create-time transcript row (``session_history._coerce_seed_history``); ``text`` is the\nlegacy alias of ``content``; only ``display_kind: \"hidden\"`` is accepted from the wire. Clients\nforward stored rows verbatim (``_row_id``, ``timestamp``, \u2026) and the coercer drops what it does\nnot use, so the row stays open.",
+        "properties": {
+          "role": {
+            "title": "Role",
+            "type": "string"
+          },
+          "content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Content"
+          },
+          "text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Text"
+          },
+          "display_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Display Kind"
+          }
+        },
+        "required": [
+          "role"
+        ],
+        "title": "SeedMessage",
         "type": "object"
       }
     }
