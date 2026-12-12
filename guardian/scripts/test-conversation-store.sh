@@ -24,8 +24,11 @@ swiftc -parse-as-library -module-cache-path "$OUT/module-cache" "${DATA[@]}" \
 HOME="$OUT/home" TMPDIR="$OUT/tmp/" "$OUT/managed-tests"
 
 if [[ "$(uname -s)" == Darwin ]]; then
+  swiftc -parse-as-library -module-cache-path "$OUT/module-cache" "${DATA[@]}" "$ROOT/native/macos/CompanionProtocol.swift" "$ROOT/native/macos/CompanionHost.swift" "$ROOT/native/macos/tests/CompanionTests.swift" -o "$OUT/companion-tests"
+  HOME="$OUT/home" TMPDIR="$OUT/tmp/" "$OUT/companion-tests"
+
   APP=("${DATA[@]}" "$ROOT/native/macos/CredentialVault.swift" "$ROOT/native/macos/GuardianApp.swift" \
-    "$ROOT/native/macos/HermesHarness.swift" "$ROOT/native/macos/HermesGateway.swift" "$ROOT/native/macos/AgrippaConnection.swift")
+    "$ROOT/native/macos/HermesHarness.swift" "$ROOT/native/macos/HermesGateway.swift" "$ROOT/native/macos/AgrippaConnection.swift" "$ROOT/native/macos/CompanionProtocol.swift" "$ROOT/native/macos/CompanionHost.swift")
   for suite in ConversationAppTests GuardianModeTests GuardianVaultIntegrationTests HermesGatewayEventTests; do
     swiftc -parse-as-library -D GUARDIAN_MODE_TESTS -module-cache-path "$OUT/module-cache" \
       -framework AppKit -framework Security -framework WebKit -framework UserNotifications \

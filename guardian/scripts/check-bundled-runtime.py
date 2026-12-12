@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify a built Guardian runtime with isolated state and no inherited credentials."""
+"""Verify a built Agrippa runtime with isolated state and no inherited credentials."""
 from __future__ import annotations
 
 import argparse
@@ -13,7 +13,7 @@ import tempfile
 
 def check(app: Path, source: Path, development_python: Path):
     app = app.resolve()
-    harness = app / 'Contents/Resources/GuardianHarness'
+    harness = app / 'Contents/Resources/AgrippaRuntime'
     # Fingerprints cover executable trees/skills, not every support resource.
     # Check the actual rsync projection too: missing docs/catalogs/scripts and
     # accidentally reintroduced frontends must not pass fingerprint parity.
@@ -29,12 +29,12 @@ def check(app: Path, source: Path, development_python: Path):
         profile.mkdir(mode=0o700)
         (profile / 'config.yaml').write_text(json.dumps({'model': {'default': 'synthetic-model',
             'provider': 'custom', 'base_url': 'http://127.0.0.1:9/v1'}, 'approvals': {'mode': 'manual'}}))
-        env = {'HOME': temporary, 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8',
+        env = {'HOME': temporary, 'PYTHONDONTWRITEBYTECODE': '1', 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8',
                'GUARDIAN_HARNESS_HOME': str(profile)}
-        help_result = subprocess.run([str(harness / 'guardian-harness'), '--help'],
+        help_result = subprocess.run([str(harness / 'agrippa-harness'), '--help'],
                                      cwd=temporary, env=env, capture_output=True, text=True, timeout=90)
         assert help_result.returncode == 0, help_result.stderr[-2000:]
-        assert 'Guardian' in help_result.stdout or 'usage:' in help_result.stdout.lower(), 'launcher help missing'
+        assert 'Agrippa' in help_result.stdout or 'usage:' in help_result.stdout.lower(), 'launcher help missing'
         script = ('import json,sys,ssl,sqlite3,ctypes,zlib,cryptography,openai,websockets; '
                   'from guardian_harness.runtime_identity import runtime_fingerprint; '
                   'print(json.dumps({"prefix":sys.prefix,"python":sys.executable,'

@@ -16,7 +16,7 @@ spec.loader.exec_module(signer)
 class SigningTests(unittest.TestCase):
     def test_inside_out_signature_then_verified_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
-            app = Path(tmp) / 'Guardian.app'
+            app = Path(tmp) / 'Agrippa.app'
             helper = app / 'Contents/MacOS/helper'
             embedded = app / 'Contents/Frameworks/Fixture.framework'
             helper.parent.mkdir(parents=True)
@@ -46,7 +46,7 @@ class SigningTests(unittest.TestCase):
 
     def test_unsigned_identity_and_external_links_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
-            app = Path(tmp) / 'Guardian.app'; app.mkdir()
+            app = Path(tmp) / 'Agrippa.app'; app.mkdir()
             for identity in (None, '', '-'):
                 with self.assertRaises(RuntimeError):
                     signer.sign(app, identity)
@@ -60,12 +60,12 @@ class SigningTests(unittest.TestCase):
 
     def test_release_preflight_has_no_build_side_effects(self):
         with tempfile.TemporaryDirectory() as tmp:
-            output = Path(tmp) / 'Guardian.app'
+            output = Path(tmp) / 'Agrippa.app'
             result = subprocess.run([
                 '/bin/sh', str(ROOT / 'scripts/build-macos-app.sh'), str(output), str(Path(tmp) / 'build.zip'),
-            ], env={'PATH': '/usr/bin:/bin', 'GUARDIAN_REQUIRE_SIGNED': '1'}, capture_output=True, text=True)
+            ], env={'PATH': '/usr/bin:/bin', 'AGRIPPA_REQUIRE_SIGNED': '1'}, capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn('GUARDIAN_SIGNING_IDENTITY', result.stderr)
+            self.assertIn('AGRIPPA_SIGNING_IDENTITY', result.stderr)
             self.assertFalse(output.exists())
 
 

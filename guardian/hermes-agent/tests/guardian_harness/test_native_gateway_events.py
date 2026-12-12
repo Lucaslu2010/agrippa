@@ -57,7 +57,7 @@ def test_actual_python_update_reaches_native_callback_without_polling(tmp_path):
         *[str(native / name) for name in (
             'GuardianApp.swift', 'HermesHarness.swift', 'HermesGateway.swift',
             'GuardianMode.swift', 'ConversationStore.swift', 'DesktopStore.swift', 'ManagedConversation.swift',
-            'CredentialVault.swift', 'AgrippaConnection.swift', 'tests/HermesGatewayEventTests.swift')],
+            'CredentialVault.swift', 'AgrippaConnection.swift', 'CompanionProtocol.swift', 'CompanionHost.swift', 'tests/HermesGatewayEventTests.swift')],
         '-o', str(binary),
     ], capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr

@@ -1,0 +1,550 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		17A0BE9E84AA7313B6387B5B /* PortalTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0287A6408D6A44C3C0BE0F87 /* PortalTests.swift */; };
+		2A12BF9882F327B9423E515F /* AgrippaApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45CA3263A6AD407F5C5A9005 /* AgrippaApp.swift */; };
+		2AB0EDE1ACEE545120646FDB /* ChatModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE1D345BC0133132E332CF6E /* ChatModel.swift */; };
+		3A96F50EB61A440A93D8A85C /* CompanionProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28E1F655BDD2E8436DE1FC2B /* CompanionProtocol.swift */; };
+		4E0CDB359F22F9D1BB7AB6A3 /* ChatTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 466DEA002A1DE7E97DCDF244 /* ChatTests.swift */; };
+		5B9F4FD82C4A1EA8EBE62DAC /* Inbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9C093B8A52109CC72F03441 /* Inbox.swift */; };
+		7708EAEDE70D8C0C7C03E8AE /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = E0B629C509015729649154EF /* Assets.xcassets */; };
+		79DAFDC11FD1BDEA85E9C10C /* FlowTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A0E8C3F07AFAEDD6D05A972 /* FlowTests.swift */; };
+		AA3198B01E91794B4B908445 /* PreviewDesktop.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE715ED40249235611B2664B /* PreviewDesktop.swift */; };
+		FDD683D945C19122CCD6A60E /* AccountClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D6BCB7A949781F2C01966C1 /* AccountClient.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		A7434EBEC90A69D3419DFCDD /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 38D763F8EA0B34772AD71791 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 313C896F701CCF56190CEAC5;
+			remoteInfo = Agrippa;
+		};
+		D668A113E0FDBB5A07D57C28 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 38D763F8EA0B34772AD71791 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 313C896F701CCF56190CEAC5;
+			remoteInfo = Agrippa;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		0287A6408D6A44C3C0BE0F87 /* PortalTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PortalTests.swift; sourceTree = "<group>"; };
+		28E1F655BDD2E8436DE1FC2B /* CompanionProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionProtocol.swift; sourceTree = "<group>"; };
+		2F48763407440AFC546F396D /* AgrippaTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = AgrippaTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		3F661A89E1843684CFDD37D3 /* AgrippaUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = AgrippaUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		45CA3263A6AD407F5C5A9005 /* AgrippaApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgrippaApp.swift; sourceTree = "<group>"; };
+		466DEA002A1DE7E97DCDF244 /* ChatTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatTests.swift; sourceTree = "<group>"; };
+		7D6BCB7A949781F2C01966C1 /* AccountClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountClient.swift; sourceTree = "<group>"; };
+		9A0E8C3F07AFAEDD6D05A972 /* FlowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FlowTests.swift; sourceTree = "<group>"; };
+		BE715ED40249235611B2664B /* PreviewDesktop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewDesktop.swift; sourceTree = "<group>"; };
+		C44845D3ADD1D87AAA8D3276 /* Agrippa.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Agrippa.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		C9C093B8A52109CC72F03441 /* Inbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Inbox.swift; sourceTree = "<group>"; };
+		CE1D345BC0133132E332CF6E /* ChatModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatModel.swift; sourceTree = "<group>"; };
+		E0B629C509015729649154EF /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		6DC14CAABB6D35F5FF7F4146 = {
+			isa = PBXGroup;
+			children = (
+				ABD2A3B30EED820470CF64AD /* native */,
+				85AA8BB7B447798C06E90E58 /* Sources */,
+				B824AA949A2760B524579715 /* Tests */,
+				947956FDEEA106AA758EDCA3 /* UITests */,
+				EFF981BD7733E592A0C15C7E /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		85AA8BB7B447798C06E90E58 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				7D6BCB7A949781F2C01966C1 /* AccountClient.swift */,
+				45CA3263A6AD407F5C5A9005 /* AgrippaApp.swift */,
+				E0B629C509015729649154EF /* Assets.xcassets */,
+				CE1D345BC0133132E332CF6E /* ChatModel.swift */,
+				C9C093B8A52109CC72F03441 /* Inbox.swift */,
+				BE715ED40249235611B2664B /* PreviewDesktop.swift */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		947956FDEEA106AA758EDCA3 /* UITests */ = {
+			isa = PBXGroup;
+			children = (
+				9A0E8C3F07AFAEDD6D05A972 /* FlowTests.swift */,
+			);
+			path = UITests;
+			sourceTree = "<group>";
+		};
+		ABD2A3B30EED820470CF64AD /* native */ = {
+			isa = PBXGroup;
+			children = (
+				EC61F530B4628250B8562605 /* macos */,
+			);
+			name = native;
+			path = ..;
+			sourceTree = "<group>";
+		};
+		B824AA949A2760B524579715 /* Tests */ = {
+			isa = PBXGroup;
+			children = (
+				466DEA002A1DE7E97DCDF244 /* ChatTests.swift */,
+				0287A6408D6A44C3C0BE0F87 /* PortalTests.swift */,
+			);
+			path = Tests;
+			sourceTree = "<group>";
+		};
+		EC61F530B4628250B8562605 /* macos */ = {
+			isa = PBXGroup;
+			children = (
+				28E1F655BDD2E8436DE1FC2B /* CompanionProtocol.swift */,
+			);
+			path = macos;
+			sourceTree = "<group>";
+		};
+		EFF981BD7733E592A0C15C7E /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				C44845D3ADD1D87AAA8D3276 /* Agrippa.app */,
+				2F48763407440AFC546F396D /* AgrippaTests.xctest */,
+				3F661A89E1843684CFDD37D3 /* AgrippaUITests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		313C896F701CCF56190CEAC5 /* Agrippa */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 9D631C807E41BAB4100B0582 /* Build configuration list for PBXNativeTarget "Agrippa" */;
+			buildPhases = (
+				7F6B6A7ACF5674D24F4F6448 /* Sources */,
+				6ABCC8711CB2C700773EB681 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Agrippa;
+			packageProductDependencies = (
+			);
+			productName = Agrippa;
+			productReference = C44845D3ADD1D87AAA8D3276 /* Agrippa.app */;
+			productType = "com.apple.product-type.application";
+		};
+		85C4466D556B447A738C9089 /* AgrippaTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = FF6D4A4EB20024E93CB91225 /* Build configuration list for PBXNativeTarget "AgrippaTests" */;
+			buildPhases = (
+				8567229A810DDF5C791A80F8 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				CBB2A13AE281AC560C3A8B80 /* PBXTargetDependency */,
+			);
+			name = AgrippaTests;
+			packageProductDependencies = (
+			);
+			productName = AgrippaTests;
+			productReference = 2F48763407440AFC546F396D /* AgrippaTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		FAB923B9897FA9440C73DABD /* AgrippaUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D8F807BCEC32981F98DB347A /* Build configuration list for PBXNativeTarget "AgrippaUITests" */;
+			buildPhases = (
+				C0C1D6D2093365F9B5479280 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				8B51EE3BCB29E77BCC7B4000 /* PBXTargetDependency */,
+			);
+			name = AgrippaUITests;
+			packageProductDependencies = (
+			);
+			productName = AgrippaUITests;
+			productReference = 3F661A89E1843684CFDD37D3 /* AgrippaUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		38D763F8EA0B34772AD71791 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					313C896F701CCF56190CEAC5 = {
+						ProvisioningStyle = Automatic;
+					};
+					85C4466D556B447A738C9089 = {
+						ProvisioningStyle = Automatic;
+					};
+					FAB923B9897FA9440C73DABD = {
+						ProvisioningStyle = Automatic;
+						TestTargetID = 313C896F701CCF56190CEAC5;
+					};
+				};
+			};
+			buildConfigurationList = A91B47A42B6BE7A863C8868E /* Build configuration list for PBXProject "Agrippa" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 6DC14CAABB6D35F5FF7F4146;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = EFF981BD7733E592A0C15C7E /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				313C896F701CCF56190CEAC5 /* Agrippa */,
+				85C4466D556B447A738C9089 /* AgrippaTests */,
+				FAB923B9897FA9440C73DABD /* AgrippaUITests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		6ABCC8711CB2C700773EB681 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				7708EAEDE70D8C0C7C03E8AE /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		7F6B6A7ACF5674D24F4F6448 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				FDD683D945C19122CCD6A60E /* AccountClient.swift in Sources */,
+				2A12BF9882F327B9423E515F /* AgrippaApp.swift in Sources */,
+				2AB0EDE1ACEE545120646FDB /* ChatModel.swift in Sources */,
+				3A96F50EB61A440A93D8A85C /* CompanionProtocol.swift in Sources */,
+				5B9F4FD82C4A1EA8EBE62DAC /* Inbox.swift in Sources */,
+				AA3198B01E91794B4B908445 /* PreviewDesktop.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		8567229A810DDF5C791A80F8 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				4E0CDB359F22F9D1BB7AB6A3 /* ChatTests.swift in Sources */,
+				17A0BE9E84AA7313B6387B5B /* PortalTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C0C1D6D2093365F9B5479280 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				79DAFDC11FD1BDEA85E9C10C /* FlowTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		8B51EE3BCB29E77BCC7B4000 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 313C896F701CCF56190CEAC5 /* Agrippa */;
+			targetProxy = A7434EBEC90A69D3419DFCDD /* PBXContainerItemProxy */;
+		};
+		CBB2A13AE281AC560C3A8B80 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 313C896F701CCF56190CEAC5 /* Agrippa */;
+			targetProxy = D668A113E0FDBB5A07D57C28 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		02EEF87406057825057BF68E /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.wh1spered.agrippa.mobile.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Agrippa.app/Agrippa";
+			};
+			name = Release;
+		};
+		2880C510002FE5070200FF5C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.wh1spered.agrippa.mobile.uitests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Agrippa;
+			};
+			name = Debug;
+		};
+		532A86FFD0649DBD3E85F167 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.wh1spered.agrippa.mobile;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		737E4C8AA3DE66DFB6B93326 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.wh1spered.agrippa.mobile.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Agrippa.app/Agrippa";
+			};
+			name = Debug;
+		};
+		84A80B9077FE687863C532B2 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 2;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 0.2.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		92592FE7BDA258F765A8F6CD /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.wh1spered.agrippa.mobile.uitests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Agrippa;
+			};
+			name = Release;
+		};
+		AD6F44DC2ABEF4A222F0F7E8 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.wh1spered.agrippa.mobile;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		FECA3413CA4230D24547CE4E /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 2;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 0.2.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		9D631C807E41BAB4100B0582 /* Build configuration list for PBXNativeTarget "Agrippa" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AD6F44DC2ABEF4A222F0F7E8 /* Debug */,
+				532A86FFD0649DBD3E85F167 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		A91B47A42B6BE7A863C8868E /* Build configuration list for PBXProject "Agrippa" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				84A80B9077FE687863C532B2 /* Debug */,
+				FECA3413CA4230D24547CE4E /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		D8F807BCEC32981F98DB347A /* Build configuration list for PBXNativeTarget "AgrippaUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				2880C510002FE5070200FF5C /* Debug */,
+				92592FE7BDA258F765A8F6CD /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		FF6D4A4EB20024E93CB91225 /* Build configuration list for PBXNativeTarget "AgrippaTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				737E4C8AA3DE66DFB6B93326 /* Debug */,
+				02EEF87406057825057BF68E /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 38D763F8EA0B34772AD71791 /* Project object */;
+}

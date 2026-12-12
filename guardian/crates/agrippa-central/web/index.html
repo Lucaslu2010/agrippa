@@ -1,14 +1,23 @@
 <!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Agrippa · Devices</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
-<body><main>
-<header><h1>Agrippa</h1><p>Your private device directory.</p></header>
-<p id="message" role="status" aria-live="polite"></p>
-<section id="auth"><h2>Access your devices</h2><form id="credentials">
-<label for="username">Username</label><input id="username" name="username" autocomplete="username" minlength="3" maxlength="32" pattern="[A-Za-z0-9_.\-]{3,32}" required><small>3–32 letters, digits, dots, underscores or hyphens.</small>
-<label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" minlength="12" maxlength="128" required><small>12–128 bytes. Use a unique password.</small>
-<div class="actions"><button type="submit" name="action" value="login">Log in</button><button type="submit" name="action" value="register" class="secondary">Create account</button></div>
-</form></section>
-<section id="directory" hidden><div class="section-heading"><h2 id="account"></h2><button id="logout" class="secondary">Log out</button></div><div class="section-heading"><h3>Devices</h3><button id="refresh" class="secondary">Refresh</button></div><p>Register devices through the Agrippa device client. Removing a device disconnects it immediately.</p><ul id="devices"></ul></section>
-<footer>Account-scoped connections. Relayed message bodies stay encrypted between devices.</footer>
-</main></body></html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#faf9f6">
+  <meta name="description" content="Agrippa 桌面助手。下载客户端，管理账户和设备，在手机、平板和网页上继续对话。">
+  <title>Agrippa</title>
+  <link rel="icon" href="/mark.png">
+  <link rel="apple-touch-icon" href="/portrait.png">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/companion.js" defer></script>
+  <script src="/chat.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header id="top"></header>
+  <main id="main" tabindex="-1" aria-busy="true"><div class="loading">Agrippa</div></main>
+  <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+  <div id="toast" role="status" aria-live="polite" hidden></div>
+  <noscript>请启用 JavaScript 以登录、管理设备和聊天。 Enable JavaScript to use Agrippa.</noscript>
+</body>
+</html>

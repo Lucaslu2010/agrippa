@@ -151,17 +151,27 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/auth/register", post(auth::register))
         .route("/v1/auth/login", post(auth::login))
         .route("/v1/auth/logout", post(auth::logout))
+        .route("/v1/auth/password", post(auth::change_password))
+        .route("/v1/auth/logout-others", post(auth::sign_out_others))
         .route("/v1/me", get(auth::me))
         .route("/v1/devices/challenge", post(auth::challenge))
         .route(
             "/v1/devices",
             get(auth::devices).post(auth::register_device),
         )
-        .route("/v1/devices/{id}", delete(auth::delete_device))
+        .route(
+            "/v1/devices/{id}",
+            delete(auth::delete_device).patch(auth::rename_device),
+        )
+        .route("/v1/companion", post(ws::companion))
         .route("/v1/ws", get(ws::upgrade))
         .route("/v1/sync", post(sync::handle))
         .route("/", get(web::index))
         .route("/app.js", get(web::javascript))
+        .route("/companion.js", get(web::companion))
+        .route("/chat.js", get(web::chat))
+        .route("/mark.png", get(web::mark))
+        .route("/portrait.png", get(web::portrait))
         .route("/style.css", get(web::stylesheet))
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "not_found", "Not found") })
         .method_not_allowed_fallback(|| async {

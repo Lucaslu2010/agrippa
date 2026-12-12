@@ -37,6 +37,11 @@ def test_product_defaults_preserve_custom_soul_and_profile_round_trip(tmp_path, 
     assert (a / 'SOUL.md').read_text() == DEFAULT_IDENTITY
     assert __import__('os').environ['HERMES_HOME'] == str(a)
 
+    from guardian_harness.persona import _PREVIOUS_SEED, default_soul
+    assert "Guardian" not in DEFAULT_IDENTITY + HELP_GUIDANCE
+    assert default_soul(_PREVIOUS_SEED.replace("\n", "\r\n")) == DEFAULT_IDENTITY
+    assert default_soul(_PREVIOUS_SEED + " Speak Italian.") is None
+
     # A linked, read-only upstream seed is rendered as Agrippa without writing
     # through a user-owned symlink. Non-product callers keep upstream behavior.
     linked_home = tmp_path / 'linked'; linked_home.mkdir()

@@ -1,3 +1,4 @@
+mod support;
 use agrippa_central::{App, Config, now_ms, router};
 use agrippa_protocol::{
     AuthResponse, Challenge, Device, DeviceRegistration, Identity, SyncRequest,
@@ -52,17 +53,15 @@ impl Fixture {
         }
     }
     async fn register(&self, name: &str) -> AuthResponse {
-        self.client
+        let response = self
+            .client
             .post(format!("{}/v1/auth/register", self.url))
+            .header("origin", &self.url)
             .json(&json!({"username":name,"password":"long-test-password"}))
             .send()
             .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap()
+            .unwrap();
+        support::browser_auth(response).await
     }
     async fn device(&self, a: &AuthResponse, k: &Identity) -> Device {
         let ch: Challenge = self

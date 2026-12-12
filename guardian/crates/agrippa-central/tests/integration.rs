@@ -1,3 +1,4 @@
+mod support;
 use agrippa_central::{App, Config, router};
 use agrippa_protocol::{
     Account, AuthResponse, Challenge, ClientFrame, Device, DeviceList, DeviceRegistration,
@@ -20,6 +21,7 @@ async fn trusted_proxy_separates_client_budgets_and_shares_login_register_budget
         let response = f
             .client
             .post(format!("{}/v1/auth/{path}", f.url))
+            .header("origin", &f.origin)
             .header("x-real-ip", "203.0.113.1")
             .header("x-forwarded-for", format!("198.51.100.{n}"))
             .header("cf-connecting-ip", format!("192.0.2.{n}"))
@@ -33,6 +35,7 @@ async fn trusted_proxy_separates_client_budgets_and_shares_login_register_budget
         let response = f
             .client
             .post(format!("{}/v1/auth/{path}", f.url))
+            .header("origin", &f.origin)
             .header("x-real-ip", "::ffff:203.0.113.1")
             .json(&json!({"username":"different_name","password":"long-test-password"}))
             .send()
@@ -43,13 +46,14 @@ async fn trusted_proxy_separates_client_budgets_and_shares_login_register_budget
     let response = f
         .client
         .post(format!("{}/v1/auth/register", f.url))
+        .header("origin", &f.origin)
         .header("x-real-ip", "2001:db8::2")
         .json(&json!({"username":"other_client","password":"long-test-password"}))
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let auth: AuthResponse = response.json().await.unwrap();
+    let auth = support::browser_auth(response).await;
     let response = f
         .client
         .post(format!("{}/v1/auth/login", f.url))
@@ -99,9 +103,11 @@ async fn concurrent_same_username_from_distinct_clients_returns_conflict_not_500
     let request = |ip: &'static str, username: &'static str| {
         let client = f.client.clone();
         let url = format!("{}/v1/auth/register", f.url);
+        let origin = f.origin.clone();
         async move {
             client
                 .post(url)
+                .header("origin", origin)
                 .header("x-real-ip", ip)
                 .json(&json!({"username":username,"password":"synthetic-concurrent-password"}))
                 .send()
@@ -127,7 +133,7 @@ async fn concurrent_same_username_from_distinct_clients_returns_conflict_not_500
     } else {
         (second, first)
     };
-    let auth: AuthResponse = winner.json().await.unwrap();
+    let auth = support::browser_auth(winner).await;
     assert_eq!(auth.account.username, "concurrent_user");
     let error: Value = loser.json().await.unwrap();
     assert_eq!(error["error"], "username_taken");
@@ -165,6 +171,7 @@ async fn direct_mode_ignores_spoofed_forwarding_headers() {
     assert_eq!(
         f.client
             .post(format!("{}/v1/auth/register", f.url))
+            .header("origin", &f.origin)
             .header("x-real-ip", "203.0.113.200")
             .json(&json!({}))
             .send()
@@ -182,6 +189,7 @@ async fn trusted_proxy_rejects_missing_invalid_and_duplicate_client_ip() {
         let request = || {
             f.client
                 .post(format!("{}/v1/auth/{path}", f.url))
+                .header("origin", &f.origin)
                 .json(&json!({"username":"proxy_test","password":"long-test-password"}))
         };
         assert_eq!(
@@ -275,12 +283,13 @@ impl Fixture {
         let response = self
             .client
             .post(format!("{}/v1/auth/register", self.url))
+            .header("origin", &self.origin)
             .json(&json!({"username":username,"password":"long-test-password"}))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        response.json().await.unwrap()
+        support::browser_auth(response).await
     }
     async fn challenge(&self, auth: &AuthResponse) -> String {
         self.client
@@ -494,6 +503,7 @@ async fn http_isolation_normalization_cookie_csrf_and_storage() {
     let login = f
         .client
         .post(format!("{}/v1/auth/login", f.url))
+        .header("origin", &f.origin)
         .json(&json!({"username":"Alice_01","password":"long-test-password"}))
         .send()
         .await
@@ -971,6 +981,7 @@ async fn credential_validation_rate_limit_and_device_cap() {
         let response = f
             .client
             .post(format!("{}/v1/auth/register", f.url))
+            .header("origin", &f.origin)
             .json(&json!({"username":username,"password":password}))
             .send()
             .await
@@ -1201,4 +1212,174 @@ async fn websocket_authentication_deadline() {
         ServerFrame::Challenge { .. }
     ));
     tokio::time::timeout(Duration::from_secs(12),async {loop {match ws.next().await {None|Some(Err(_))|Some(Ok(Message::Close(_)))=>break,Some(Ok(Message::Text(text)))=>assert!(matches!(serde_json::from_str::<ServerFrame>(&text).unwrap(),ServerFrame::Error {code,..} if code=="unauthorized")),_=>{}}}}).await.expect("unauthenticated connection must expire");
+}
+
+#[tokio::test]
+async fn website_only_registration_password_and_device_management() {
+    let f = Fixture::new().await;
+    let endpoint = |path: &str| format!("{}/v1/{}", f.url, path);
+    let register = || {
+        f.client
+            .post(endpoint("auth/register"))
+            .json(&json!({"username":"alice","password":"long-test-password"}))
+    };
+    for request in [
+        register(),
+        register().header("origin", "https://other.invalid"),
+        register()
+            .header("origin", &f.origin)
+            .header("sec-fetch-site", "cross-site"),
+        register().header("origin", &f.origin).bearer_auth("unused"),
+    ] {
+        assert_eq!(
+            request.send().await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let web = f.register("alice").await;
+    let cookie = format!("__Host-agrippa_session={}", web.token);
+    let post = |path: &str| {
+        f.client
+            .post(endpoint(path))
+            .header("cookie", &cookie)
+            .header("origin", &f.origin)
+    };
+    let login = |password: &str| {
+        f.client
+            .post(endpoint("auth/login"))
+            .json(&json!({"username":"alice","password":password}))
+    };
+    let other = login("long-test-password")
+        .send()
+        .await
+        .unwrap()
+        .json::<AuthResponse>()
+        .await
+        .unwrap();
+    let key = Identity::generate();
+    let device = f.device(&other, &key).await;
+    let mut socket = f.ws(&other, &device, &key).await;
+    let rename = |name: &str| {
+        f.client
+            .patch(endpoint(&format!("devices/{}", device.id)))
+            .header("cookie", &cookie)
+            .header("origin", &f.origin)
+            .json(&json!({"name":name}))
+    };
+    assert_eq!(
+        rename("  ").send().await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        rename(" 书房 Mac ").send().await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(f.devices(&web).await.devices[0].name, "书房 Mac");
+    assert_eq!(
+        post("auth/logout-others").send().await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    closed(&mut socket).await;
+    let me = |token: &str| f.client.get(endpoint("me")).bearer_auth(token);
+    assert_eq!(
+        me(&web.token).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        me(&other.token).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let change = |old: &str| {
+        post("auth/password")
+            .json(&json!({"current_password":old,"new_password":"updated-test-password"}))
+    };
+    assert_eq!(
+        change("incorrect-password").send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        change("long-test-password").send().await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        me(&web.token).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        login("long-test-password").send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        login("updated-test-password")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn companion_is_opt_in_account_scoped_and_bound_to_the_live_device() {
+    let f = Fixture::new().await;
+    let a = f.register("alice").await;
+    let b = f.register("bob").await;
+    let key = Identity::generate();
+    let device = f.device(&a, &key).await;
+    let mut ws = f.ws(&a, &device, &key).await;
+    let send_text = |token: &str| {
+        f.client.post(format!("{}/v1/companion",f.url))
+        .bearer_auth(token)
+        .json(&json!({"device_id":device.id,"request_id":uuid::Uuid::new_v4().to_string(),"payload":"A".repeat(64)}))
+    };
+    assert_eq!(
+        send_text(&a.token).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    send(&mut ws, &ClientFrame::CompanionMode { enabled: true }).await;
+    next_matching(
+        &mut ws,
+        |frame| matches!(frame,ServerFrame::Presence{devices} if devices[0].chat_available),
+    )
+    .await;
+    assert!(f.devices(&a).await.devices[0].chat_available);
+    assert_eq!(
+        send_text(&b.token).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let call = tokio::spawn(send_text(&a.token).send());
+    let ServerFrame::CompanionRequest {
+        request_id,
+        payload,
+    } = next_matching(&mut ws, |frame| {
+        matches!(frame, ServerFrame::CompanionRequest { .. })
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(payload, "A".repeat(64));
+    send(
+        &mut ws,
+        &ClientFrame::CompanionReply {
+            request_id,
+            payload: "B".repeat(80),
+        },
+    )
+    .await;
+    assert_eq!(
+        call.await.unwrap().unwrap().json::<Value>().await.unwrap()["payload"],
+        "B".repeat(80)
+    );
+    let pending = tokio::spawn(send_text(&a.token).send());
+    next_matching(&mut ws, |frame| {
+        matches!(frame, ServerFrame::CompanionRequest { .. })
+    })
+    .await;
+    send(&mut ws, &ClientFrame::CompanionMode { enabled: false }).await;
+    assert_eq!(
+        pending.await.unwrap().unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(!f.devices(&a).await.devices[0].chat_available);
 }

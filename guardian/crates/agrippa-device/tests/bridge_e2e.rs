@@ -216,7 +216,16 @@ async fn real_process_p2p_relay_reconnect_isolation_logout() -> Result<()> {
     let mut relay = Helper::spawn(&directory.join("relay.json"), true)?;
     let mut other = Helper::spawn(&directory.join("other.json"), true)?;
     let password = "temporary-test-password-917263!";
-    assert_eq!(a.call(json!({"command":"register","server":server,"username":"first","password":password,"device_name":"A"})).await?["ok"],true);
+    for username in ["first", "second"] {
+        reqwest::Client::new()
+            .post(format!("{server}/v1/auth/register"))
+            .header("origin", "http://127.0.0.1")
+            .json(&json!({"username":username,"password":password}))
+            .send()
+            .await?
+            .error_for_status()?;
+    }
+    assert_eq!(a.call(json!({"command":"login","server":server,"username":"first","password":password,"device_name":"A"})).await?["ok"],true);
     a.online().await?;
     assert_eq!(b.call(json!({"command":"login","server":server,"username":"first","password":password,"device_name":"B"})).await?["ok"],true);
     b.online().await?;
@@ -465,7 +474,14 @@ async fn real_process_p2p_relay_reconnect_isolation_logout() -> Result<()> {
             .await?["result"]["path"],
         "p2p"
     );
-    assert_eq!(other.call(json!({"command":"register","server":server,"username":"second","password":password})).await?["ok"],true);
+    assert_eq!(
+        other
+            .call(
+                json!({"command":"login","server":server,"username":"second","password":password})
+            )
+            .await?["ok"],
+        true
+    );
     other.online().await?;
     let isolated = other.call(json!({"command":"devices"})).await?;
     assert_eq!(isolated["result"]["devices"].as_array().unwrap().len(), 1);

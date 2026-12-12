@@ -47,17 +47,21 @@ final class ManagedConversationCoordinator {
     let turnFinished: (String) -> Void
     private var fenced = false
     private var requests = Set<String>()
+    private let queueContext: () -> String?
+    // Only a live, locally armed queue may advance. This map never survives a restart.
+    private var armed: [String: String] = [:]
 
     init(read: @escaping () -> DesktopStore, publish: @escaping (DesktopStore) -> Void,
          persist: @escaping (DesktopStore) -> Bool, owner: @escaping () -> String,
          allowed: @escaping (String) -> Bool, call: @escaping (String, Reply, @escaping (Reply) -> Void) -> Void,
          bind: @escaping (String, String) -> Void, busy: @escaping (String) -> Bool,
          stateChanged: @escaping () -> Void, error: @escaping (String, String) -> Void,
-         turnStarted: @escaping (String) -> Void, turnFinished: @escaping (String) -> Void) {
+         turnStarted: @escaping (String) -> Void, turnFinished: @escaping (String) -> Void,
+         queueContext: @escaping () -> String? = { "default" }) {
         self.read = read; self.publish = publish; self.persist = persist; self.owner = owner
         self.allowed = allowed; self.call = call; self.bind = bind; self.busy = busy
         self.stateChanged = stateChanged; self.error = error
-        self.turnStarted = turnStarted; self.turnFinished = turnFinished
+        self.turnStarted = turnStarted; self.turnFinished = turnFinished; self.queueContext = queueContext
     }
     @discardableResult private func commit(_ candidate: DesktopStore) -> Bool {
         guard !fenced else { return false }
@@ -106,7 +110,69 @@ final class ManagedConversationCoordinator {
             "parent_conversation_id": parent.id, "anchor_id": anchor.anchorID,
             "child_conversation_id": intent.conversationID, "title": request.title])
     }
+    func enqueue(_ id: String, predecessor: String, itemID: String, text: String) {
+        let action = "message.queue"
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var candidate = read()
+        guard !fenced, allowed(action), let context = queueContext(), let current = session(id),
+              current.textOnly != true, let index = candidate.sessions.firstIndex(where: { $0.id == id }),
+              candidate.conversationIntents.contains(where: {
+                  $0.owner == owner() && $0.id == predecessor && $0.conversationID == id &&
+                  $0.kind == .submit && $0.purpose == "normal" && ["pending", "running"].contains($0.status)
+              }), !candidate.conversationIntents.contains(where: { $0.id == itemID }),
+              !candidate.sessions.contains(where: { $0.followUps?.items.contains { $0.id == itemID } == true }) else {
+            error(action, "The turn changed. Review your draft and send again."); return
+        }
+        var queue = current.followUps ?? FollowUpQueue(after: predecessor, items: [])
+        queue.items.append(.init(id: itemID, text: clean))
+        guard queue.valid else { error(action, "Queue up to 8 messages of 64 KB each."); return }
+        if queue.after != predecessor || (armed[predecessor] != nil && armed[predecessor] != context) {
+            queue.after = nil
+        }
+        candidate.sessions[index].followUps = queue
+        if commit(candidate), queue.after == predecessor { armed[predecessor] = context }
+    }
+
+    func changeQueue(_ id: String, action: String, itemID: String, text: String = "") {
+        var candidate = read()
+        guard !fenced, let current = session(id), var queue = current.followUps,
+              let index = candidate.sessions.firstIndex(where: { $0.id == id }),
+              let offset = queue.items.firstIndex(where: { $0.id == itemID }) else {
+            error(action, "This queued message has already moved. Check the conversation."); return
+        }
+        switch action {
+        case "queue.remove":
+            queue.items.remove(at: offset)
+        case "queue.edit":
+            queue.items[offset].text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard queue.valid else { error(action, "Queue up to 8 messages of 64 KB each."); return }
+        case "queue.pause": queue.after = nil
+        case "queue.resume":
+            guard offset == 0, queue.after == nil, queueContext() != nil, !busy(id), !pending(id) else {
+                error(action, "Check the current turn and model before resuming."); return
+            }
+            submit(id, text: queue.items[0].text, consuming: itemID)
+            return
+        default: return
+        }
+        candidate.sessions[index].followUps = queue.items.isEmpty ? nil : queue
+        if commit(candidate), (queue.items.isEmpty || queue.after == nil), let old = current.followUps?.after {
+            armed.removeValue(forKey: old)
+        }
+    }
+
+    private func pauseQueue(_ candidate: inout DesktopStore, for intent: ConversationIntent) {
+        guard let i = candidate.sessions.firstIndex(where: {
+            $0.id == intent.conversationID && $0.effectiveRuntimeOwner == intent.owner && $0.followUps?.after == intent.id
+        }) else { return }
+        candidate.sessions[i].followUps?.after = nil
+        armed.removeValue(forKey: intent.id)
+    }
+
     func submit(_ id: String, text: String, purpose: String = "normal") {
+        submit(id, text: text, purpose: purpose, consuming: nil)
+    }
+    private func submit(_ id: String, text: String, purpose: String = "normal", consuming itemID: String?) {
         guard !fenced, allowed("message.send"), let selected = session(id), !busy(id), !pending(id),
               selected.repairTicketID == nil, selected.logicalSessionID == nil || selected.canonicalBinding != nil,
               selected.fork == nil || selected.canonicalBinding != nil,
@@ -116,8 +182,18 @@ final class ManagedConversationCoordinator {
         var candidate = read()
         guard candidate.conversationIntents.count < 4096,
               let index = candidate.sessions.firstIndex(where: { $0.id == id }) else { return }
+        if var queue = selected.followUps {
+            guard let itemID, queue.items.first?.id == itemID, queue.items.first?.text == text,
+                  let context = queueContext(), !candidate.conversationIntents.contains(where: { $0.id == itemID }) else {
+                error("message.send", "Resume or remove the paused messages first."); return
+            }
+            queue.items.removeFirst()
+            queue.after = itemID
+            candidate.sessions[index].followUps = queue.items.isEmpty ? nil : queue
+            if !queue.items.isEmpty { armed[itemID] = context }
+        } else if itemID != nil { return }
         let reply = ChatMessage(role: "assistant", text: "", completion: .streaming)
-        let intent = ConversationIntent(id: UUID().uuidString, owner: owner(), kind: .submit,
+        let intent = ConversationIntent(id: itemID ?? UUID().uuidString, owner: owner(), kind: .submit,
             conversationID: id, status: "pending", purpose: purpose, messageID: reply.id)
         candidate.conversationIntents.append(intent)
         candidate.sessions[index].messages.append(ChatMessage(role: "user", text: text))
@@ -168,6 +244,12 @@ final class ManagedConversationCoordinator {
     func cancel(_ id: String, operationID: String) {
         guard !fenced, allowed("conversation.cancel"),
               let intent = read().conversationIntents.first(where: { $0.id == operationID && $0.owner == owner() && $0.conversationID == id && $0.kind == .submit && $0.unresolved }) else { return }
+        var candidate = read()
+        pauseQueue(&candidate, for: intent)
+        if let index = candidate.conversationIntents.firstIndex(where: { $0.id == operationID && $0.owner == intent.owner }) {
+            candidate.conversationIntents[index].status = "cancel_requested"
+            guard commit(candidate) else { return }
+        }
         invoke(intent, method: "agrippa.conversation.cancel", params: ["conversation_id": id, "operation_id": intent.id])
     }
     func generateSummary(_ id: String) {
@@ -241,6 +323,8 @@ final class ManagedConversationCoordinator {
     private func unknown(_ id: String) {
         var candidate = read()
         guard let index = candidate.conversationIntents.firstIndex(where: { $0.id == id && $0.owner == owner() }), candidate.conversationIntents[index].unresolved else { return }
+        let intent = candidate.conversationIntents[index]
+        pauseQueue(&candidate, for: intent)
         candidate.conversationIntents[index].status = "unknown"
         candidate.conversationIntents[index].error = "Outcome unresolved. Check status; do not resend or recreate."
         _ = commit(candidate)
@@ -254,6 +338,15 @@ final class ManagedConversationCoordinator {
               let status = result["status"] as? String,
               (result["conversation_id"] as? String == (intent.kind == .summaryAttach ? intent.parentID : intent.conversationID) || status == "not_found"),
               ["complete", "running", "unknown", "failed", "not_found", "cancel_requested"].contains(status) else { unknown(id); return }
+        let followUp = session(intent.conversationID)?.followUps
+        let advance = status == "complete" && intent.kind == .submit && intent.purpose == "normal" &&
+            ["pending", "running"].contains(intent.status) && followUp?.after == id &&
+            (result["anchor_id"] as? String)?.isEmpty == false &&
+            armed[id] != nil && armed[id] == queueContext()
+        // Persist the paused form before acting, even on success. If the process
+        // stops between the two commits, the user gets a reviewable queue.
+        if status != "running" { pauseQueue(&candidate, for: intent) }
+        if status == "running" && intent.status == "cancel_requested" { return }
         candidate.conversationIntents[index].status = status
         candidate.conversationIntents[index].error = status == "failed" ? "The runtime operation failed. No successful anchor was created." : nil
         if status == "complete" {
@@ -293,6 +386,42 @@ final class ManagedConversationCoordinator {
             candidate.sessions[s].messages[m].completion = .interrupted
         }
         guard commit(candidate) else { return }
-        if intent.kind == .submit && ["complete", "failed"].contains(status) { turnFinished(intent.conversationID) }
+        if intent.kind == .submit && ["complete", "failed"].contains(status) {
+            turnFinished(intent.conversationID)
+            if advance, intent.owner == owner(), let first = followUp?.items.first,
+               session(intent.conversationID)?.followUps?.items.first == first {
+                submit(intent.conversationID, text: first.text, consuming: first.id)
+            }
+        }
+    }
+}
+
+/// The preview contains only a bounded file-name listing and aggregate counts.
+/// Content stays in the runtime. Confirming is bound to this specific revision.
+struct RecoveryPreview: Decodable {
+    let logicalSessionId: String
+    let revision: String
+    let fileCount: Int
+    let directoryCount: Int
+    let totalBytes: Int64
+    let excludedCount: Int
+    let fileNames: [String]
+    let messageCount: Int
+    let segmentCount: Int
+    let isBranch: Bool
+    let blockers: [String]
+    let requiresExtensions: Bool
+
+    static func checked(_ response: [String: Any], session: String, revision: String) -> RecoveryPreview? {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let data = try? JSONSerialization.data(withJSONObject: response), data.count <= 256 * 1024,
+              let preview = try? decoder.decode(Self.self, from: data),
+              preview.revision == revision, preview.logicalSessionId == session,
+              revision.utf8.count == 64, revision.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+              preview.fileCount >= preview.fileNames.count, preview.fileNames.count <= 200,
+              preview.totalBytes >= 0, preview.messageCount >= 0, preview.segmentCount > 0,
+              preview.directoryCount >= 0, preview.excludedCount >= 0 else { return nil }
+        return preview
     }
 }

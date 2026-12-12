@@ -1,67 +1,515 @@
 'use strict';
-const $ = id => document.getElementById(id);
-const message = text => { $('message').textContent = text; };
-async function api(path, method = 'GET', body) {
-  const response = await fetch(path, {
-    method, credentials: 'same-origin', cache: 'no-store',
-    headers: body === undefined ? {} : {'Content-Type': 'application/json'},
-    body: body === undefined ? undefined : JSON.stringify(body)
-  });
-  // Authentication responses contain a native bearer token. The browser never
-  // reads or stores that token; it uses only the Secure HttpOnly cookie.
-  if (!response.ok) {
-    const data = await response.json().catch(() => ({}));
-    throw new Error(data.message || `Request failed (${response.status})`);
-  }
-  if (path === '/v1/auth/login' || path === '/v1/auth/register' || response.status === 204) return;
-  return response.json();
+
+(() => {
+const el = id => document.getElementById(id);
+const page = el('main');
+const dialog = el('dialog');
+let zh = navigator.language.toLowerCase().startsWith('zh');
+try {
+  const choice = localStorage.getItem('agrippa.language');
+  if (choice) zh = choice === 'zh';
+} catch { /* Private browsers may not allow a preference to persist. */ }
+const t = (chinese, english) => zh ? chinese : english;
+const esc = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;')
+  .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+const byteLength = text => new TextEncoder().encode(text).length;
+const label = () => ({
+  home: t('介绍', 'Overview'), download: t('下载', 'Download'), chat: t('对话', 'Chat'),
+  login: t('登录', 'Sign in'), register: t('注册', 'Sign up'), account: t('账户', 'Account'),
+  devices: t('设备', 'Devices')
+});
+let account = null;
+let generation = 0;
+let current = '';
+let afterLogin = 'account';
+let toastTimer, chat, registration = false, started = false;
+let requestScope = new AbortController();
+const protectedPages = new Set(['account', 'devices', 'chat']);
+const path = () => Object.hasOwn(label(), location.hash.slice(1)) ? location.hash.slice(1) : 'home';
+
+function notice(message) {
+  clearTimeout(toastTimer);
+  el('toast').textContent = message;
+  el('toast').hidden = false;
+  toastTimer = setTimeout(() => { el('toast').hidden = true; }, 4400);
 }
-function signedOut() {
-  $('auth').hidden = false; $('directory').hidden = true;
-  $('account').textContent = ''; $('devices').replaceChildren();
+function goto(name, replace = false) {
+  if (replace) history.replaceState(null, '', '#' + name);
+  else if (location.hash !== '#' + name) { location.hash = name; return; }
+  render();
 }
-async function refresh() {
-  const account = await api('/v1/me');
-  const list = await api('/v1/devices');
-  $('account').textContent = account.username;
-  $('devices').replaceChildren();
-  for (const device of list.devices) {
-    const item = document.createElement('li');
-    const detail = document.createElement('div');
-    const title = document.createElement('strong'); title.textContent = device.name;
-    const info = document.createElement('span');
-    info.textContent = `${device.platform} — ${device.online ? 'Online' : 'Offline'}`;
-    const id = document.createElement('small'); id.textContent = device.id;
-    detail.append(title, info, id);
-    const remove = document.createElement('button'); remove.textContent = 'Remove'; remove.className = 'secondary';
-    remove.addEventListener('click', async () => {
-      if (!window.confirm(`Remove ${device.name}?`)) return;
-      remove.disabled = true;
-      try { await api(`/v1/devices/${encodeURIComponent(device.id)}`, 'DELETE'); await refresh(); message('Device removed.'); }
-      catch (error) { message(error.message); remove.disabled = false; }
-    });
-    item.append(detail, remove); $('devices').append(item);
-  }
-  if (!list.devices.length) {
-    const empty = document.createElement('li'); empty.textContent = 'No devices yet. Register your first device with the Agrippa client.'; $('devices').append(empty);
-  }
-  $('auth').hidden = true; $('directory').hidden = false;
+function resetAccount() {
+  account = null;
+  registration = false;
+  chat?.destroy();
+  chat = null;
+  requestScope.abort();
+  page.replaceChildren();
+  el('top').replaceChildren();
+  if (dialog.open) dialog.close();
+  dialog.replaceChildren();
 }
-$('credentials').addEventListener('submit', async event => {
-  event.preventDefault();
-  const action = event.submitter?.value || 'login';
-  const buttons = [...event.currentTarget.querySelectorAll('button')];
-  buttons.forEach(button => { button.disabled = true; });
+async function api(url, method = 'GET', body, signal) {
+  const options = {method, credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+    signal: signal || requestScope.signal};
+  if (body !== undefined) {
+    options.headers = {'Content-Type': 'application/json'};
+    options.body = JSON.stringify(body);
+  }
+  const epoch = generation;
+  let result;
+  try { result = await fetch(url, options); }
+  catch (error) { if (error.name === 'AbortError') throw error; throw new Error('network'); }
+  if (epoch !== generation || options.signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+  if (!result.ok) {
+    if (result.status === 401 && account && url !== '/v1/auth/login') {
+      if (protectedPages.has(current)) afterLogin = current;
+      resetAccount();
+      goto('login', true);
+      notice(t('登录已过期，请重新登录。', 'Your session expired. Please sign in again.'));
+      throw new DOMException('Signed out', 'AbortError');
+    }
+    const data = await result.json().catch(() => ({}));
+    throw new Error(result.status === 429 ? 'rate_limited' : data.error || 'network');
+  }
+  const data = result.status === 204 ? null : await result.json();
+  if (epoch !== generation || options.signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+  return data;
+}
+function errorMessage(error) {
+  const errors = {
+    network: t('无法连接，请检查网络后重试。', 'Could not connect. Check your network and try again.'),
+    username_taken: t('该用户名已被使用，请换一个。', 'That username is taken. Choose another one.'),
+    unauthorized: t('用户名或密码不正确。', 'Incorrect username or password.'),
+    invalid_request: t('请检查填写的内容。', 'Check the information you entered.'),
+    password_mismatch: t('当前密码不正确。', 'The current password is incorrect.'),
+    rate_limited: t('请求较多，请稍后再试。', 'Too many requests. Please try again shortly.'),
+    unavailable: t('这台设备已不可用，请刷新列表。', 'This device is unavailable. Refresh the list.'),
+    origin_forbidden: t('请从 Agrippa 官方网站继续。', 'Continue on the Agrippa website.'),
+    origin_required: t('请在浏览器中打开 Agrippa 网站。', 'Open the Agrippa website in a browser.')
+  };
+  return errors[error.message] || t('操作未完成，请稍后再试。', 'Could not complete this action. Try again shortly.');
+}
+function navigation() {
+  const item = key => `<a href="#${key}" ${key === current ? 'aria-current="page"' : ''}>${label()[key]}</a>`;
+  const auth = account
+    ? `<a href="#account" class="account-name" aria-label="${label().account}"><span>${esc(account.username.slice(0,1).toUpperCase())}</span><b>${esc(account.username)}</b></a>`
+    : `<a href="#login" class="signin">${label().login}</a><a href="#register" class="button small">${label().register}</a>`;
+  el('top').innerHTML = `<div class="nav-wrap">
+    <a class="wordmark" href="#home"><img src="/mark.png" width="35" height="35" alt="">Agrippa</a>
+    <nav aria-label="${t('主导航','Main navigation')}">${item('home')}${item('download')}${item('chat')}${account ? item('devices') : ''}</nav>
+    <div class="nav-actions"><button class="language" id="language" type="button" aria-label="${t('切换至英文','切换至中文')}">${t('EN','中')}</button>${auth}</div>
+  </div>`;
+  el('language').onclick = () => {
+    zh = !zh;
+    try { localStorage.setItem('agrippa.language', zh ? 'zh' : 'en'); } catch {}
+    render();
+  };
+}
+function homePage() {
+  page.innerHTML = `<div class="home wrap">
+    <section class="hero">
+      <div class="hero-text">
+        <p class="overline">${t('Agrippa 桌面助手','Agrippa desktop assistant')}</p>
+        <h1>${t('在 Mac 上开始，<br>用手机接着聊。','Start on your Mac.<br>Pick up anywhere.')}</h1>
+        <p class="intro">${t('在电脑上选择模型、处理文件、确认操作。出门后，打开手机、平板或浏览器，就能查看对话，接着讨论。','Choose your models, work with files and approve actions on your Mac. Read and continue the conversation from your phone, tablet or browser.')}</p>
+        <div class="row"><a class="button" href="#download">${t('下载 Agrippa','Download Agrippa')} <span aria-hidden="true">↓</span></a>
+        <a class="text-link" href="#chat">${t('打开网页对话','Open web chat')} <span aria-hidden="true">↗</span></a></div>
+      </div>
+      <figure class="sample" aria-label="${t('对话示例','Example conversation')}">
+        <div class="sample-frame">
+          <div class="sample-head"><img src="/mark.png" alt="" width="30" height="30"><b>Agrippa</b><span>${t('对话示例','Example')}</span></div>
+          <div class="sample-body">
+            <div class="sample-question">${t('周五只有 15 分钟，演示怎么安排？','We have 15 minutes on Friday. How should we run the demo?')}</div>
+            <div class="sample-answer"><b>${t('先让大家看到成品。','Show the finished product first.')}</b>
+            ${t('把背景介绍放到演示里，最后留 5 分钟给提问。','Explain the background as you go. Save five minutes for questions.')}</div>
+            <ol><li><time>00—02</time>${t('从用户的问题讲起','Start with the problem')}</li><li><time>02—10</time>${t('演示一次完整操作','Walk through the workflow')}</li><li><time>10—15</time>${t('提问和下一步','Questions and next steps')}</li></ol>
+          </div>
+        </div>
+        <div class="sample-follow"><span>${t('在 iPad 上接着聊','Continued on iPad')}</span>${t('帮我写两句开场白。','Draft the opening lines for me.')}</div>
+      </figure>
+    </section>
+    <section class="explain"><h2>${t('一段对话，<br>两种用法。','One conversation.<br>Two ways to work.')}</h2>
+      <div class="explain-rows">
+        <article><h3>${t('电脑负责执行','Work on the desktop')}</h3><p>${t('用单个模型，或按顺序设置备用模型。选定工作区后，你可以检查工具操作、从某条回复分支，或为项目启用加密快照。','Pick one model or set a fallback order. Choose a workspace, review tool actions, branch from a reply or enable encrypted project snapshots.')}</p></article>
+        <article><h3>${t('手机和网页只做对话','Talk on mobile and web')}</h3><p>${t('登录同一账户，用 Mac 上的配对码连接。原工作对话保持不变，继续讨论时会新建纯文本对话。Mac 需要保持在线。','Sign in to the same account and pair with your online Mac. Continuing a work thread opens a text chat and leaves the original untouched.')}</p></article>
+        <article><h3>${t('由你决定共享范围','Control what travels')}</h3><p>${t('本机模式不连接设备网络。开启临时共享后，配对端可读取未归档的对话。模型请求仍会发送到你配置的模型服务。','Local mode leaves the device network off. Temporary sharing lets paired clients read unarchived chats. Model requests still go to the provider you choose.')}</p></article>
+      </div>
+    </section>
+    <footer><strong>Agrippa</strong><a href="#download">${label().download}</a><a href="#account">${t('管理账户','Manage account')}</a></footer>
+  </div>`;
+}
+const platformNames = {macos: 'macOS', windows: 'Windows', linux: 'Linux'};
+async function downloadPage() {
+  page.innerHTML = `<section class="wrap content downloads">
+    <h1>${t('下载 Agrippa','Download Agrippa')}</h1>
+    <p class="intro">${t('在 Mac 上运行助手，在其他设备上查看和继续对话。','Run your assistant on a Mac. Read and continue conversations on your other devices.')}</p>
+    <div id="packages" aria-live="polite"><p class="muted">${t('正在获取发布清单…','Loading releases…')}</p></div>
+    <article class="package"><div><h2>iPhone · iPad</h2><p>${t('原生应用处于实机测试阶段。现在可在浏览器里配对，查看和继续对话。','The native app is in device testing. Pair in your browser to read and continue conversations today.')}</p></div>
+      <a href="#chat" class="button secondary">${t('使用网页对话','Use web chat')} ↗</a></article>
+    <details class="help"><summary>${t('第一次使用','First steps')}</summary><p>${t('在此网站注册后，打开 Mac 应用。先添加模型服务，选定模型。需要远程查看时，在连接设置中登录并开启配对。','Register here and open the Mac app. Add your model provider, choose a model, then sign in under Connection to pair other screens.')}</p><a href="#register">${t('创建账户','Create account')}</a></details>
+  </section>`;
+  const box = el('packages');
   try {
-    await api(`/v1/auth/${action}`, 'POST', {username: $('username').value, password: $('password').value});
-    $('password').value = '';
-    await refresh(); message('');
-  } catch (error) { message(error.message); }
-  finally { $('password').value = ''; buttons.forEach(button => { button.disabled = false; }); }
+    const manifest = await api('/downloads/releases.json');
+    if (!box.isConnected) return;
+    const cards = manifest.packages.filter(p => p && Object.hasOwn(platformNames, p.platform) &&
+      typeof p.file === 'string' && typeof p.sha256 === 'string' && /^Agrippa-[a-zA-Z0-9._-]+\.(zip|tar\.gz)$/.test(p.file) && /^[a-f0-9]{64}$/.test(p.sha256) &&
+      Number.isSafeInteger(p.bytes) && p.bytes > 0);
+    if (!cards.length) throw new Error();
+    const version = typeof manifest.version === 'string' && /^[0-9]+(\.[0-9]+){2}$/.test(manifest.version)
+      ? ' · ' + esc(manifest.version) : '';
+    box.innerHTML = cards.map(p => {
+      const desktop = p.platform === 'macos';
+      const title = desktop ? t('桌面应用','Desktop') : t('终端对话','Terminal chat');
+      const description = desktop ? t('Apple 芯片 · 包含桌面应用和本地运行环境。预览版尚未通过 Apple 公证，macOS 可能会阻止打开。','Apple silicon · Desktop app with local runtime. This preview has no Apple notarization. macOS may block it.')
+        : t('x64 · 解压后在终端运行客户端，登录并与在线的 Mac 配对，即可收发文字。','x64 · Extract and run Agrippa in a terminal. Pair with an online Mac to read and send messages.');
+      return `<article class="package"><div><h2>${platformNames[p.platform]} <span>${title}${version}</span></h2><p>${description}</p>
+        <details><summary>SHA-256</summary><code>${p.sha256}</code></details></div>
+        <a class="button ${desktop ? '' : 'secondary'}" href="/downloads/${p.file}" download>${t('下载','Download')} · ${(p.bytes / 1048576).toFixed(1)} MB ↓</a></article>`;
+    }).join('');
+  } catch {
+    if (!box.isConnected) return;
+    box.innerHTML = `<p role="status">${t('未能取得下载清单。','The release list is unavailable.')} <button id="retry" class="link">${t('重新加载','Reload')}</button></p>`;
+    el('retry').onclick = downloadPage;
+  }
+}
+
+function passwordField(id, title, purpose) {
+  return `<label for="${id}">${title}</label><div class="field-with-button">
+    <input id="${id}" name="${id}" type="password" autocomplete="${purpose}" maxlength="128" required>
+    <button data-reveal="${id}" class="reveal" type="button" aria-pressed="false">${t('显示','Show')}</button>
+  </div>`;
+}
+function wirePasswords(form) {
+  for (const button of form.querySelectorAll('[data-reveal]')) {
+    const field = el(button.dataset.reveal);
+    button.onclick = () => {
+      const reveal = field.type === 'password';
+      field.type = reveal ? 'text' : 'password';
+      button.textContent = reveal ? t('隐藏','Hide') : t('显示','Show');
+      button.setAttribute('aria-pressed', String(reveal));
+    };
+  }
+}
+function validatePassword(input, repeat) {
+  const n = byteLength(input.value);
+  if (n < 12 || n > 128) {
+    input.focus();
+    return t('密码须为 12 至 128 个 UTF-8 字节。','Use between 12 and 128 UTF-8 bytes.');
+  }
+  if (repeat && repeat.value !== input.value) {
+    repeat.focus();
+    return t('两次输入的密码不一致。','The passwords do not match.');
+  }
+  return '';
+}
+function passwordHint(id) {
+  const field = el(id);
+  const detail = el('pw-help');
+  field.setAttribute('aria-describedby', 'pw-help');
+  field.oninput = () => {
+    const size = byteLength(field.value);
+    detail.textContent = size
+      ? t(`已输入 ${size} 字节，需 12 至 128 字节。`, `${size} bytes entered. Use 12–128 bytes.`)
+      : t('12 至 128 字节，建议使用密码管理器。','12–128 bytes. A password manager can help.');
+    detail.classList.toggle('invalid', size > 128);
+  };
+  field.oninput();
+}
+function submitLock(form, busy) {
+  for (const field of form.elements) if (field.type !== 'button' || field.dataset.reveal) field.disabled = busy;
+  form.setAttribute('aria-busy', String(busy));
+}
+function authPage(signup) {
+  page.innerHTML = `<section class="auth content">
+    <img src="/mark.png" alt="" width="58" height="58">
+    <h1>${signup ? t('创建 Agrippa 账户','Create your account') : t('登录 Agrippa','Sign in to Agrippa')}</h1>
+    <p class="muted">${signup ? t('只需用户名和密码。创建后，用同一账户登录各台设备。','Choose a username and password. Use this account on all your devices.')
+      : afterLogin === 'chat' ? t('登录后，连接正在运行 Agrippa 的 Mac。','Sign in to connect to a Mac running Agrippa.')
+      : t('使用 Agrippa 账户，不要输入模型服务的密码。','Use your Agrippa account, not your model provider credentials.')}</p>
+    <form id="credentials">
+      <label for="username">${t('用户名','Username')}</label>
+      <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" minlength="3" maxlength="32" required>
+      ${signup ? `<small>${t('3 至 32 位，不区分大小写。可用英文字母、数字、点、短横线或下划线。','3–32 letters (A–Z), digits, dots, hyphens or underscores. Case-insensitive.')}</small>` : ''}
+      ${passwordField('password', t('密码','Password'), signup ? 'new-password' : 'current-password')}
+      ${signup ? `<small id="pw-help"></small>${passwordField('repeat',t('确认密码','Confirm password'),'new-password')}` : ''}
+      <p id="error" role="alert" class="error"></p>
+      <button class="button full" type="submit">${signup ? t('创建账户','Create account') : label().login}</button>
+    </form>
+    <p class="swap">${signup ? t('已有账户？','Already registered? ') : t('还没有账户？','New to Agrippa? ')}
+      <a href="#${signup ? 'login' : 'register'}">${signup ? label().login : t('创建账户','Create account')}</a></p>
+    </section>`;
+  const form = el('credentials');
+  wirePasswords(form);
+  if (signup) passwordHint('password');
+  const password = el('password'), repeat = el('repeat'), username = el('username'), errorBox = el('error');
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (form.getAttribute('aria-busy') === 'true') return;
+    const name = username.value.trim();
+    if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(name)) {
+      errorBox.textContent = t('用户名需为 3 至 32 位英文字母、数字、点、短横线或下划线。','Use 3–32 letters (A–Z), digits, dots, hyphens or underscores.');
+      username.focus();
+      return;
+    }
+    const warning = validatePassword(password, repeat);
+    errorBox.textContent = warning;
+    if (warning) return;
+    const button = form.querySelector('[type=submit]');
+    const original = button.textContent;
+    submitLock(form, true);
+    button.textContent = signup ? t('正在创建…','Creating…') : t('正在登录…','Signing in…');
+    try {
+      const data = await api('/v1/auth/' + (signup ? 'register' : 'login'), 'POST', {username: name, password: password.value});
+      if (!form.isConnected) return;
+      account = data.account;
+      registration = signup;
+      const destination = signup ? 'account' : afterLogin;
+      afterLogin = 'account';
+      goto(destination, true);
+    } catch (error) {
+      if (error.name !== 'AbortError') errorBox.textContent = errorMessage(error);
+    } finally {
+      password.value = '';
+      if (repeat) { repeat.value = ''; password.oninput(); }
+      submitLock(form, false);
+      button.textContent = original;
+      if (form.isConnected) (document.activeElement === username || errorBox.textContent === errorMessage(new Error('username_taken')) ? username : password).focus();
+    }
+  };
+}
+
+function accountLayout(title, html) {
+  page.innerHTML = `<div class="wrap content settings">
+    <aside><strong class="user">${esc(account.username)}</strong><nav aria-label="${t('账户设置','Account settings')}">
+      ${['account','devices','chat'].map(key => `<a href="#${key}" ${key === current ? 'aria-current="page"' : ''}>${label()[key]}</a>`).join('')}
+      <button id="logout" type="button">${t('退出登录','Sign out')}</button></nav>
+    </aside><section class="account-view"><h1>${title}</h1>${html}</section></div>`;
+  el('logout').onclick = async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      await api('/v1/auth/logout', 'POST');
+      resetAccount();
+      goto('home', true);
+      notice(t('已退出登录。','Signed out.'));
+    } catch (error) {
+      if (error.name !== 'AbortError') notice(errorMessage(error));
+      button.disabled = false;
+    }
+  };
+}
+function modal(title, detail, confirm, onConfirm, input = null) {
+  dialog.innerHTML = `<form id="confirm">
+    <h2 id="dialog-title">${esc(title)}</h2><p>${esc(detail)}</p>
+    ${input !== null ? `<label for="new-name">${t('设备名称','Device name')}</label><input id="new-name" maxlength="128" required>` : ''}
+    <p role="alert" class="error"></p>
+    <div class="row"><button id="dismiss" class="button secondary" type="button">${t('取消','Cancel')}</button>
+      <button type="submit" class="button ${input === null ? 'danger' : ''}">${esc(confirm)}</button></div></form>`;
+  if (input !== null) el('new-name').value = input;
+  const form = el('confirm');
+  el('dismiss').onclick = () => dialog.close();
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (form.getAttribute('aria-busy') === 'true') return;
+    const value = input !== null ? el('new-name').value.trim() : null;
+    if (value !== null && (!value || byteLength(value) > 128)) {
+      form.querySelector('.error').textContent = t('请输入 1 至 128 字节的名称。','Use 1–128 bytes for the name.');
+      return;
+    }
+    submitLock(form, true);
+    try {
+      await onConfirm(value);
+      if (form.isConnected) dialog.close();
+    } catch (error) {
+      if (error.name !== 'AbortError') form.querySelector('.error').textContent = errorMessage(error);
+      submitLock(form, false);
+    }
+  };
+  dialog.showModal();
+  if (input !== null) el('new-name').select();
+  else el('dismiss').focus();
+}
+function accountPage() {
+  const onboarding = registration ? `<div class="onboard">
+    <h2>${t('账户已创建','Account created')}</h2>
+    <p>${t('接下来，在 Mac 上打开 Agrippa，进入「设置 → 连接」，用刚创建的账户登录。','Open Agrippa on your Mac, go to Settings → Connection and sign in with this account.')}</p>
+    <div class="row"><a href="#download" class="button small">${t('下载客户端','Download the app')}</a>
+    <a href="#devices">${t('查看设备','View devices')} →</a></div></div>` : '';
+  registration = false;
+  accountLayout(t('账户管理','Account settings'), `${onboarding}
+    <div class="setting-row"><div><h2>${t('用户名','Username')}</h2><p>${esc(account.username)}</p></div>
+      <a href="#devices">${t('管理设备','Manage devices')} →</a></div>
+    <details class="setting"><summary>${t('修改密码','Change password')}</summary>
+      <form id="change"><p>${t('修改后，所有设备都需要重新登录。','After changing your password, sign in again on every device.')}</p>
+        ${passwordField('existing',t('当前密码','Current password'),'current-password')}
+        ${passwordField('updated',t('新密码','New password'),'new-password')}<small id="pw-help"></small>
+        ${passwordField('repeat',t('确认新密码','Confirm new password'),'new-password')}
+        <p role="alert" id="error" class="error"></p>
+        <button type="submit" class="button">${t('保存密码并退出','Save and sign out')}</button>
+      </form>
+    </details>
+    <div class="setting-row"><div><h2>${t('其他登录','Other sessions')}</h2><p>${t('退出其他浏览器和客户端，保留当前网页的登录状态。','Sign out other browsers and apps. Stay signed in on this page.')}</p></div>
+      <button id="logout-others" class="button secondary">${t('退出其他登录','Sign out others')}</button></div>`);
+  el('logout-others').onclick = () => modal(t('退出其他登录？','Sign out other sessions?'),
+    t('这会中断已连接设备的同步和网页对话。','Other devices will disconnect. Active sync and web chat may be interrupted.'),t('退出其他登录','Sign out others'),
+    async () => { await api('/v1/auth/logout-others','POST'); notice(t('其他设备已退出。','Other sessions signed out.')); });
+  const form = el('change');
+  wirePasswords(form);
+  passwordHint('updated');
+  form.parentElement.ontoggle = () => {
+    if (!form.parentElement.open) { form.reset(); form.querySelector('[name=updated]').oninput(); }
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const errorBox = el('error');
+    const existing = el('existing'), updated = el('updated');
+    const warning = validatePassword(existing) || validatePassword(updated, el('repeat')) ||
+      (existing.value === updated.value ? t('新密码不能与当前密码相同。','Choose a different password.') : '');
+    errorBox.textContent = warning;
+    if (warning || form.getAttribute('aria-busy') === 'true') return;
+    submitLock(form, true);
+    try {
+      await api('/v1/auth/password', 'POST', {current_password:existing.value,new_password:updated.value});
+      resetAccount();
+      goto('login', true);
+      notice(t('密码已更改，请重新登录。','Password changed. Sign in again.'));
+    } catch (error) {
+      if (error.name !== 'AbortError') errorBox.textContent = errorMessage(error);
+    } finally {
+      form.reset(); submitLock(form, false);
+      if (form.isConnected) updated.oninput();
+    }
+  };
+}
+
+function devicesPage() {
+  accountLayout(t('设备管理','Your devices'), `<div class="device-intro">
+    <p class="muted">${t('只有登录过 Agrippa 桌面端或设备工具的主机才会列在这里。','Hosts enrolled through the desktop app or device bridge appear here.')}</p>
+    <button class="button small secondary" id="refresh">${t('刷新','Refresh')}</button></div>
+    <div id="devices" aria-live="polite"></div>
+    <details class="help"><summary>${t('如何连接手机或网页？','How do I pair a phone or browser?')}</summary>
+    <p>${t('在 Mac 的 Agrippa 设置中打开「连接」，选择「配对设备」。登录同一账户后，进入「对话」，选择 Mac 并粘贴配对码。','Open Connection in Agrippa on your Mac, then choose Pair a device. Sign in here with the same account, open Chat, select the Mac and paste the code.')}</p></details>`);
+  const container = el('devices');
+  const refreshButton = el('refresh');
+  async function refresh() {
+    refreshButton.disabled = true;
+    container.setAttribute('aria-busy', 'true');
+    try {
+      const {devices} = await api('/v1/devices');
+      if (!container.isConnected) return;
+      if (!devices.length) {
+        container.innerHTML = `<article class="onboard"><h2>${t('还没有连接设备','Connect your first device')}</h2>
+          <p>${t('在 Mac 上安装 Agrippa，然后在「设置 → 连接」中选择联网模式并登录。','Install Agrippa on your Mac, choose Connected in Settings → Connection and sign in.')}</p>
+          <a href="#download">${t('下载 Agrippa','Download Agrippa')} →</a></article>`;
+        return;
+      }
+      devices.sort((a,b) => Number(b.online) - Number(a.online) || b.last_seen_ms - a.last_seen_ms);
+      container.innerHTML = devices.map((device,i) => {
+        const when = new Date(device.last_seen_ms).toLocaleString(zh ? 'zh-CN' : 'en', {dateStyle:'medium',timeStyle:'short'});
+        const status = device.online ? device.chat_available ? t('可配对','Pairing available') : t('在线','Online')
+          : t(`上次在线 ${when}`,`Last seen ${when}`);
+        return `<article class="device">
+          <div><h2>${esc(device.name)}</h2><p>${esc(device.platform)} · <span class="${device.online ? 'online' : ''}">${esc(status)}</span></p>
+          <details><summary>${t('设备编号','Device ID')}</summary><code>${esc(device.id)}</code></details></div>
+          <div class="row">${device.chat_available ? `<a href="#chat" data-pair="${i}">${t('配对','Pair')}</a>` : ''}
+          <button class="link" data-rename="${i}">${t('改名','Rename')}</button>
+          <button class="link remove" data-remove="${i}">${t('移除','Remove')}</button></div></article>`;
+      }).join('');
+      for (const [i, device] of devices.entries()) {
+        const url = '/v1/devices/' + encodeURIComponent(device.id);
+        const pair = container.querySelector(`[data-pair="${i}"]`);
+        if (pair) pair.onclick = () => { preferredDevice = device.id; };
+        container.querySelector(`[data-rename="${i}"]`).onclick = () => modal(t('重命名设备','Rename device'),
+          device.name, t('保存','Save'), async name => {
+            await api(url,'PATCH',{name});
+            notice(t('名称已保存。','Name saved.'));
+            await refresh();
+          }, device.name);
+        container.querySelector(`[data-remove="${i}"]`).onclick = () => modal(t(`移除「${device.name}」？`,`Remove “${device.name}”?`),
+          t('设备将立即断开连接。设备上的本地文件不会被删除。','The device will disconnect now. Its local files will be preserved.'),
+          t('移除设备','Remove device'), async () => {
+            await api(url,'DELETE');
+            if (chat?.deviceID === device.id) { chat.destroy(); chat = null; }
+            notice(t('设备已移除。','Device removed.'));
+            await refresh();
+          });
+      }
+    } catch (error) {
+      if (container.isConnected && error.name !== 'AbortError') container.textContent = errorMessage(error);
+    } finally {
+      refreshButton.disabled = false;
+      container.removeAttribute('aria-busy');
+    }
+  }
+  refreshButton.onclick = refresh;
+  refresh();
+}
+
+let preferredDevice;
+function openChat() {
+  chat ??= new AgrippaChat({api, t, esc, errorMessage, notice, page});
+  chat.mount(preferredDevice);
+  preferredDevice = undefined;
+}
+function render() {
+  if (!started) return;
+  generation++;
+  if (current) {
+    clearTimeout(toastTimer);
+    el('toast').hidden = true;
+  }
+  chat?.leave();
+  requestScope.abort();
+  requestScope = new AbortController();
+  dialog.close();
+  dialog.replaceChildren();
+  current = path();
+  if (!account && protectedPages.has(current)) {
+    afterLogin = current;
+    current = 'login';
+    history.replaceState(null, '', '#login');
+  } else if (account && ['login', 'register'].includes(current)) {
+    current = 'account';
+    history.replaceState(null, '', '#account');
+  }
+  document.documentElement.lang = zh ? 'zh-Hans' : 'en';
+  document.title = current === 'home' ? 'Agrippa' : label()[current] + ' · Agrippa';
+  document.body.dataset.page = current;
+  page.setAttribute('aria-busy', 'false');
+  page.replaceChildren();
+  navigation();
+  const renderer = {home: homePage, login: () => authPage(false), register: () => authPage(true),
+    download: downloadPage, account: accountPage, devices: devicesPage, chat: openChat};
+  renderer[current]();
+  page.focus({preventScroll: true});
+  window.scrollTo(0,0);
+}
+async function start() {
+  try { account = await api('/v1/me'); }
+  catch (error) {
+    if (error.message !== 'unauthorized') notice(errorMessage(error));
+  }
+  started = true;
+  render();
+}
+window.addEventListener('hashchange', render);
+window.addEventListener('pagehide', () => {
+  started = false;
+  resetAccount();
 });
-$('logout').addEventListener('click', async () => {
-  try { await api('/v1/auth/logout', 'POST'); signedOut(); message('Logged out.'); }
-  catch (error) { message(error.message); }
+window.addEventListener('pageshow', event => {
+  if (event.persisted) { requestScope = new AbortController(); start(); }
 });
-$('refresh').addEventListener('click', () => refresh().then(() => message('Device list updated.')).catch(error => message(error.message)));
-refresh().catch(() => signedOut());
+// Revalidate before showing private data again if another tab signed out.
+document.addEventListener('visibilitychange', async () => {
+  if (!account || !started || document.hidden) return;
+  try {
+    const active = await api('/v1/me');
+    if (account && active.id !== account.id) { resetAccount(); account = active; render(); }
+    else if (current === 'chat') chat?.refresh();
+  } catch (error) { if (error.name !== 'AbortError') notice(errorMessage(error)); }
+});
+start();
+})();

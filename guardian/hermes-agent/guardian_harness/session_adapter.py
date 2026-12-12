@@ -80,7 +80,7 @@ def persist_runtime_identity(agent) -> None:
     db, sid = agent._session_db, agent.session_id
     row = db.get_session(sid)
     if row is None:
-        raise ValueError("Guardian session row is missing")
+        raise ValueError("Agrippa session row is missing")
     raw = row.get("model_config")
     config = json.loads(raw) if isinstance(raw, str) and raw else (raw or {})
     if not isinstance(config, dict):
@@ -89,11 +89,11 @@ def persist_runtime_identity(agent) -> None:
     provider = str(getattr(agent, "provider", "") or "").strip()
     base_url = str(getattr(agent, "base_url", "") or "").strip()
     if not model or not provider or (provider.lower().startswith("custom") and not base_url):
-        raise ValueError("Guardian runtime identity is incomplete")
+        raise ValueError("Agrippa runtime identity is incomplete")
     if base_url:
         parsed = urlsplit(base_url)
         if not parsed.scheme or not parsed.netloc or parsed.username or parsed.password or parsed.query or parsed.fragment:
-            raise ValueError("Guardian runtime endpoint is unsafe")
+            raise ValueError("Agrippa runtime endpoint is unsafe")
     if provider.lower() == "custom":
         from hermes_cli.runtime_provider import canonical_custom_identity
         provider = canonical_custom_identity(base_url=base_url, model=model) or provider
@@ -302,16 +302,16 @@ def validate_runtime(payload: dict, provider: str, model: str, base_url: str) ->
     expected_model = cfg.get("model") or tip.get("model")
     expected_provider = cfg.get("provider")
     if not expected_model or not expected_provider or not model or not provider:
-        raise ValueError("Guardian snapshot runtime identity is incomplete")
+        raise ValueError("Agrippa snapshot runtime identity is incomplete")
     if model != expected_model:
-        raise ValueError("Guardian snapshot model mismatch")
+        raise ValueError("Agrippa snapshot model mismatch")
     # Hermes uses 'custom' for named custom providers on the agent itself.
     # A named identity must still have its original endpoint for equivalence.
     same_provider = provider.lower() == expected_provider.lower()
     if not same_provider and expected_provider.lower().startswith("custom:") and provider.lower() == "custom":
         same_provider = bool(cfg.get("base_url"))
     if not same_provider:
-        raise ValueError("Guardian snapshot provider mismatch")
+        raise ValueError("Agrippa snapshot provider mismatch")
     expected_url = cfg.get("base_url")
     if expected_url:
         def normalized(value):
@@ -320,7 +320,7 @@ def validate_runtime(payload: dict, provider: str, model: str, base_url: str) ->
                 return None
             return (parsed.scheme.lower(), parsed.netloc.lower(), parsed.path.rstrip("/"))
         if normalized(expected_url) is None or normalized(expected_url) != normalized(base_url):
-            raise ValueError("Guardian snapshot provider endpoint mismatch")
+            raise ValueError("Agrippa snapshot provider endpoint mismatch")
 
 
 def fork_origin(payload: dict) -> dict | None:

@@ -19,6 +19,16 @@ final class AgrippaConnection {
         self.boundaries = boundaries; self.credentialVault = credentialVault
     }
     var onChange: (() -> Void)?
+    var onCompanionRequest: ((String, String) -> String)?
+
+    func advertiseChat(_ enabled: Bool, completion: @escaping (Bool) -> Void) {
+        guard snapshot["status"] as? String == "online" else { completion(false); return }
+        do {
+            try send(command: "companion_mode", values: ["enabled": enabled]) { result in
+                completion(result["ok"] as? Bool == true)
+            }
+        } catch { completion(false) }
+    }
     var onError: ((String) -> Void)?
     private let origin = "https://agrippa.wh1spered.com"
     private var process: Process?
@@ -79,7 +89,7 @@ final class AgrippaConnection {
         guard enabled else { completion(failure("Choose Connected before using Agrippa.")); return }
         do {
             switch command {
-            case "login", "register":
+            case "login":
                 if boundaries == nil { try credentialVault.prepare() }
                 let username = (payload["username"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let password = payload["password"] as? String ?? ""
@@ -150,10 +160,14 @@ final class AgrippaConnection {
             })
             return
         }
+        #if AGRIPPA_BUNDLED
+        let candidates = [Bundle.main.url(forAuxiliaryExecutable: "agrippa-device")]
+        #else
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let candidates: [URL?] = [Bundle.main.url(forAuxiliaryExecutable: "agrippa-device"), root.appendingPathComponent("target/debug/agrippa-device"), root.appendingPathComponent("target/release/agrippa-device")]
+        #endif
         guard let executable = candidates.compactMap({ $0 }).first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else {
-            throw NSError(domain: "Agrippa", code: 1, userInfo: [NSLocalizedDescriptionKey: "Agrippa device helper is missing. Reinstall Guardian."])
+            throw NSError(domain: "Agrippa", code: 1, userInfo: [NSLocalizedDescriptionKey: "Agrippa device helper is missing. Reinstall Agrippa."])
         }
         let child = Process(), stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
         child.executableURL = executable; child.arguments = ["bridge"]
@@ -205,7 +219,7 @@ final class AgrippaConnection {
         let callback = completions.removeValue(forKey: id)
         // A late successful login must not rebind a runtime after its busy token
         // was released. Kill/fence that helper, but preserve stored credentials.
-        if ["login", "register", "resume", "logout"].contains(command) {
+        if ["login", "resume", "logout"].contains(command) {
             resetTransport(); snapshot["status"] = "disconnected"
         }
         callback?(failure("Agrippa request timed out.")); onChange?()
@@ -231,6 +245,15 @@ final class AgrippaConnection {
     private func receive(_ event: [String: Any], generation epoch: UInt64) {
         guard enabled, generation == epoch else { return }
         switch event["event"] as? String {
+        case "companion_request":
+            guard snapshot["status"] as? String == "online",
+                  let id = event["request_id"] as? String, UUID(uuidString: id) != nil,
+                  let payload = event["payload"] as? String else { return }
+            let reply = onCompanionRequest?(id, payload) ?? ""
+            guard enabled, generation == epoch else { return }
+            do {
+                try send(command: "companion_reply", values: ["request_id": id, "payload": reply]) { _ in }
+            } catch { fail("Could not deliver the paired chat response.") }
         case "credentials":
             do {
                 if let credentials = event["credentials"] as? [String: Any] {
@@ -266,7 +289,7 @@ final class AgrippaConnection {
             guard let command = pending.removeValue(forKey: id) else { return }
             let callback = completions.removeValue(forKey: id)
             if event["ok"] as? Bool == false {
-                if ["login", "register", "resume"].contains(command) { snapshot["status"] = "signed_out" }
+                if ["login", "resume"].contains(command) { snapshot["status"] = "signed_out" }
                 if command == "ping" { snapshot["last_result"] = ["error": "Connection test failed."] }
                 fail(event["error"] as? String ?? "Agrippa request failed.")
             } else if command == "ping", let result = event["result"] as? [String: Any] { snapshot["last_result"] = result }

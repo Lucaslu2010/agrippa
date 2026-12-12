@@ -36,6 +36,23 @@ struct ConversationFork: Codable, Equatable {
     let inheritedMessages: [ChatMessage]
 }
 
+/// Local user input, outside the display transcript, model context and snapshots.
+/// An empty predecessor means the user must explicitly resume the queue.
+struct FollowUpQueue: Codable, Equatable {
+    struct Item: Codable, Identifiable, Equatable {
+        let id: String
+        var text: String
+    }
+    var after: String?
+    var items: [Item]
+
+    var valid: Bool {
+        !items.isEmpty && items.count <= 8 && Set(items.map(\.id)).count == items.count &&
+        items.allSatisfy { UUID(uuidString: $0.id) != nil && $0.text.utf8.count <= 65_536 &&
+            !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+}
+
 struct Session: Codable, Identifiable {
     var id: String
     var title: String
@@ -50,6 +67,8 @@ struct Session: Codable, Identifiable {
     var workspaceID: String?
     var repairTicketID: String?
     var runtimeOwner: String?
+    var textOnly: Bool? = nil
+    var followUps: FollowUpQueue? = nil
     /// Opaque revision, not an ordinal or a synchronized-runtime checkpoint.
     private(set) var transcriptRevision: String
     let fork: ConversationFork?
@@ -86,7 +105,7 @@ struct Session: Codable, Identifiable {
     }
     private enum CodingKeys: String, CodingKey {
         case id, title, pinned, archived, messages, syncAccountID, logicalSessionID, workspacePath, workspaceID
-        case repairTicketID, runtimeOwner, transcriptRevision, fork, canonicalBinding, canonicalParentID
+        case repairTicketID, runtimeOwner, textOnly, followUps, transcriptRevision, fork, canonicalBinding, canonicalParentID
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -99,6 +118,9 @@ struct Session: Codable, Identifiable {
         workspaceID = try c.decodeIfPresent(String.self, forKey: .workspaceID)
         repairTicketID = try c.decodeIfPresent(String.self, forKey: .repairTicketID)
         runtimeOwner = try c.decodeIfPresent(String.self, forKey: .runtimeOwner)
+        textOnly = try c.decodeIfPresent(Bool.self, forKey: .textOnly)
+        followUps = try c.decodeIfPresent(FollowUpQueue.self, forKey: .followUps)
+        guard followUps?.valid != false else { throw ConversationStoreError.invalidData }
         let revision = try c.decodeIfPresent(String.self, forKey: .transcriptRevision)
         transcriptRevision = revision ?? UUID().uuidString
         fork = try c.decodeIfPresent(ConversationFork.self, forKey: .fork)

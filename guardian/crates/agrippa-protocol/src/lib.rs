@@ -60,6 +60,9 @@ pub struct Device {
     pub platform: String,
     pub public_key: String,
     pub online: bool,
+    /// Ephemeral, advertised only while this connection accepts paired text requests.
+    #[serde(default)]
+    pub chat_available: bool,
     pub last_seen_ms: u64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +101,13 @@ pub enum ClientFrame {
         connection_id: String,
         envelope: Envelope,
     },
+    CompanionMode {
+        enabled: bool,
+    },
+    CompanionReply {
+        request_id: String,
+        payload: String,
+    },
     Heartbeat,
 }
 impl std::fmt::Debug for ClientFrame {
@@ -106,6 +116,8 @@ impl std::fmt::Debug for ClientFrame {
             Self::Auth { .. } => "Auth([REDACTED])",
             Self::Signal { .. } => "Signal",
             Self::Relay { .. } => "Relay",
+            Self::CompanionMode { .. } => "CompanionMode",
+            Self::CompanionReply { .. } => "CompanionReply",
             Self::Heartbeat => "Heartbeat",
         };
         f.write_str(kind)
@@ -134,6 +146,10 @@ pub enum ServerFrame {
         from: String,
         connection_id: String,
         envelope: Envelope,
+    },
+    CompanionRequest {
+        request_id: String,
+        payload: String,
     },
     Error {
         code: String,

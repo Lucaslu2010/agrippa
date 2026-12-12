@@ -7,7 +7,7 @@ from pathlib import Path
 import threading
 
 from guardian_harness.blocks import canonical, private_dir
-from guardian_harness.lifecycle import SyncService
+from guardian_harness.lifecycle import RecoveryBlocked, SyncService
 
 _SERVICES = {}
 _GENERATIONS = {}
@@ -22,14 +22,14 @@ def install(server):
     def context_key():
         transport = current_transport()
         if transport is None:
-            raise ValueError('Guardian sync requires its authenticated client transport')
+            raise ValueError('Agrippa sync requires its authenticated client transport')
         return (str(get_hermes_home()), id(transport))
 
     def current():
         with _LOCK:
             service = _SERVICES.get(context_key())
         if service is None or service.closed:
-            raise ValueError('Sign in and configure Guardian account synchronization first')
+            raise ValueError('Sign in and configure Agrippa account synchronization first')
         return service
 
     def local_rpc(method, params):
@@ -40,7 +40,7 @@ def install(server):
             return {}
         frame = server.handle_request({'jsonrpc': '2.0', 'id': -901, 'method': method, 'params': params})
         if not isinstance(frame, dict) or 'error' in frame:
-            raise ValueError('Guardian could not create or resume the local Hermes runtime')
+            raise ValueError('Agrippa could not create or resume the local runtime')
         return frame['result']
 
     def backend(operation, payload, account, device):
@@ -53,7 +53,7 @@ def install(server):
 
     def configure(params):
         if os.environ.get('GUARDIAN_HARNESS') != '1':
-            raise ValueError('Guardian account sync is available only in the bundled Guardian harness')
+            raise ValueError('Agrippa account sync is available only in the bundled Agrippa harness')
         key = context_key()
         with _LOCK:
             generation = _GENERATIONS.get(key, 0) + 1
@@ -124,9 +124,12 @@ def install(server):
             result.append(entry)
         return {'sessions': result}
 
+    def preview(params):
+        return current().recovery_preview(params['logical_session_id'], params['expected_revision'])
+
     def takeover(params):
         service = current()
-        result = service.takeover(params['logical_session_id'], params['cwd'])
+        result = service.takeover(params['logical_session_id'], params['cwd'], params.get('expected_revision'))
         from guardian_harness.conversations import manager
         parent = manager(server).adopt_recovered(params['logical_session_id'], service)
         if parent:
@@ -214,18 +217,22 @@ def install(server):
 
     handlers = {'guardian.configure': configure, 'guardian.disconnect': disconnect,
                 'guardian.session.create': create, 'guardian.sessions': sessions,
-                'guardian.takeover': takeover, 'guardian.status': status,
+                'agrippa.recovery.preview': preview, 'guardian.takeover': takeover, 'guardian.status': status,
                 'guardian.repair': repair, 'guardian.enroll': enroll,
                 'guardian.extensions.rescan': rescan}
     def wrapper(handler):
         def invoke(rid, params):
             try:
                 return server._ok(rid, handler(params))
+            except RecoveryBlocked as exc:
+                return server._err(rid, 4703, 'Agrippa recovery could not finish.', {'recovery_reason': exc.reason})
             except Exception:
-                # This RPC boundary never returns raw provider/helper/file errors.
-                # leak into UI; detailed state remains in bounded safe metadata.
-                return server._err(rid, 4701, 'Guardian sync is blocked or unavailable. Check account, ownership, keys and dependencies.')
+                # Never return raw provider, helper, or file errors to the UI.
+                return server._err(rid, 4701, 'Agrippa sync is unavailable. Check the account and device status.')
         return invoke
+    # Every sync handler may need to await the native transport. Register the
+    # same set as blocking work so incoming bridge replies can always drain.
+    server._LONG_HANDLERS = server._LONG_HANDLERS | frozenset(handlers)
     for name, handler in handlers.items():
         server.register_method(name, server._profile_scoped(wrapper(handler)))
     from guardian_harness.conversation_rpc import install as install_conversations

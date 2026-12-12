@@ -1402,9 +1402,28 @@ export interface GuardianSessionResult {
 export interface GuardianSessionsResult {
   sessions: unknown[]
 }
+export interface RecoveryPreviewParams {
+  logical_session_id: string
+  expected_revision: string
+}
+export interface RecoveryPreviewResult {
+  logical_session_id: string
+  revision: string
+  file_count: number
+  directory_count: number
+  total_bytes: number
+  excluded_count: number
+  file_names: string[]
+  message_count: number
+  segment_count: number
+  is_branch: boolean
+  blockers: string[]
+  requires_extensions: boolean
+}
 export interface GuardianTakeoverParams {
   logical_session_id: string
   cwd: string
+  expected_revision?: string | null
 }
 export interface GuardianStatusResult {
   status: string
@@ -1500,6 +1519,16 @@ export interface SummaryAttachParams {
 export interface SyncParams {
   conversation_id: string
   workspace_id?: string | null
+}
+export interface TextTurn {
+  messages: TextMessage[]
+}
+export interface TextMessage {
+  role: 'user' | 'assistant'
+  content: string
+}
+export interface TextReply {
+  text: string
 }
 export type PingParams = Record<string, never>
 export interface PingResult {
@@ -4331,12 +4360,14 @@ export interface RpcMethods {
   /** Registry-wide background process summary for ``/agents``. */
   'agents.list': { params: AgentsListParams; result: AgentsListResult }
   'agrippa.conversation.cancel': { params: CancelParams; result: OperationResult }
+  'agrippa.conversation.chat': { params: TextTurn; result: TextReply }
   'agrippa.conversation.hatch': { params: HatchParams; result: OperationResult }
   'agrippa.conversation.open': { params: OpenParams; result: OpenResult }
   'agrippa.conversation.operation': { params: OperationParams; result: OperationResult }
   'agrippa.conversation.submit': { params: SubmitParams; result: OperationResult }
   'agrippa.conversation.summary.attach': { params: SummaryAttachParams; result: OperationResult }
   'agrippa.conversation.sync': { params: SyncParams; result: GuardianSessionResult }
+  'agrippa.recovery.preview': { params: RecoveryPreviewParams; result: RecoveryPreviewResult }
   /** Replay the approvals still waiting on this session (reconnect / polling). */
   'approval.pending': { params: ApprovalPendingParams; result: ApprovalPendingResult }
   /** Tell the backend the card is on screen, so its timeout clock starts. */
@@ -4783,12 +4814,14 @@ export type RpcMethod = keyof RpcMethods
 export const RPC_METHODS = [
   'agents.list',
   'agrippa.conversation.cancel',
+  'agrippa.conversation.chat',
   'agrippa.conversation.hatch',
   'agrippa.conversation.open',
   'agrippa.conversation.operation',
   'agrippa.conversation.submit',
   'agrippa.conversation.summary.attach',
   'agrippa.conversation.sync',
+  'agrippa.recovery.preview',
   'approval.pending',
   'approval.received',
   'approval.respond',

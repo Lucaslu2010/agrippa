@@ -1,13 +1,14 @@
 """Behavior contracts for recovery fencing, durable publication and watcher retry."""
 import copy
 import hashlib
+import json
 import threading
 import time
 from types import SimpleNamespace
 
 import pytest
 
-from guardian_harness.lifecycle import SyncService, guard_execution, durable_boundary
+from guardian_harness.lifecycle import RecoveryBlocked, SyncService, guard_execution, durable_boundary
 from guardian_harness.workspace import Workspace, WorkspaceWatcher
 from hermes_state import SessionDB
 from tests.guardian_harness.test_replication_service import Backend
@@ -120,6 +121,9 @@ def test_recovery_fences_old_runtime_before_restore_and_keeps_failure_fenced(tmp
         assert not worker.is_alive()
         if fail_restore:
             assert len(errors) == 1
+            assert isinstance(errors[0], RecoveryBlocked) and errors[0].reason == 'files'
+            journal = json.loads(next(svc.root.glob('recovery-*.json')).read_text())
+            assert (journal['phase'], journal['failed_stage']) == ('interrupted', 'files')
             with pytest.raises(RuntimeError):
                 guard_execution(old_agent)
             with pytest.raises((RuntimeError, ValueError)):
@@ -297,3 +301,78 @@ def test_persistent_checkpoint_failure_is_rate_bounded_even_with_native_wakes(tm
         assert len(attempts) == 4
     finally:
         watcher.stop()
+
+
+@pytest.mark.parametrize('reason', ['catalog', 'no_snapshot', 'verification', 'snapshot_changed',
+                                    'model_route', 'runtime_build', 'destination'])
+def test_recovery_reason_does_not_claim_or_disclose_local_errors(tmp_path, monkeypatch, reason):
+    svc, backend, db, workspace = tracked(tmp_path)
+    try:
+        svc.checkpoint('logical')
+        row = backend.sessions['logical']
+        revision = row['revision']
+        if reason == 'no_snapshot':
+            row['revision'] = None
+        if reason == 'verification':
+            backend.snapshots[revision]['manifest']['device_id'] = 'wrong'
+        if reason == 'snapshot_changed':
+            backend.snapshots[revision]['revision'] = 'a' * 64
+        if reason == 'runtime_build':
+            monkeypatch.setattr('guardian_harness.lifecycle.runtime_fingerprint', lambda: 'other')
+        if reason == 'model_route':
+            def wrong_route(*_):
+                raise ValueError('local-profile-details')
+            svc.rpc = wrong_route
+        operations = []
+        bound = svc.backend
+        def counted(op, params):
+            operations.append(op)
+            if reason == 'catalog':
+                raise OSError('local-profile-details')
+            return bound(op, params)
+        svc.backend = counted
+        target = workspace if reason == 'destination' else tmp_path / 'recovered'
+        with pytest.raises(RecoveryBlocked) as caught:
+            svc.takeover('logical', str(target))
+        assert caught.value.reason == reason
+        assert 'local-profile-details' not in str(caught.value)
+        assert 'session.claim' not in operations and not list(svc.root.glob('recovery-*.json'))
+        assert not svc.recovering and not svc.failures
+        assert not (tmp_path / 'recovered').exists()
+    finally:
+        svc.close()
+        db.close()
+
+def test_preview_inventory_is_read_only_binds_revision_and_reports_multiple_requirements(tmp_path, monkeypatch):
+    svc, backend, db, workspace = tracked(tmp_path)
+    try:
+        (workspace / '.env').write_text('excluded data')
+        (workspace / '🌱.md').write_text('Seed')
+        svc.checkpoint('logical')
+        row = backend.sessions['logical']
+        revision = row['revision']
+        original = copy.deepcopy(row)
+        info = svc.recovery_preview('logical', revision)
+        assert info['blockers'] == [] and info['revision'] == revision and row == original
+        assert info['file_names'] == ['sample', '🌱.md'] and info['total_bytes'] == 11
+        assert info['message_count'] == 1 and info['segment_count'] == 1 and info['excluded_count'] == 1
+        assert all(term not in str(info) for term in ['synthetic context', 'excluded data', '.env', str(tmp_path)])
+        assert not list(svc.root.glob('recovery-*.json'))
+        (workspace / 'sample').write_text('new content')
+        svc.checkpoint('logical')
+        assert row['revision'] != revision
+        with pytest.raises(RecoveryBlocked, match='snapshot_changed'):
+            svc.takeover('logical', str(tmp_path / 'changed'), revision)
+        assert not (tmp_path / 'changed').exists()
+        row.update(owner_device='other', lease_expires_at_ms=int(time.time() * 1000) + 10000)
+        monkeypatch.setattr('guardian_harness.lifecycle.runtime_fingerprint', lambda: 'different')
+        def blocked(*args):
+            raise ValueError('local provider details')
+        svc.rpc = blocked
+        info = svc.recovery_preview('logical', row['revision'])
+        assert set(info['blockers']) == {'lease', 'runtime_build', 'model_route'}
+        assert 'local provider details' not in str(info)
+        assert not svc.recovering
+    finally:
+        svc.close()
+        db.close()

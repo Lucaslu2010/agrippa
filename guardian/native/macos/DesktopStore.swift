@@ -184,6 +184,10 @@ struct DesktopStore: Codable {
         }
         for index in sessions.indices {
             let id = sessions[index].id
+            if sessions[index].followUps?.after != nil {
+                sessions[index].followUps?.after = nil
+                changed = true
+            }
             if runtimeStatuses[id]?.active == true, sessions[index].messages.last?.role == "assistant" {
                 sessions[index].messages[sessions[index].messages.count - 1].completion = .interrupted
                 sessions[index].messages[sessions[index].messages.count - 1].canonicalAnchor = nil

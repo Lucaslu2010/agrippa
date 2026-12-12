@@ -425,3 +425,24 @@ button[aria-pressed] { transition: background .1s; }
 }
 :root[data-reduced-motion="true"] *, :root[data-reduced-motion="true"] *::before, :root[data-reduced-motion="true"] *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }
+
+.account-link { color: var(--action); font-size: 13px; text-underline-offset: 3px; padding: 6px 4px; }
+
+.paired-chat { display: flex; gap: 16px; align-items: center; justify-content: space-between; flex-wrap: wrap; padding: 16px 0; }
+.paired-chat > div:first-child { flex: 1 1 280px; }
+.paired-chat h3 { margin: 0 0 5px; }
+.paired-chat p { margin: 0; max-width: 52ch; }
+
+.prompt-queue { border-top: 1px solid var(--line); padding: 5px 0 9px; font-size: 13px; }
+.prompt-queue header, .prompt-queue li { display: flex; align-items: center; gap: 6px; }
+.prompt-queue header { justify-content: space-between; font-weight: 550; }
+.prompt-queue ol { padding: 0; margin: 0; list-style: none; max-height: min(19vh, 132px); overflow-y: auto; }
+.prompt-queue .queued-text { color: var(--secondary); min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prompt-queue .secondary { min-height: 28px; padding: 3px 7px; border: none; background: transparent; flex: none; font-size: 12px; }
+.prompt-queue .secondary:hover:not(:disabled) { background: var(--hover); }
+.prompt-queue .caption { margin: 5px 0 0; }
+.summary-info { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 12px 0; font-size: 13px; }
+.summary-info dt { color: var(--secondary); }
+.summary-info dd { margin: 0; overflow-wrap: anywhere; }
+.confirm-card { max-height: calc(100dvh - 48px); display: flex; flex-direction: column; }
+.confirm-card #dialog-body { min-height: 0; overflow-y: auto; }

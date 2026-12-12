@@ -151,14 +151,20 @@ def main():
             forced = Bridge([args.local_binary, 'bridge', '--disable-p2p'])
             outsider = Bridge([args.local_binary, 'bridge'])
             endpoints = [local, remote, forced, outsider]
-            require_ok(local.call('register', server=args.server, username=username,
+            for name in (username, other_username):
+                with urllib.request.urlopen(urllib.request.Request(
+                        args.server + '/v1/auth/register', method='POST',
+                        data=json.dumps({'username': name, 'password': password}).encode(),
+                        headers={'Origin': args.server, 'Content-Type': 'application/json'}), timeout=20) as result:
+                    assert result.status == 200 and 'token' not in json.load(result)
+            require_ok(local.call('login', server=args.server, username=username,
                                   password=password, device_name='Agrippa macOS network test'))
             record_created(local)
             require_ok(remote.call('login', server=args.server, username=username,
                                    password=password, device_name='Agrippa Linux network test'))
             require_ok(forced.call('login', server=args.server, username=username,
                                    password=password, device_name='Agrippa forced relay test'))
-            require_ok(outsider.call('register', server=args.server, username=other_username,
+            require_ok(outsider.call('login', server=args.server, username=other_username,
                                      password=password, device_name='Agrippa isolated account test'))
             record_created(outsider)
             # Successful login must emit the private credential record before its result.

@@ -141,18 +141,10 @@ impl Api {
         }
         serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid central response"))
     }
-    pub async fn authenticate(
-        &self,
-        register: bool,
-        credentials: Credentials,
-    ) -> Result<AuthResponse> {
+    pub async fn authenticate(&self, credentials: Credentials) -> Result<AuthResponse> {
         self.request(
             reqwest::Method::POST,
-            if register {
-                "/auth/register"
-            } else {
-                "/auth/login"
-            },
+            "/auth/login",
             None,
             Some(serde_json::to_value(credentials)?),
         )
@@ -168,6 +160,17 @@ impl Api {
             .await?
             .devices)
     }
+    pub async fn paired_text(&self, token: &str, body: serde_json::Value) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Reply {
+            payload: String,
+        }
+        Ok(self
+            .request::<Reply>(reqwest::Method::POST, "/companion", Some(token), Some(body))
+            .await?
+            .payload)
+    }
+
     pub async fn register_device(
         &self,
         token: &str,

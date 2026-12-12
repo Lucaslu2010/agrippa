@@ -85,6 +85,9 @@ class BundledSourceTests(unittest.TestCase):
             'ui-tui/src/index.tsx', 'ui-tui/dist/entry.js', 'evals/probe.py',
             '.github/workflows/test.yml', 'contributors/emails/synthetic.invalid',
             '.pytest_cache/cache/nodeids', 'test_durations.json',
+            '.env', '.env.local', '.env.development.local', '.npmrc', '.DS_Store',
+            'auth.json', 'state.sqlite3', 'profile.db', 'server.log', 'private.key',
+            'skills/example/.env', 'plugins/example/.env', '.agrippa/preferences.json',
         )
         for relative in (*retained, *excluded):
             self.put(relative, relative + '\n')
@@ -206,7 +209,7 @@ assert expected == source_digest(bundle)
     def test_runtime_checker_rejects_resource_loss_before_interpreter_start(self):
         self.put('tools/docs/usage.md')
         app = self.root / 'Fixture.app'
-        self.bundle = app / 'Contents/Resources/GuardianHarness/source'
+        self.bundle = app / 'Contents/Resources/AgrippaRuntime/source'
         self.bundle.parent.mkdir(parents=True)
         POLICY['copy_source'](self.source, self.bundle)
         (self.bundle / 'tools/docs/usage.md').unlink()

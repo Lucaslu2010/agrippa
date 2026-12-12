@@ -63,6 +63,12 @@ def bundle(destination):
     # Rewrite internal absolute symlinks, rejecting dependencies outside this runtime.
     for path in runtime.rglob('*'):
         if path.is_symlink():
+            # Some Python.org Tk/Tcl frameworks ship dangling private SDK header
+            # links. No interpreter loads these, and a sealed bundle may not dangle.
+            if (path.name == 'PrivateHeaders' and path.parent.suffix == '.framework'
+                    and not path.exists()):
+                path.unlink()
+                continue
             target = Path(os.readlink(path))
             if target.is_absolute():
                 mapped = runtime / target.relative_to(base)
@@ -99,11 +105,14 @@ def bundle(destination):
         run('codesign', '--force', '--deep', '--sign', '-', str(framework))
     # Replace the copied venv's machine-specific interpreter pointer too.
     python = destination / 'venv' / 'bin' / 'python'
-    python.unlink()
+    python.unlink(missing_ok=True)
     python.symlink_to(os.path.relpath(executable, python.parent))
-    with tempfile.TemporaryDirectory(prefix='guardian-python-check-') as temporary:
+    for link in destination.rglob('*'):
+        if link.is_symlink() and (not link.exists() or not link.resolve().is_relative_to(destination)):
+            raise RuntimeError('external bundle dependency: ' + str(link.relative_to(destination)))
+    with tempfile.TemporaryDirectory(prefix='agrippa-python-check-') as temporary:
         env = {'HOME': temporary, 'PATH': '/usr/bin:/bin', 'PYTHONHOME': str(runtime),
-               'PYTHONNOUSERSITE': '1', 'PYTHONPATH': str(destination / 'venv/lib' / ('python' + version) / 'site-packages'),
+               'PYTHONNOUSERSITE': '1', 'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONPATH': str(destination / 'venv/lib' / ('python' + version) / 'site-packages'),
                'SSL_CERT_FILE': str(destination / 'python-site-packages/certifi/cacert.pem')}
         check = subprocess.run([str(executable), '-c',
             'import ssl,sqlite3,ctypes,zlib,cryptography,openai,websockets; import sys; assert ssl.create_default_context().get_ca_certs(); print(sys.prefix)'],

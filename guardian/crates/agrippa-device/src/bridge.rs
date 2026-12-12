@@ -129,12 +129,6 @@ pub struct Input {
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
-    Register {
-        server: Option<String>,
-        username: String,
-        password: String,
-        device_name: Option<String>,
-    },
     Login {
         server: Option<String>,
         username: String,
@@ -145,6 +139,13 @@ pub enum Command {
         credentials: StoredCredentials,
     },
     Devices,
+    CompanionMode {
+        enabled: bool,
+    },
+    CompanionReply {
+        request_id: String,
+        payload: String,
+    },
     Sync {
         operation: String,
         payload: Value,
@@ -174,7 +175,7 @@ fn parse(line: &[u8]) -> Result<Input> {
         bail!("command requires a scalar id of at most 1024 bytes");
     }
     let allowed: &[&str] = match value.get("command").and_then(Value::as_str) {
-        Some("register" | "login") => &[
+        Some("login") => &[
             "id",
             "command",
             "server",
@@ -183,6 +184,8 @@ fn parse(line: &[u8]) -> Result<Input> {
             "device_name",
         ],
         Some("resume") => &["id", "command", "credentials"],
+        Some("companion_mode") => &["id", "command", "enabled"],
+        Some("companion_reply") => &["id", "command", "request_id", "payload"],
         Some("sync") => &["id", "command", "operation", "payload"],
         Some("ping") => &["id", "command", "to", "payload"],
         Some("disconnect_p2p") => &["id", "command", "to"],
@@ -502,7 +505,6 @@ impl Bridge {
     }
     async fn authenticate(
         &mut self,
-        register: bool,
         server: Option<String>,
         username: String,
         password: String,
@@ -522,9 +524,7 @@ impl Bridge {
             bail!("invalid username or password length");
         }
         let api = Api::new(server.as_deref().unwrap_or(client::DEFAULT_SERVER))?;
-        let auth = api
-            .authenticate(register, Credentials { username, password })
-            .await?;
+        let auth = api.authenticate(Credentials { username, password }).await?;
         client::validate_token(&auth.token)?;
         let identity = Identity::generate();
         let name = device_name.unwrap_or_else(|| format!("Agrippa {}", std::env::consts::OS));
@@ -549,22 +549,13 @@ impl Bridge {
     async fn command(&mut self, input: Input) -> bool {
         let Input { id, action } = input;
         let result = match action {
-            Command::Register {
-                server,
-                username,
-                password,
-                device_name,
-            } => {
-                self.authenticate(true, server, username, password, device_name)
-                    .await
-            }
             Command::Login {
                 server,
                 username,
                 password,
                 device_name,
             } => {
-                self.authenticate(false, server, username, password, device_name)
+                self.authenticate(server, username, password, device_name)
                     .await
             }
             Command::Resume { credentials } => {
@@ -576,6 +567,18 @@ impl Bridge {
                     .await
                     .map(|_| json!({"resumed":true}))
             }
+            Command::CompanionMode { enabled } => self
+                .send(ClientFrame::CompanionMode { enabled })
+                .map(|_| json!({})),
+            Command::CompanionReply {
+                request_id,
+                payload,
+            } => self
+                .send(ClientFrame::CompanionReply {
+                    request_id,
+                    payload,
+                })
+                .map(|_| json!({})),
             Command::Devices => self
                 .refresh()
                 .await
@@ -1401,6 +1404,15 @@ impl Bridge {
                 self.update_devices(devices).await;
                 self.state().await;
             }
+            NetEvent::Frame(ServerFrame::CompanionRequest {
+                request_id,
+                payload,
+            }) => {
+                self.emit(
+                    json!({"event":"companion_request","request_id":request_id,"payload":payload}),
+                )
+                .await;
+            }
             NetEvent::Frame(ServerFrame::Signal {
                 from,
                 connection_id,
@@ -1555,7 +1567,7 @@ pub async fn run() -> Result<()> {
     let first = args.next();
     if matches!(first.as_deref(), Some("--help" | "-h" | "help")) {
         eprintln!(
-            "agrippa-device bridge [--profile PATH] [--disable-p2p]\nJSON-lines helper: register/login/resume/devices/sync/ping/logout/shutdown.\nNever pass passwords in argv. Send username/password on private stdin.\nstdout is JSON only. credentials events contain secrets: capture in Keychain, never WebView.\nWithout --profile nothing is persisted. --profile is for private CLI testing (0600).\nOnly HTTPS origins are allowed, except localhost HTTP for tests. Only peer ping/echo and bounded ciphertext blob.get are supported."
+            "Agrippa chat [--zh | --en] [--server HTTPS_ORIGIN]\n    Read and chat with a paired Mac. Sign up on the website.\nagrippa-device bridge [--profile PATH] [--disable-p2p]\nJSON-lines helper: login/resume/devices/sync/ping/logout/shutdown.\nNever pass passwords in argv. Send username/password on private stdin.\nstdout is JSON only. credentials events contain secrets: capture in Keychain, never WebView.\nWithout --profile nothing is persisted. --profile is for private CLI testing (0600).\nOnly HTTPS origins are allowed, except localhost HTTP for tests. Only peer ping/echo and bounded ciphertext blob.get are supported."
         );
         return Ok(());
     }
@@ -1713,6 +1725,7 @@ mod tests {
             platform: "test".into(),
             public_key: identity.public_key(),
             online: true,
+            chat_available: false,
             last_seen_ms: 0,
         };
         let devices = vec![device("a", &ai), device("b", &bi)];

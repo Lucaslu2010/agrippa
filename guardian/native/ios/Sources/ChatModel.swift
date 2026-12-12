@@ -1,0 +1,346 @@
+import Foundation
+import Observation
+
+func words(_ chinese: String, _ english: String) -> String {
+    Locale.preferredLanguages.first?.hasPrefix("zh") == true ? chinese : english
+}
+
+func message(for error: Error) -> String {
+    switch (error as? ServiceIssue)?.error {
+    case "expired": return words("登录已过期，请重新登录。", "Your session expired. Sign in again.")
+    case "credentials": return words("用户名或密码不正确。", "Check your username and password.")
+    case "store": return words("暂时无法使用钥匙串。请解锁设备后再试。", "Could not access Keychain. Unlock this device and retry.")
+    case "rate_limited": return words("操作太频繁，请稍后重试。", "Too many requests. Try again shortly.")
+    case "model": return words("请先在 Mac 上选择可用的模型，再重试。", "Choose an available model on your Mac, then retry.")
+    case "storage": return words("Mac 暂时无法保存这条消息。请检查它的剩余空间。", "Your Mac could not save the message. Check the space available on it.")
+    case "read_only": return words("这条对话只能查看。请新建纯文本对话。", "This conversation is read-only. Start a new text chat.")
+    case "clock": return words("两台设备时间不一致。请检查系统时间。", "Check the date and time on both devices.")
+    case "busy": return words("Mac 正在忙，请稍后重试。", "Your Mac is busy. Try again shortly.")
+    case "offline": return words("Mac 没有响应。请确认它仍在线。", "Your Mac did not respond. Check that it is online.")
+    case "unavailable": return words("对话或设备不可用。请检查 Mac 的共享状态。", "Conversation unavailable. Check sharing on your Mac.")
+    case "pairing_required": return words("配对码无效或已过期，请在 Mac 上重新查看。", "Invalid or expired pairing code. Check the code on your Mac.")
+    case "invalid_text": return words("消息过长，请分段发送。", "This message is too long. Send it in smaller parts.")
+    case "changed": return words("对话已更新。请刷新并查看最新消息后再发送。", "Refresh to read the latest messages before sending.")
+    default: return words("连接未完成。请检查网络后重试。", "Could not connect. Check your network and try again.")
+    }
+}
+
+@MainActor @Observable
+final class ChatModel {
+    enum Stage { case starting, login, devices, inbox }
+    private(set) var stage: Stage = .starting
+    private(set) var account: MobileAccount?
+    private(set) var devices: [MobileDevice] = []
+    private(set) var host: MobileDevice?
+    private(set) var threads: [CompanionThread] = []
+    private(set) var more = false
+    private(set) var current: CompanionThread?
+    private(set) var lines: [CompanionLine] = []
+    private(set) var before: String?
+    private(set) var reading = false
+    private(set) var working = false
+    private(set) var sending = false
+    private(set) var refreshing = false
+    private(set) var warning: String?
+    private(set) var jump = 0
+    private var drafts: [String: String] = [:]
+    private var retries: [String: (id: String, text: String)] = [:]
+
+    @ObservationIgnored private let transport: MobileTransport
+    @ObservationIgnored private let storage: SessionStorage
+    @ObservationIgnored private var token = ""
+    @ObservationIgnored private var key: CompanionCipher?
+    @ObservationIgnored private var generation = 0
+
+    init(transport: MobileTransport = AccountClient(), storage: SessionStorage = LocalSession()) {
+        self.transport = transport
+        self.storage = storage
+    }
+
+    var shareable: [MobileDevice] { devices.filter { $0.online && $0.chat_available } }
+    private var threadID: String { current?.id ?? "" }
+    var draft: String {
+        get { drafts[threadID, default: ""] }
+        set {
+            guard !sending else { return }
+            drafts[threadID] = newValue
+            if retries[threadID]?.text != newValue.trimmingCharacters(in: .whitespacesAndNewlines) {
+                retries[threadID] = nil
+            }
+        }
+    }
+    var retry: Bool { retries[threadID] != nil }
+    var canSend: Bool {
+        stage == .inbox && !sending && current?.busy != true &&
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        (current == nil || !lines.isEmpty)
+    }
+
+    private func invalidate() {
+        generation += 1
+        refreshing = false
+        sending = false
+        working = false
+        warning = nil
+    }
+
+    private func fail(_ error: Error, at epoch: Int) {
+        guard generation == epoch, !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return }
+        if let issue = error as? ServiceIssue {
+            if issue.error == "expired" {
+                reset()
+                try? storage.clear()
+            } else if issue.error == "pairing_required", stage == .inbox { disconnect() }
+            else if issue.error == "unavailable", stage == .inbox { lines = []; before = nil }
+        }
+        warning = message(for: error)
+    }
+
+    func start() async {
+        guard stage == .starting, !working else { return }
+        working = true
+        let epoch = generation
+        warning = nil
+        defer { if epoch == generation { working = false } }
+        do {
+            guard let saved = try storage.read() else { stage = .login; return }
+            let user = try await transport.account(saved)
+            guard epoch == generation else { return }
+            account = user
+            token = saved
+            stage = .devices
+        } catch { fail(error, at: epoch) }
+    }
+
+    func login(_ username: String, password: String) async {
+        guard stage == .login, !working else { return }
+        warning = nil
+        working = true
+        let epoch = generation
+        defer { if epoch == generation { working = false } }
+        do {
+            let session = try await transport.login(username: username.trimmingCharacters(in: .whitespacesAndNewlines),
+                                                    password: password)
+            guard epoch == generation else { try? await transport.logout(session.token); return }
+            do { try storage.save(session.token) }
+            catch { try? await transport.logout(session.token); throw error }
+            account = session.account
+            token = session.token
+            stage = .devices
+        } catch { fail(error, at: epoch) }
+    }
+
+    private func reset() {
+        disconnect()
+        devices = []
+        account = nil
+        token = ""
+        stage = .login
+    }
+    func logout() async {
+        let previous = token
+        do { try storage.clear() } catch { warning = message(for: error); return }
+        reset()
+        guard !previous.isEmpty else { return }
+        let epoch = generation
+        do { try await transport.logout(previous) }
+        catch {
+            if generation == epoch && stage == .login && error as? ServiceIssue != ServiceIssue("expired") {
+                warning = words("已从本机退出。网络恢复后，可在官网退出其他会话。",
+                                "Signed out locally. You can also end other sessions on the website.")
+            }
+        }
+    }
+    func disconnect() {
+        invalidate()
+        host = nil
+        key = nil
+        current = nil
+        threads = []
+        lines = []
+        drafts = [:]
+        retries = [:]
+        before = nil
+        reading = false
+        more = false
+        stage = .devices
+    }
+    func findDevices() async {
+        guard stage == .devices, !working else { return }
+        working = true
+        warning = nil
+        let epoch = generation
+        defer { if epoch == generation { working = false } }
+        do {
+            let result = try await transport.devices(token)
+            if generation == epoch { devices = result }
+        } catch { fail(error, at: epoch) }
+    }
+    private func call(_ request: CompanionRequest, using cipher: CompanionCipher? = nil) async throws -> CompanionReply {
+        guard let cipher = cipher ?? key else { throw ServiceIssue("pairing_required") }
+        let envelope: CompanionEnvelope
+        do { envelope = try cipher.envelope(request) }
+        catch { throw ServiceIssue("invalid_text") }
+        let payload = try await transport.relay(envelope, token: token)
+        guard let reply = try? cipher.open(CompanionReply.self, from: payload, id: envelope.request_id, reply: true)
+        else { throw ServiceIssue("pairing_required") }
+        if let code = reply.error { throw ServiceIssue(code) }
+        return reply
+    }
+
+    func pair(_ device: MobileDevice, code: String) async {
+        guard stage == .devices, !working, shareable.contains(device) else { return }
+        working = true
+        warning = nil
+        let epoch = generation
+        defer { if epoch == generation { working = false } }
+        do {
+            guard let cipher = try? CompanionCipher(deviceID: device.id, code: code) else {
+                throw ServiceIssue("pairing_required")
+            }
+            let result = try await call(CompanionRequest(action: "list"), using: cipher)
+            guard epoch == generation else { return }
+            guard let list = result.threads else { throw ServiceIssue("invalid_response") }
+            key = cipher
+            host = device
+            threads = list
+            more = result.more == true
+            stage = .inbox
+        } catch { fail(error, at: epoch) }
+    }
+
+    func select(_ thread: CompanionThread?) async {
+        guard stage == .inbox, !sending else { return }
+        invalidate()
+        current = thread
+        reading = true
+        lines = []
+        before = nil
+        if thread != nil { await refresh() }
+    }
+    func showList() {
+        guard !sending else { return }
+        reading = false
+    }
+    func refresh(moreThreads: Bool = false) async {
+        guard stage == .inbox, !sending, !refreshing else { return }
+        let epoch = generation
+        refreshing = true
+        defer { if generation == epoch { refreshing = false } }
+        do {
+            let result = try await call(CompanionRequest(action: "list", offset: moreThreads ? threads.count : 0))
+            guard epoch == generation else { return }
+            guard let page = result.threads else { throw ServiceIssue("invalid_response") }
+            let incoming = Set(page.map(\.id))
+            if moreThreads {
+                let existing = Set(threads.map(\.id))
+                threads += page.filter { !existing.contains($0.id) }
+                more = result.more == true
+                return
+            }
+            var refreshed = page
+            var hasMore = result.more == true
+            if hasMore, threads.count > page.count {
+                let previousHead = Set(threads.prefix(page.count).map(\.id))
+                if previousHead == incoming {
+                    // A title or busy indicator changed, but no row crossed
+                    // the page boundary. Keep the previously loaded tail.
+                    refreshed += threads.dropFirst(page.count)
+                    hasMore = more
+                } else {
+                    // A desktop insertion, reorder or archive shifted offsets.
+                    // Read the affected pages again so displaced rows do not
+                    // vanish and removed rows are not appended from the cache.
+                    let added = incoming.subtracting(threads.map(\.id)).count
+                    let desired = threads.count + added
+                    var seen = incoming
+                    // Limit background work on very large lists. The rest
+                    // can always be retrieved with More conversations.
+                    for _ in 0..<3 {
+                        guard hasMore, refreshed.count < desired else { break }
+                        let next = try await call(CompanionRequest(action: "list", offset: refreshed.count))
+                        guard generation == epoch else { return }
+                        guard let rows = next.threads, !rows.isEmpty || next.more != true,
+                              rows.allSatisfy({ seen.insert($0.id).inserted }) else {
+                            throw ServiceIssue("changed")
+                        }
+                        refreshed += rows
+                        hasMore = next.more == true
+                    }
+                }
+            }
+            if threads != refreshed { threads = refreshed }
+            if more != hasMore { more = hasMore }
+            if !retry, warning != nil { warning = nil }
+            guard let selected = current else { return }
+            if let updated = page.first(where: { $0.id == selected.id }), !lines.isEmpty,
+               !updated.busy, !selected.busy, updated.revision == selected.revision {
+                if updated != selected { current = updated }
+                return
+            }
+            let reply = try await call(CompanionRequest(action: "read", session: selected.id))
+            guard epoch == generation else { return }
+            guard let info = reply.thread, info.id == selected.id, let messages = reply.messages else {
+                throw ServiceIssue("invalid_response")
+            }
+            // Reading a thread outside the first page still needs a visibility
+            // check. An unchanged revision must not discard loaded older pages.
+            if !lines.isEmpty, info.revision == selected.revision, !info.busy, !selected.busy {
+                if info != selected { current = info }
+                return
+            }
+            let shouldJump = lines.isEmpty || lines.last?.id != messages.last?.id || selected.busy && !info.busy
+            current = info
+            lines = messages
+            before = reply.before
+            if shouldJump { jump += 1 }
+        } catch { fail(error, at: epoch) }
+    }
+    func earlier() async {
+        guard !refreshing, !sending, let current, let cursor = before else { return }
+        let epoch = generation
+        refreshing = true
+        defer { if generation == epoch { refreshing = false } }
+        do {
+            let result = try await call(CompanionRequest(action: "read", session: current.id,
+                                                       revision: current.revision, before: cursor))
+            guard epoch == generation else { return }
+            guard result.thread?.revision == current.revision, var older = result.messages else {
+                throw ServiceIssue("changed")
+            }
+            if let last = older.last, last.id == lines.first?.id {
+                lines[0].text = last.text + lines[0].text
+                older.removeLast()
+            }
+            lines = older + lines
+            before = result.before
+            warning = nil
+        } catch { fail(error, at: epoch) }
+    }
+
+    func send() async {
+        guard canSend else { return }
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.utf8.count <= 16_384 else { warning = message(for: ServiceIssue("invalid_text")); return }
+        invalidate()
+        let epoch = generation
+        sending = true
+        let identifier = retries[threadID]?.id ?? UUID().uuidString.lowercased()
+        retries[threadID] = (identifier, text)
+        let request = CompanionRequest(action: current?.chat == false ? "continue" : "send",
+                                       session: current?.id, revision: current?.revision,
+                                       text: text, messageID: identifier)
+        defer { if epoch == generation { sending = false } }
+        do {
+            let reply = try await call(request)
+            guard epoch == generation else { return }
+            guard let next = reply.thread, next.chat else { throw ServiceIssue("invalid_response") }
+            drafts[threadID] = nil
+            retries[threadID] = nil
+            threads.removeAll { $0.id == next.id }
+            threads.insert(next, at: 0)
+            sending = false
+            await select(next)
+        } catch { fail(error, at: epoch) }
+    }
+}

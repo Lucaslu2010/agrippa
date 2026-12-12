@@ -76,6 +76,7 @@ struct GuardianModeTests {
                 case "agrippa.conversation.open":
                     if !self.holdCreate { finish(["conversation_id": params["conversation_id"]!, "session_id": "runtime-" + String(self.requests.count), "stored_session_id": "stored-fixture", "status": "ready"]) }
                 case "agrippa.conversation.submit": finish(["conversation_id": params["conversation_id"]!, "operation_id": params["operation_id"]!, "status": "running"])
+                case "agrippa.conversation.chat": break // The caller controls the reply for retry tests.
                 case "prompt.submit": finish([:])
                 case "guardian.status": if !self.holdStatus { finish(["status": "connected", "sessions": [], "issues": [], "extensions": [:]]) }
                 default: finish(["error": "unsupported synthetic request"])
@@ -837,7 +838,81 @@ struct GuardianModeTests {
         wait("failed remote logout clears local identity") { !f.pending && f.owner == "connected:signed-out" }
         require(f.transport.credential == nil, "Remote revocation error restored local credentials")
     }
+    static func pairedConversation() {
+        let f = Fixture(model: true)
+        let request = CompanionRequest(action: "send", text: "synthetic question", messageID: UUID().uuidString)
+        require(f.app.textForTesting(request).error == "busy", "Signed out chat should be unavailable")
+        f.connect()
+        f.failSave = true
+        require(f.app.textForTesting(request).error == "storage", "Send without durable copy")
+        f.failSave = false
+        let response = f.app.textForTesting(request)
+        guard let thread = response.thread else { require(false, "Failed to start chat: " + (response.error ?? "-")); return }
+        require(thread.chat && thread.busy, "Expected busy text-only chat")
+        require(f.app.textForTesting(request).thread?.id == thread.id, "A retry duplicated the conversation")
+        wait("paired chat dispatched") { f.runtime.requests.contains(where: { $0.0 == "agrippa.conversation.chat" }) }
+        let chat = f.runtime.requests.first(where: { $0.0 == "agrippa.conversation.chat" })!
+        let messages = chat.1["messages"] as? [[String: String]]
+        require(messages == [["role":"user", "content":"synthetic question"]], "Unexpected context in a fresh paired chat")
+        require(!f.runtime.requests.contains(where: { ["session.create","prompt.submit","agrippa.conversation.submit"].contains($0.0) }), "Paired chat used agent tools")
+        chat.2(["text": "synthetic answer"])
+        wait("paired response committed") { f.app.stateForTesting.runtimeStatuses[thread.id]?.active == false }
+        let read = f.app.textForTesting(CompanionRequest(action: "read", session: thread.id))
+        require(read.messages?.map(\.text) == ["synthetic question", "synthetic answer"], "Missing final text")
+        require(f.app.textForTesting(request).thread?.busy == false, "Completed retry should return the same receipt")
+        let follow = CompanionRequest(action:"send", session:thread.id, revision:read.thread?.revision,
+                                      text:"follow-up", messageID:UUID().uuidString)
+        require(f.app.textForTesting(follow).thread?.id == thread.id, "Follow-up lost the paired thread")
+        wait("second paired request") { f.runtime.requests.filter { $0.0 == "agrippa.conversation.chat" }.count == 2 }
+        let next = f.runtime.requests.last(where: { $0.0 == "agrippa.conversation.chat" })!
+        require((next.1["messages"] as? [[String:String]])?.compactMap({$0["content"]}) == ["synthetic question","synthetic answer","follow-up"], "Follow-up context duplicated or omitted")
+        next.2(["error": "fixture error"])
+        wait("failed chat released") { f.app.stateForTesting.runtimeStatuses[thread.id]?.active == false }
+        let saved = f.saved.last?.sessions.first { $0.id == thread.id }
+        require(saved?.textOnly == true && saved?.messages.last?.completion == .interrupted, "Failed reply lost on disk")
+    }
+
+    static func queuedTurnIntegration() {
+        let f = Fixture(model: true)
+        let id = f.app.stateForTesting.selectedSessionID
+        f.action("message.send", ["sessionID": id, "text":"first"])
+        wait("first turn") { f.app.stateForTesting.conversationIntents.contains(where: { $0.status == "running" }) }
+        let first = f.app.stateForTesting.conversationIntents.last!
+        f.action("message.queue", ["sessionID":id, "after":first.id, "itemID":UUID().uuidString, "text":"queued"])
+        require(f.saved.last?.sessions.first(where: { $0.id == id })?.followUps?.items.count == 1, "Follow-up not saved")
+        let payload: [String:Any] = ["status":"complete", "text":"first response", "agrippa":[
+            "operation_id":first.id, "conversation_id":id, "purpose":"normal", "anchor_id":"anchor-first"]]
+        f.runtime.gateway.enqueueFrameForTesting(event("message.complete", id, payload))
+        wait("queued turn dispatched") { f.runtime.requests.filter { $0.0 == "agrippa.conversation.submit" }.count == 2 }
+        require(f.runtime.requests.last(where: { $0.0 == "agrippa.conversation.submit" })?.1["text"] as? String == "queued", "Wrong text dispatched")
+        require(f.app.stateForTesting.sessions.first(where: { $0.id == id })?.followUps?.items.isEmpty != false, "Queue head remained after dispatch")
+        f.finishTurn(id)
+        require(f.app.stateForTesting.conversationIntents.filter({ $0.status == "complete" }).count == 2, "Expected two terminal intents")
+    }
+
+    static func recoveryPreviewChecks() {
+        let revision = String(repeating:"a", count:64)
+        let value: [String: Any] = ["logical_session_id":"work", "revision":revision, "file_count":1,
+            "directory_count":0, "total_bytes":7, "excluded_count":2, "file_names":["src/中文.txt"],
+            "message_count":2, "segment_count":1, "is_branch":false, "blockers":["active_lease"], "requires_extensions":true]
+        func check(_ body: [String:Any]) -> RecoveryPreview? {
+            RecoveryPreview.checked(body, session:"work", revision:revision)
+        }
+        require(check(value)?.blockers == ["active_lease"], "Missing preview conditions")
+        for (field, invalid) in [("logical_session_id", "other" as Any), ("revision",String(repeating:"b",count:64)),
+                                ("file_count",0), ("total_bytes",-1), ("segment_count",0),
+                                ("file_names",[String(repeating:"z",count:300000)])] {
+            var changed = value
+            changed[field] = invalid
+            require(check(changed) == nil, "Accepted stale or malformed preview: " + field)
+        }
+    }
+
     static func main() throws {
+        recoveryPreviewChecks()
+        pairedConversation()
+        queuedTurnIntegration()
+        print("PASS recovery conditions, paired text chat and queued turn integration")
         credentialMutationAndFailedLogout()
         codexVersionRequestAndCoalescing()
         codexVersionValidationAndFailureRetention()

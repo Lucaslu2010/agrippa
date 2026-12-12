@@ -20,6 +20,10 @@ import tempfile
 # are ROOT-ANCHORED: plugins/web and nested skill resources are not frontends.
 EXCLUDES = (
     '.git', 'node_modules', '.venv',
+    '.DS_Store', '*.pyc', '*.pyo', '/.bytecode-fingerprint', '/.npmrc', '/.envrc',
+    '*.log', '*.sqlite', '*.sqlite3', '*.db', 'auth.json',
+    '/.agrippa', '/.hermes', '/.guardian', '/.codex', '/.claude',
+    '/hermes_agent.egg-info',
     '/tests', '/tests-js', '/website', '/apps',  # Existing product/dev boundary.
     '/web', '/ui-tui',  # Dashboard SPA and Ink frontend; NOT tui_gateway Python.
     '/evals',  # Offline probes/benchmarks, not execution modules.
@@ -44,7 +48,10 @@ def copy_source(source: Path, destination: Path) -> None:
         raise ValueError('source bundle destination already exists: ' + str(destination))
     source, destination = _paths(source, destination)
     subprocess.run(
-        ['rsync', '-a', '--exclude', '__pycache__', '--include', '/skills/***',
+        ['rsync', '-a', '--exclude', '__pycache__',
+         '--exclude', '.env', '--exclude', '.env.*.local', '--exclude', '.env.local',
+         '--exclude', '*.pem', '--exclude', '*.key', '--exclude', '*.p12',
+         '--include', '/skills/***',
          *(arg for pattern in EXCLUDES for arg in ('--exclude', pattern)),
          '--', str(source) + '/', str(destination) + '/'],
         check=True, timeout=120,
