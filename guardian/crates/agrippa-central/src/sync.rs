@@ -1,6 +1,6 @@
-//! Durable, account-scoped encrypted sync directory. The server treats blobs,
-//! manifests and key envelopes as opaque; clients must authenticate/decrypt and
-//! verify their content hashes before accepting them.
+//! Durable, account-scoped encrypted sync directory. The server authenticates
+//! key-envelope metadata. Clients decrypt the opaque payloads and verify their
+//! content hashes before accepting them.
 use crate::{ApiError, ApiResult, App, auth, now_ms, store};
 use agrippa_protocol::{SyncRequest, sync_signing_bytes, verify};
 use axum::{
@@ -10,8 +10,8 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -21,13 +21,18 @@ const BLOB_BYTES: usize = 12 * 1024;
 const BLOB_QUOTA: i64 = 128 * 1024 * 1024;
 const MANIFEST_BYTES: usize = 16 * 1024;
 const MANIFEST_QUOTA: i64 = 16 * 1024 * 1024;
-const ENVELOPE_BYTES: usize = 8 * 1024;
+const ML_KEM_768_PUBLIC_BYTES: usize = 1184;
+const XWING_PUBLIC_BYTES: usize = ML_KEM_768_PUBLIC_BYTES + 32;
+const WRAPPED_KEY_BYTES: usize = 1168;
+const KEY_SUITE: &str = "XWing-HKDF-SHA256-AES256GCM";
 const MAX_BLOCKS: usize = 256;
 const MAX_SESSIONS: i64 = 32;
 const MAX_EVENTS: i64 = 10_000;
 const MAX_BLOBS: i64 = 20_000;
 const MAX_MANIFESTS: i64 = 10_000;
 const MAX_SHARES: i64 = 4096;
+const MAX_RECIPIENT_SHARES: i64 = 128;
+const GRANTS_PER_PAGE: usize = 20;
 const MAX_NONCES_PER_DEVICE: i64 = 32768;
 
 pub(crate) fn migrate(c: &Connection) -> rusqlite::Result<()> {
@@ -41,19 +46,34 @@ pub(crate) fn migrate(c: &Connection) -> rusqlite::Result<()> {
     CREATE INDEX IF NOT EXISTS sync_events_account ON sync_events(account_id,cursor);
     CREATE TABLE IF NOT EXISTS sync_keys (device_id TEXT PRIMARY KEY REFERENCES device_claims(id) ON DELETE CASCADE, account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, public_key TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS sync_shares (account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, sender TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE, recipient TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE, key_id TEXT NOT NULL, envelope TEXT NOT NULL, PRIMARY KEY(account_id,sender,recipient,key_id));")?;
-    // Existing databases predate the optional archive signing key. Serialize
-    // schema inspection and alteration so concurrent app starts remain safe.
+    // Old shares were opaque JSON. Only envelopes verified under the new protocol
+    // get version 2, even if older clients supplied a JSON field named "version".
     let tx = Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
-    let has_archive_key: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sync_keys') WHERE name='archive_signing_key')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_archive_key {
-        tx.execute(
+    for (table, column, migration) in [
+        (
+            "sync_keys",
+            "archive_signing_key",
             "ALTER TABLE sync_keys ADD COLUMN archive_signing_key TEXT",
-            [],
+        ),
+        (
+            "sync_keys",
+            "previous_public_key",
+            "ALTER TABLE sync_keys ADD COLUMN previous_public_key TEXT",
+        ),
+        (
+            "sync_shares",
+            "version",
+            "ALTER TABLE sync_shares ADD COLUMN version INTEGER NOT NULL DEFAULT 1",
+        ),
+    ] {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+            params![table, column],
+            |row| row.get(0),
         )?;
+        if !exists {
+            tx.execute(migration, [])?;
+        }
     }
     tx.commit()
 }
@@ -213,14 +233,213 @@ struct Poll {
 #[serde(deny_unknown_fields)]
 struct KeyRegister {
     public_key: String,
-    archive_signing_key: Option<String>,
+    archive_signing_key: String,
+    previous_public_key: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeyShare {
     to: String,
     key_id: String,
-    envelope: Value,
+    envelope: KeyEnvelope,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyPage {
+    after: Option<(String, String)>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyEnvelope {
+    version: u8,
+    suite: String,
+    from: String,
+    to: String,
+    key_id: String,
+    legacy: bool,
+    ciphertext: String,
+    signature: String,
+}
+
+fn standard_bytes(value: &str, size: usize, error: &'static str) -> ApiResult<Vec<u8>> {
+    let bytes = STANDARD.decode(value).map_err(|_| ApiError::bad(error))?;
+    if bytes.len() != size || STANDARD.encode(&bytes) != value {
+        return Err(ApiError::bad(error));
+    }
+    Ok(bytes)
+}
+
+fn hybrid_public_key(value: &str) -> ApiResult<()> {
+    let bytes = standard_bytes(value, XWING_PUBLIC_BYTES, "Invalid hybrid encryption key")?;
+    let (ml_kem, x25519) = bytes.split_at(ML_KEM_768_PUBLIC_BYTES);
+    if ml_kem.iter().all(|&v| v == 0) || x25519.iter().all(|&v| v == 0) {
+        return Err(ApiError::bad("Invalid hybrid encryption key"));
+    }
+    Ok(())
+}
+
+fn register_key(
+    tx: &Transaction<'_>,
+    account: &str,
+    device: &str,
+    key: KeyRegister,
+) -> ApiResult<Value> {
+    hybrid_public_key(&key.public_key)?;
+    let archive = standard_bytes(&key.archive_signing_key, 32, "Invalid archive signing key")?;
+    if archive.iter().all(|&v| v == 0) {
+        return Err(ApiError::bad("Invalid archive signing key"));
+    }
+    if let Some(previous) = &key.previous_public_key {
+        let bytes = standard_bytes(previous, 32, "Invalid previous encryption key")?;
+        if bytes.iter().all(|&v| v == 0) {
+            return Err(ApiError::bad("Invalid previous encryption key"));
+        }
+    }
+    let stored: Option<(String, Option<String>, Option<String>)> = tx.query_row(
+        "SELECT public_key,archive_signing_key,previous_public_key FROM sync_keys WHERE account_id=?1 AND device_id=?2",
+        params![account, device], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional()?;
+    let result = json!({"device_id":device,"public_key":key.public_key,"archive_signing_key":key.archive_signing_key});
+    if let Some((public, archive, previous)) = stored {
+        if archive
+            .as_ref()
+            .is_some_and(|old| old != &key.archive_signing_key)
+        {
+            return Err(conflict("Archive signing key already registered"));
+        }
+        if public == key.public_key {
+            if key.previous_public_key.is_some() && key.previous_public_key != previous {
+                return Err(conflict("Previous encryption key mismatch"));
+            }
+            return Ok(result);
+        }
+        if key.previous_public_key.as_ref() != Some(&public) {
+            return Err(conflict("Encryption key already registered"));
+        }
+        tx.execute("UPDATE sync_keys SET public_key=?1,archive_signing_key=?2,previous_public_key=?3 WHERE account_id=?4 AND device_id=?5",
+            params![key.public_key, key.archive_signing_key, key.previous_public_key, account, device])?;
+    } else {
+        tx.execute("INSERT INTO sync_keys(device_id,account_id,public_key,archive_signing_key,previous_public_key) VALUES(?1,?2,?3,?4,?5)",
+            params![device, account, key.public_key, key.archive_signing_key, key.previous_public_key])?;
+    }
+    event(tx, account, "key.register", device, None)?;
+    Ok(result)
+}
+
+fn hybrid_archive_key(tx: &Transaction<'_>, account: &str, device: &str) -> ApiResult<String> {
+    let row: Option<(String, Option<String>)> = tx.query_row(
+        "SELECT public_key,archive_signing_key FROM sync_keys WHERE account_id=?1 AND device_id=?2",
+        params![account, device], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    if let Some((key, Some(archive))) = row
+        && hybrid_public_key(&key).is_ok()
+    {
+        return Ok(archive);
+    }
+    Err(conflict("Device needs a hybrid encryption key"))
+}
+
+fn share_key(
+    tx: &Transaction<'_>,
+    account: &str,
+    sender: &str,
+    share: KeyShare,
+) -> ApiResult<Value> {
+    hash(&share.key_id)?;
+    let env = &share.envelope;
+    if env.version != 2
+        || env.suite != KEY_SUITE
+        || env.from != sender
+        || env.to != share.to
+        || env.key_id != share.key_id
+    {
+        return Err(ApiError::bad("Invalid key envelope metadata"));
+    }
+    standard_bytes(&env.ciphertext, WRAPPED_KEY_BYTES, "Invalid key ciphertext")?;
+    standard_bytes(&env.signature, 64, "Invalid key envelope signature")?;
+    store::device(tx, account, &share.to).map_err(|_| absent())?;
+    hybrid_archive_key(tx, account, &share.to)?;
+    let archive = hybrid_archive_key(tx, account, sender)?;
+    let mut signed = serde_json::to_value(env).map_err(|_| ApiError::internal())?;
+    let fields = signed.as_object_mut().ok_or_else(ApiError::internal)?;
+    let wire = serde_json::to_string(fields).map_err(|_| ApiError::internal())?;
+    fields.remove("signature");
+    fields.sort_keys();
+    let unsigned = serde_json::to_vec(fields).map_err(|_| ApiError::internal())?;
+    verify(&archive, &unsigned, &env.signature).map_err(|_| forbidden())?;
+
+    let old: Option<(u8, Option<bool>)> = tx.query_row(
+        "SELECT version, CASE WHEN version=2 THEN json_extract(envelope,'$.legacy') END FROM sync_shares
+         WHERE account_id=?1 AND sender=?2 AND recipient=?3 AND key_id=?4",
+        params![account, sender, share.to, share.key_id], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    match old {
+        Some((2, Some(legacy))) if legacy == env.legacy => return Ok(json!({"stored":true})),
+        Some((1, _)) => {}
+        Some(_) => return Err(conflict("Key envelope collision")),
+        None => limit_count(
+            tx,
+            "SELECT count(*) FROM sync_shares WHERE account_id=?1",
+            account,
+            MAX_SHARES,
+        )?,
+    }
+    let stored: i64 = tx.query_row(
+        "SELECT count(*) FROM sync_shares WHERE account_id=?1 AND recipient=?2 AND version=2",
+        params![account, share.to],
+        |r| r.get(0),
+    )?;
+    if stored >= MAX_RECIPIENT_SHARES {
+        return Err(conflict("Recipient envelope quota reached"));
+    }
+    tx.execute("INSERT INTO sync_shares(account_id,sender,recipient,key_id,envelope,version) VALUES(?1,?2,?3,?4,?5,2)
+                ON CONFLICT(account_id,sender,recipient,key_id) DO UPDATE SET envelope=excluded.envelope,version=2",
+        params![account, sender, share.to, share.key_id, wire])?;
+    event(tx, account, "key.share", &share.to, Some(&share.key_id))?;
+    Ok(json!({"stored":true}))
+}
+
+fn key_page(tx: &Transaction<'_>, account: &str, device: &str, page: KeyPage) -> ApiResult<Value> {
+    if let Some((sender, key_id)) = &page.after {
+        identifier(sender)?;
+        hash(key_id)?;
+    }
+    let (sender, key_id) = page.after.unwrap_or_default();
+    let mut statement = tx.prepare(
+        "SELECT sender,key_id,envelope FROM sync_shares
+         WHERE account_id=?1 AND recipient=?2 AND version=2 AND (sender,key_id)>(?3,?4)
+         ORDER BY sender,key_id LIMIT ?5",
+    )?;
+    let mut rows = statement.query(params![
+        account,
+        device,
+        sender,
+        key_id,
+        GRANTS_PER_PAGE + 1
+    ])?;
+    let mut envelopes = Vec::new();
+    let mut next = None;
+    while let Some(row) = rows.next()? {
+        if envelopes.len() == GRANTS_PER_PAGE {
+            let last: &Value = envelopes.last().ok_or_else(ApiError::internal)?;
+            next = Some(json!([last["from"], last["key_id"]]));
+            break;
+        }
+        let sender: String = row.get(0)?;
+        let key_id: String = row.get(1)?;
+        let wire: String = row.get(2)?;
+        let envelope: Value = serde_json::from_str(&wire).map_err(|_| ApiError::internal())?;
+        envelopes.push(json!({"from":sender,"to":device,"key_id":key_id,"envelope":envelope}));
+    }
+    let page = json!({"envelopes":envelopes,"next":next});
+    if serde_json::to_vec(&page)
+        .map_err(|_| ApiError::internal())?
+        .len()
+        > 48 * 1024
+    {
+        return Err(conflict("Too many key envelopes to return"));
+    }
+    Ok(page)
 }
 
 #[derive(Clone)]
@@ -600,116 +819,15 @@ fn dispatch(
                 None => Ok(json!({"revision":null,"manifest":null,"blocks":[]})),
             }
         }
-        "key.register" => {
-            let x: KeyRegister = parse(p)?;
-            let b = STANDARD
-                .decode(&x.public_key)
-                .map_err(|_| ApiError::bad("Invalid encryption key"))?;
-            if b.len() != 32 || STANDARD.encode(&b) != x.public_key || b.iter().all(|&v| v == 0) {
-                return Err(ApiError::bad("Invalid encryption key"));
-            }
-            if let Some(key) = &x.archive_signing_key {
-                let bytes = STANDARD
-                    .decode(key)
-                    .map_err(|_| ApiError::bad("Invalid archive signing key"))?;
-                if bytes.len() != 32 || STANDARD.encode(&bytes) != *key {
-                    return Err(ApiError::bad("Invalid archive signing key"));
-                }
-            }
-            let old: Option<(String, Option<String>)> = tx
-                .query_row(
-                    "SELECT public_key,archive_signing_key FROM sync_keys WHERE account_id=?1 AND device_id=?2",
-                    params![a, d],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let archive_signing_key = if let Some((old_public, old_archive)) = old {
-                if old_public != x.public_key {
-                    return Err(conflict("Encryption key already registered"));
-                }
-                match (old_archive, x.archive_signing_key) {
-                    (Some(old), Some(new)) if old != new => {
-                        return Err(conflict("Archive signing key already registered"));
-                    }
-                    (Some(old), _) => Some(old),
-                    (None, Some(new)) => {
-                        tx.execute("UPDATE sync_keys SET archive_signing_key=?1 WHERE account_id=?2 AND device_id=?3", params![new, a, d])?;
-                        event(tx, a, "key.register", d, None)?;
-                        Some(new)
-                    }
-                    (None, None) => None,
-                }
-            } else {
-                tx.execute(
-                    "INSERT INTO sync_keys(device_id,account_id,public_key,archive_signing_key) VALUES(?1,?2,?3,?4)",
-                    params![d, a, x.public_key, x.archive_signing_key],
-                )?;
-                event(tx, a, "key.register", d, None)?;
-                x.archive_signing_key
-            };
-            Ok(
-                json!({"device_id":d,"public_key":x.public_key,"archive_signing_key":archive_signing_key}),
-            )
-        }
+        "key.register" => register_key(tx, a, d, parse(p)?),
         "key.list" => {
             let _: Empty = parse(p)?;
             let mut st=tx.prepare("SELECT d.id,k.public_key,d.public_key,k.archive_signing_key FROM devices d JOIN sync_keys k ON k.device_id=d.id AND k.account_id=d.account_id WHERE d.account_id=?1 ORDER BY d.id")?;
             let keys=st.query_map([a],|r|Ok(json!({"device_id":r.get::<_,String>(0)?,"public_key":r.get::<_,String>(1)?,"signing_key":r.get::<_,String>(2)?,"archive_signing_key":r.get::<_,Option<String>>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(json!({"keys":keys}))
         }
-        "key.share" => {
-            let x: KeyShare = parse(p)?;
-            identifier(&x.to)?;
-            hash(&x.key_id)?;
-            let envelope = object(&x.envelope, ENVELOPE_BYTES)?;
-            store::device(tx, a, &x.to).map_err(|_| absent())?;
-            let old:Option<String>=tx.query_row("SELECT envelope FROM sync_shares WHERE account_id=?1 AND sender=?2 AND recipient=?3 AND key_id=?4",params![a,d,x.to,x.key_id],|r|r.get(0)).optional()?;
-            if let Some(old) = old {
-                if old != envelope {
-                    return Err(conflict("Key envelope collision"));
-                }
-            } else {
-                limit_count(
-                    tx,
-                    "SELECT count(*) FROM sync_shares WHERE account_id=?1",
-                    a,
-                    MAX_SHARES,
-                )?;
-                let recipient_bytes:i64=tx.query_row("SELECT coalesce(sum(length(CAST(envelope AS BLOB))+256),0) FROM sync_shares WHERE account_id=?1 AND recipient=?2",params![a,x.to],|r|r.get(0))?;
-                if recipient_bytes + envelope.len() as i64 + 256 > 45 * 1024 {
-                    return Err(conflict("Recipient envelope quota reached"));
-                }
-                tx.execute("INSERT INTO sync_shares(account_id,sender,recipient,key_id,envelope) VALUES(?1,?2,?3,?4,?5)",params![a,d,x.to,x.key_id,envelope])?;
-                event(tx, a, "key.share", &x.to, Some(&x.key_id))?;
-            }
-            Ok(json!({"stored":true}))
-        }
-        "key.envelopes" => {
-            let _: Empty = parse(p)?;
-            let mut st=tx.prepare("SELECT sender,recipient,key_id,envelope FROM sync_shares WHERE account_id=?1 AND recipient=?2 ORDER BY sender,key_id")?;
-            let rows = st
-                .query_map(params![a, d], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut envelopes = Vec::new();
-            for (from, to, key_id, envelope) in rows {
-                envelopes.push(json!({"from":from,"to":to,"key_id":key_id,"envelope":serde_json::from_str::<Value>(&envelope).map_err(|_|ApiError::internal())?}));
-            }
-            if serde_json::to_vec(&envelopes)
-                .map_err(|_| ApiError::internal())?
-                .len()
-                > 48 * 1024
-            {
-                return Err(conflict("Too many key envelopes to return"));
-            }
-            Ok(json!({"envelopes":envelopes}))
-        }
+        "key.share" => share_key(tx, a, d, parse(p)?),
+        "key.envelopes" => key_page(tx, a, d, parse(p)?),
         _ => Err(ApiError::bad("Unsupported sync operation")),
     }
 }

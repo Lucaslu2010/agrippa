@@ -25,12 +25,16 @@ final class ChatTests: XCTestCase {
         await model.login("studio", password: "example")
         await model.findDevices()
         guard let device = model.shareable.first else { return XCTFail("no device") }
-        for code in ["short", String(repeating: "a", count: 32)] {
+        for code in ["short", String(repeating: "a", count: 32), String(repeating: "g", count: 64)] {
             await model.pair(device, code: code)
             XCTAssertEqual(model.stage, .devices)
             XCTAssertNil(model.host)
-            XCTAssertNotNil(model.warning)
+            XCTAssertTrue(model.warning?.contains("64") == true)
         }
+        await model.pair(device, code: String(repeating: "a", count: 64))
+        XCTAssertEqual(model.stage, .devices)
+        XCTAssertNil(model.host)
+        XCTAssertEqual(model.warning, message(for: ServiceIssue("pairing_required")))
         await model.pair(device, code: PreviewDesktop.code)
         XCTAssertEqual(model.threads.count, 2)
         XCTAssertNil(model.warning)

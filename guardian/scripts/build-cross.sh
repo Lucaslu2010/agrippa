@@ -1,10 +1,10 @@
 #!/bin/sh
-# Cross-compile the account bridge and Linux center from macOS.
+# Optional cross-build of the device CLI/helper and Linux service. Native builders use cargo directly.
 # Requires the corresponding rustup target and Zig 0.14.1 (ZIG=/absolute/path).
 set -eu
 cd "$(dirname "$0")/.."
-tools="$PWD/build/agrippa-v2/tools"
-export ZIG=${ZIG:-"$tools/ziglang/zig"}
+tools="${AGRIPPA_CROSS_TOOLS:-$PWD/build/cross-tools}"
+export ZIG=${ZIG:-$(command -v zig || true)}
 if [ ! -x "$ZIG" ]; then printf '%s\n' 'Set ZIG to the path of Zig 0.14.1.' >&2; exit 2; fi
 export ZIG_GLOBAL_CACHE_DIR="$tools/zig-cache"
 mkdir -p "$tools"

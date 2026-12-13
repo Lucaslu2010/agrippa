@@ -111,8 +111,8 @@ function homePage() {
     <section class="hero">
       <div class="hero-text">
         <p class="overline">${t('Agrippa 桌面助手','Agrippa desktop assistant')}</p>
-        <h1>${t('在 Mac 上开始，<br>用手机接着聊。','Start on your Mac.<br>Pick up anywhere.')}</h1>
-        <p class="intro">${t('在电脑上选择模型、处理文件、确认操作。出门后，打开手机、平板或浏览器，就能查看对话，接着讨论。','Choose your models, work with files and approve actions on your Mac. Read and continue the conversation from your phone, tablet or browser.')}</p>
+        <h1>${t('在电脑上开工，<br>用手机接着聊。','Start at your desk.<br>Pick up anywhere.')}</h1>
+        <p class="intro">${t('在 Windows、Linux 或 macOS 上选择模型、处理文件、确认操作。离开电脑后，用手机、平板或浏览器继续讨论。','Choose models, work with files and approve actions on Windows, Linux or macOS. Read and continue the conversation from your phone, tablet or browser.')}</p>
         <div class="row"><a class="button" href="#download">${t('下载 Agrippa','Download Agrippa')} <span aria-hidden="true">↓</span></a>
         <a class="text-link" href="#chat">${t('打开网页对话','Open web chat')} <span aria-hidden="true">↗</span></a></div>
       </div>
@@ -126,13 +126,13 @@ function homePage() {
             <ol><li><time>00—02</time>${t('从用户的问题讲起','Start with the problem')}</li><li><time>02—10</time>${t('演示一次完整操作','Walk through the workflow')}</li><li><time>10—15</time>${t('提问和下一步','Questions and next steps')}</li></ol>
           </div>
         </div>
-        <div class="sample-follow"><span>${t('在 iPad 上接着聊','Continued on iPad')}</span>${t('帮我写两句开场白。','Draft the opening lines for me.')}</div>
+        <div class="sample-follow"><span>${t('在平板上接着聊','Continued on tablet')}</span>${t('帮我写两句开场白。','Draft the opening lines for me.')}</div>
       </figure>
     </section>
     <section class="explain"><h2>${t('一段对话，<br>两种用法。','One conversation.<br>Two ways to work.')}</h2>
       <div class="explain-rows">
         <article><h3>${t('电脑负责执行','Work on the desktop')}</h3><p>${t('用单个模型，或按顺序设置备用模型。选定工作区后，你可以检查工具操作、从某条回复分支，或为项目启用加密快照。','Pick one model or set a fallback order. Choose a workspace, review tool actions, branch from a reply or enable encrypted project snapshots.')}</p></article>
-        <article><h3>${t('手机和网页只做对话','Talk on mobile and web')}</h3><p>${t('登录同一账户，用 Mac 上的配对码连接。原工作对话保持不变，继续讨论时会新建纯文本对话。Mac 需要保持在线。','Sign in to the same account and pair with your online Mac. Continuing a work thread opens a text chat and leaves the original untouched.')}</p></article>
+        <article><h3>${t('手机和网页只做对话','Talk on mobile and web')}</h3><p>${t('登录同一账户，用电脑上的配对码连接。原工作对话保持不变，继续讨论时会新建纯文本对话。电脑需要保持在线。','Sign in to the same account and pair with your online desktop. Continuing a work thread opens a text chat and leaves the original untouched.')}</p></article>
         <article><h3>${t('由你决定共享范围','Control what travels')}</h3><p>${t('本机模式不连接设备网络。开启临时共享后，配对端可读取未归档的对话。模型请求仍会发送到你配置的模型服务。','Local mode leaves the device network off. Temporary sharing lets paired clients read unarchived chats. Model requests still go to the provider you choose.')}</p></article>
       </div>
     </section>
@@ -140,34 +140,91 @@ function homePage() {
   </div>`;
 }
 const platformNames = {macos: 'macOS', windows: 'Windows', linux: 'Linux'};
+function browserPlatform() {
+  const ua = navigator.userAgent;
+  if (/Android|iPhone|iPad|iPod/i.test(ua) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(ua))) return 'mobile';
+  if (/Windows/i.test(ua)) return 'windows';
+  if (/Linux/i.test(ua)) return 'linux';
+  return /Macintosh/i.test(ua) ? 'macos' : '';
+}
 async function downloadPage() {
+  const native = browserPlatform();
+  const mobile = `<article class="package" id="mobile-download"><div><h2>iPhone · iPad · Android</h2>
+    <p>${t('用手机或平板打开网页对话，配对后即可查看和回复。iPhone 和 iPad 原生应用正在测试中。','Pair in your browser to read and reply from a phone or tablet. The iPhone and iPad app is in testing.')}</p></div>
+    <a href="#chat" class="button ${native === 'mobile' ? '' : 'secondary'}">${t('使用网页对话','Use web chat')} ↗</a></article>`;
   page.innerHTML = `<section class="wrap content downloads">
     <h1>${t('下载 Agrippa','Download Agrippa')}</h1>
-    <p class="intro">${t('在 Mac 上运行助手，在其他设备上查看和继续对话。','Run your assistant on a Mac. Read and continue conversations on your other devices.')}</p>
+    <div class="download-intro"><p class="intro">${t('桌面版自带运行环境。选好模型就可以开始，无需注册。','Choose a model and start locally. The desktop app includes its runtime and works without an account.')}</p></div>
+    ${native === 'mobile' ? mobile : ''}
     <div id="packages" aria-live="polite"><p class="muted">${t('正在获取发布清单…','Loading releases…')}</p></div>
-    <article class="package"><div><h2>iPhone · iPad</h2><p>${t('原生应用处于实机测试阶段。现在可在浏览器里配对，查看和继续对话。','The native app is in device testing. Pair in your browser to read and continue conversations today.')}</p></div>
-      <a href="#chat" class="button secondary">${t('使用网页对话','Use web chat')} ↗</a></article>
-    <details class="help"><summary>${t('第一次使用','First steps')}</summary><p>${t('在此网站注册后，打开 Mac 应用。先添加模型服务，选定模型。需要远程查看时，在连接设置中登录并开启配对。','Register here and open the Mac app. Add your model provider, choose a model, then sign in under Connection to pair other screens.')}</p><a href="#register">${t('创建账户','Create account')}</a></details>
+    ${native === 'mobile' ? '' : mobile}
+    <details class="help"><summary>${t('第一次使用','First steps')}</summary><p>${t('打开桌面应用，添加模型服务，选择模型。需要跨设备使用时，在此注册，然后在桌面端的连接设置中登录并开启配对。','Open the desktop app and choose a provider and model. To use another device, register here and sign in under Connection on the desktop.')}</p><a href="#register">${t('创建账户','Create account')}</a></details>
   </section>`;
   const box = el('packages');
   try {
     const manifest = await api('/downloads/releases.json');
     if (!box.isConnected) return;
-    const cards = manifest.packages.filter(p => p && Object.hasOwn(platformNames, p.platform) &&
-      typeof p.file === 'string' && typeof p.sha256 === 'string' && /^Agrippa-[a-zA-Z0-9._-]+\.(zip|tar\.gz)$/.test(p.file) && /^[a-f0-9]{64}$/.test(p.sha256) &&
-      Number.isSafeInteger(p.bytes) && p.bytes > 0);
-    if (!cards.length) throw new Error();
-    const version = typeof manifest.version === 'string' && /^[0-9]+(\.[0-9]+){2}$/.test(manifest.version)
-      ? ' · ' + esc(manifest.version) : '';
-    box.innerHTML = cards.map(p => {
-      const desktop = p.platform === 'macos';
-      const title = desktop ? t('桌面应用','Desktop') : t('终端对话','Terminal chat');
-      const description = desktop ? t('Apple 芯片 · 包含桌面应用和本地运行环境。预览版尚未通过 Apple 公证，macOS 可能会阻止打开。','Apple silicon · Desktop app with local runtime. This preview has no Apple notarization. macOS may block it.')
-        : t('x64 · 解压后在终端运行客户端，登录并与在线的 Mac 配对，即可收发文字。','x64 · Extract and run Agrippa in a terminal. Pair with an online Mac to read and send messages.');
-      return `<article class="package"><div><h2>${platformNames[p.platform]} <span>${title}${version}</span></h2><p>${description}</p>
+    const {version,packages} = manifest;
+    if (typeof version !== 'string' || !/^\d+\.\d+\.\d+$/.test(version) || !Array.isArray(packages)) throw new Error();
+    const groups = {desktop:[],cli:[]};
+    const found = new Set();
+    for (const entry of packages) {
+      if (!entry || !Object.hasOwn(platformNames,entry.platform) ||
+          !Number.isSafeInteger(entry.bytes) || entry.bytes <= 0 ||
+          typeof entry.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(entry.sha256)) continue;
+      const {platform} = entry;
+      // Old manifests predate desktop builds on Linux and Windows.
+      const legacy = version === '0.2.0' && !entry.kind;
+      const kind = legacy ? (platform === 'macos' ? 'desktop' : 'cli') : entry.kind;
+      if (!['desktop','cli'].includes(kind) || (kind === 'cli' && platform === 'macos')) continue;
+      const arch = platform === 'macos' ? 'arm64' : 'x64';
+      const suffix = kind === 'cli' && !legacy ? '-cli' : '';
+      const file = `Agrippa-${version}-${platform}-${arch}${suffix}.${platform === 'linux' ? 'tar.gz' : 'zip'}`;
+      if (file !== entry.file || found.has(file)) continue;
+      found.add(file);
+      groups[kind].push(entry);
+    }
+    if (!found.size) throw new Error();
+    const card = (p,desktop) => {
+      const {platform} = p;
+      const preferred = desktop && native === platform;
+      const title = desktop ? t('桌面应用','Desktop app') : t('终端对话','Terminal chat');
+      const size = (p.bytes / 1048576).toFixed(1);
+      const descriptions = {
+        windows:t('x64 · 解压整个 ZIP，打开 Agrippa.exe。此预览版尚无发布者签名。','x64 · Extract the whole ZIP and open Agrippa.exe. This preview is unsigned.'),
+        linux:t('x64 · 解压后打开 agrippa，或在目录中运行 ./agrippa。需要图形桌面。','x64 · Extract and open agrippa or run ./agrippa in the folder. Requires a graphical desktop.'),
+        macos:t('Apple 芯片 · 解压后将 Agrippa 拖入「应用程序」。预览版未经 Apple 公证，macOS 可能会阻止打开。','Apple silicon · Move Agrippa to Applications. This preview is not notarized and macOS may block it.')
+      };
+      const cli = platform === 'windows' ? '.\\Agrippa.exe' : './agrippa';
+      const description = desktop ? descriptions[platform] : t('x64 · 解压后在终端运行','x64 · Extract and run') + ' <code>' +
+        cli + (zh ? ' chat --zh' : ' chat --en') + '</code>';
+      const label = t('下载','Download') + ' ' + platformNames[platform] + ' ' + title;
+      return `<article data-kind="${desktop ? 'desktop':'cli'}" data-platform="${platform}" class="package">
+        <div><h2>${platformNames[platform]} <span>${title} · ${version}</span></h2><p>${description}</p>
         <details><summary>SHA-256</summary><code>${p.sha256}</code></details></div>
-        <a class="button ${desktop ? '' : 'secondary'}" href="/downloads/${p.file}" download>${t('下载','Download')} · ${(p.bytes / 1048576).toFixed(1)} MB ↓</a></article>`;
-    }).join('');
+        <a class="button ${preferred ? '' : 'secondary'}" aria-label="${label}" href="/downloads/${p.file}" download>${t('下载','Download')} · ${size} MiB ↓</a></article>`;
+    };
+    const order = [...new Set([native,'windows','linux','macos'])];
+    for (const group of Object.values(groups)) group.sort((a,b)=>order.indexOf(a.platform) - order.indexOf(b.platform));
+    const terminal = groups.cli.length ? `<section class="terminal-downloads" aria-labelledby="cli-title">
+      <h2 id="cli-title" tabindex="-1">${t('独立命令行版（CLI）','Standalone command line (CLI)')}</h2>
+      <p>${t('轻量版仅用于配对和文字对话。需要另一端保持在线。Windows 和 Linux 桌面包已包含 agrippa-cli，无需重复下载。',
+        'Use the small CLI to pair and chat with an online desktop. Windows and Linux desktop packages already include agrippa-cli.')}</p>
+      ${groups.cli.map(p=>card(p,false)).join('')}</section>` : '';
+    box.innerHTML = groups.desktop.map(p=>card(p,true)).join('') + terminal;
+    if (terminal && groups.desktop.length) {
+      const jump = document.createElement('button');
+      jump.type = 'button';
+      jump.id = 'jump-cli';
+      jump.className = 'link';
+      jump.textContent = t('只下载命令行版（CLI）↓','Get just the CLI ↓');
+      jump.onclick = () => {
+        const title = el('cli-title');
+        title.focus({preventScroll:true});
+        title.scrollIntoView({block:'start'});
+      };
+      box.closest('.downloads').querySelector('.download-intro').append(jump);
+    }
   } catch {
     if (!box.isConnected) return;
     box.innerHTML = `<p role="status">${t('未能取得下载清单。','The release list is unavailable.')} <button id="retry" class="link">${t('重新加载','Reload')}</button></p>`;
@@ -226,7 +283,7 @@ function authPage(signup) {
     <img src="/mark.png" alt="" width="58" height="58">
     <h1>${signup ? t('创建 Agrippa 账户','Create your account') : t('登录 Agrippa','Sign in to Agrippa')}</h1>
     <p class="muted">${signup ? t('只需用户名和密码。创建后，用同一账户登录各台设备。','Choose a username and password. Use this account on all your devices.')
-      : afterLogin === 'chat' ? t('登录后，连接正在运行 Agrippa 的 Mac。','Sign in to connect to a Mac running Agrippa.')
+      : afterLogin === 'chat' ? t('登录后，连接正在运行 Agrippa 的电脑。','Sign in to connect to a computer running Agrippa.')
       : t('使用 Agrippa 账户，不要输入模型服务的密码。','Use your Agrippa account, not your model provider credentials.')}</p>
     <form id="credentials">
       <label for="username">${t('用户名','Username')}</label>
@@ -334,7 +391,7 @@ function modal(title, detail, confirm, onConfirm, input = null) {
 function accountPage() {
   const onboarding = registration ? `<div class="onboard">
     <h2>${t('账户已创建','Account created')}</h2>
-    <p>${t('接下来，在 Mac 上打开 Agrippa，进入「设置 → 连接」，用刚创建的账户登录。','Open Agrippa on your Mac, go to Settings → Connection and sign in with this account.')}</p>
+    <p>${t('接下来，在电脑上打开 Agrippa，进入「设置 → 连接」，用刚创建的账户登录。','Open Agrippa on your computer, go to Settings → Connection and sign in with this account.')}</p>
     <div class="row"><a href="#download" class="button small">${t('下载客户端','Download the app')}</a>
     <a href="#devices">${t('查看设备','View devices')} →</a></div></div>` : '';
   registration = false;
@@ -390,7 +447,7 @@ function devicesPage() {
     <button class="button small secondary" id="refresh">${t('刷新','Refresh')}</button></div>
     <div id="devices" aria-live="polite"></div>
     <details class="help"><summary>${t('如何连接手机或网页？','How do I pair a phone or browser?')}</summary>
-    <p>${t('在 Mac 的 Agrippa 设置中打开「连接」，选择「配对设备」。登录同一账户后，进入「对话」，选择 Mac 并粘贴配对码。','Open Connection in Agrippa on your Mac, then choose Pair a device. Sign in here with the same account, open Chat, select the Mac and paste the code.')}</p></details>`);
+    <p>${t('在电脑的 Agrippa 设置中打开「连接」，选择「配对设备」。登录同一账户后，进入「对话」，选择电脑并粘贴配对码。','Open Connection in Agrippa on your computer, then choose Pair a device. Sign in here with the same account, open Chat, select the computer and paste the code.')}</p></details>`);
   const container = el('devices');
   const refreshButton = el('refresh');
   async function refresh() {
@@ -401,7 +458,7 @@ function devicesPage() {
       if (!container.isConnected) return;
       if (!devices.length) {
         container.innerHTML = `<article class="onboard"><h2>${t('还没有连接设备','Connect your first device')}</h2>
-          <p>${t('在 Mac 上安装 Agrippa，然后在「设置 → 连接」中选择联网模式并登录。','Install Agrippa on your Mac, choose Connected in Settings → Connection and sign in.')}</p>
+          <p>${t('在电脑上安装 Agrippa，然后在「设置 → 连接」中选择联网模式并登录。','Install Agrippa on your computer, choose Connected in Settings → Connection and sign in.')}</p>
           <a href="#download">${t('下载 Agrippa','Download Agrippa')} →</a></article>`;
         return;
       }

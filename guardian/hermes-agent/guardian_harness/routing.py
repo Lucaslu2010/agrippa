@@ -1,6 +1,6 @@
 """Agrippa routing contract enforced inside the vendored harness.
 
-Agrippa's Swift UI writes the non-secret routing projection; this module is
+The desktop client writes the non-secret routing projection; this module is
 the final guard at the runtime boundary. It prevents a superficially valid UI
 state from launching a harness with Smart Approval silently detached from its
 selected reviewer.

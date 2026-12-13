@@ -19,10 +19,15 @@ cargo test --locked --workspace
 if command -v node >/dev/null 2>&1; then
   echo "== Agrippa desktop UI tests =="
   node scripts/test-guardian-ui.cjs
-  node --test native/macos/tests/ui/user-journey-probes.cjs
+  if [ -d native/desktop/node_modules/ws ]; then
+    npm test --prefix native/desktop
+  else
+    node --test native/desktop/tests/ui/user-journey-probes.cjs
+    echo "Desktop host tests require npm ci --ignore-scripts --prefix native/desktop"
+  fi
   python3 -I scripts/test-ui-resources.py
   python3 -I scripts/test-macos-signing.py
-  python3 -I scripts/check-ui-resources.py native/macos
+  python3 -I scripts/check-ui-resources.py native/desktop
 fi
 
 if command -v swiftc >/dev/null 2>&1 && [[ "$(uname -s)" == "Darwin" ]]; then

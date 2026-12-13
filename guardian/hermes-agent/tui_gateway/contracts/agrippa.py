@@ -52,7 +52,13 @@ class HatchParams(OperationParams):
     title: str = Field(default='', max_length=200)
 
 
+class DesktopContext(Params):
+    memory: list[str] = Field(default_factory=list, max_length=200)
+    skills: list[str] = Field(default_factory=list, max_length=200)
+
+
 class SubmitParams(ConversationParams, OperationParams):
+    desktop_context: DesktopContext | None = None
     text: str = Field(min_length=1, max_length=1048576)
     purpose: Literal['normal', 'summary'] = 'normal'
 

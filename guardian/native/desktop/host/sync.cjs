@@ -1,0 +1,175 @@
+'use strict';
+
+const {spawnSync} = require('node:child_process');
+const {existsSync} = require('node:fs');
+const {randomUUID} = require('node:crypto');
+const {environment} = require('./transport.cjs');
+const {demand,fault,session} = require('./storage.cjs');
+const {chooseWorkspace,select} = require('./library.cjs');
+const {message} = require('./errors.cjs');
+const {complete,revision,visible} = require('./conversations.cjs');
+
+function recoveredTranscript(messages) {
+  demand(Array.isArray(messages),'history');
+  return messages.filter(item=>['user','assistant'].includes(item?.role) &&
+    typeof item.text === 'string' && item.text.trim()).map(item=>complete(item.role,item.text));
+}
+
+function fields(item,keys) {
+  return Object.fromEntries(keys.filter(k=>item?.[k] != null && ['string','boolean','number'].includes(typeof item[k]))
+    .map(k=>[k,item[k]]));
+}
+
+function requireGit() {
+  const result = spawnSync('git',['--version'],{windowsHide:true,timeout:5000,env:environment(),encoding:'utf8'});
+  demand(result.status === 0 && result.stdout?.startsWith('git version '),'git');
+}
+
+class WorkspaceSync {
+  constructor(app) {
+    this.app = app;
+    this.reported = new Set();
+  }
+  update(payload,full = false) {
+    const app = this.app;
+    if (!app.account || !payload) return;
+    const safe = (items,keys) => (items || []).slice(0,500).map(item=>fields(item,keys));
+    const sessions = safe(payload.sessions,['logical_session_id','workspace_id','title','owner_device','status',
+      'epoch','lease_expires_at_ms','revision','executor','runtime_version']);
+    // Local runtime updates contain no metadata for account sessions on other computers.
+    if (!full) for (const known of app.ui.guardian.sessions || [])
+      if (!sessions.some(s=>s.logical_session_id === known.logical_session_id)) sessions.push(known);
+    const issues = safe(payload.issues,['ticket_id','title','device_id','component','revision','status','summary']);
+    app.ui.guardian = {sessions,issues,status:String(payload.status || 'unknown'),
+      extensions:fields(payload.extensions,['revision','status','pending_revision','detail'])};
+    for (const issue of issues) if (issue.ticket_id && !this.reported.has(issue.ticket_id)) {
+      this.reported.add(issue.ticket_id);
+      if (app.data.preferences.notifications) app.host.notify?.(app.t('An extension needs attention.','有扩展需要处理。'));
+    }
+    app.publish();
+  }
+  async action(action,p) {
+    const app = this.app;
+    if (action === 'guardian.notifications') {
+      app.data.preferences.notifications = true;
+      app.host.notify?.(app.t('Sync notifications are on.','同步通知已开启。'));
+      return app.commit();
+    }
+    const changesWorkspace = action !== 'guardian.refresh';
+    if (changesWorkspace) app.idle();
+    const starting = app.runtime();
+    if (changesWorkspace) {
+      app.ui.transition.pending = true;
+      app.publish();
+    }
+    try {
+      const engine = await starting;
+      demand(app.engine === engine,'changed');
+      switch (action) {
+        case 'guardian.refresh': break;
+        case 'guardian.enableSync': await this.enrollWorkspace(engine); break;
+        case 'guardian.takeover': await this.recover(engine,p.logical_session_id); break;
+        case 'guardian.repair': await this.repair(engine,p.ticket_id); break;
+        case 'guardian.enroll': {
+          const peer = app.ui.agrippa.devices.find(d=>d.id === p.device_id && d.id !== app.account.device_id);
+          demand(peer,'changed');
+          if (await app.host.confirmDevice(peer)) await engine.call(action,{device_id:peer.id});
+          break;
+        }
+        case 'guardian.extensions.rescan': {
+          const extensions = app.ui.guardian.extensions || {};
+          const revision = extensions.pending_revision || extensions.revision;
+          demand(/^[0-9a-f]{64}$/.test(revision),'changed');
+          await engine.call(action,{revision,retry_incomplete:true});
+          break;
+        }
+        default: throw fault('invalid');
+      }
+      const status = await engine.call('guardian.status');
+      if (app.engine === engine) this.update(status,true);
+    } finally {
+      if (changesWorkspace) {
+        app.ui.transition.pending = false;
+        app.ui.recoveryPhase = null;
+      }
+      app.publish();
+    }
+  }
+  async enrollWorkspace(engine) {
+    const app = this.app;
+    const row = app.turns.row(app.history.selectedSessionID);
+    demand(!row.logicalSessionID && !row.repairTicketID && !row.textOnly && !app.turns.busy(row.id),'changed');
+    requireGit();
+    if (!row.workspacePath && !await chooseWorkspace(app,row)) return;
+    if (!await app.host.confirmWorkspace(row.workspacePath)) return;
+    app.network.online();
+    await app.turns.open(engine,row,row.messages);
+    const result = await engine.call('agrippa.conversation.sync',{
+      conversation_id:row.id,workspace_id:row.workspaceID || randomUUID(),
+    });
+    demand(result.logical_session_id === row.id && app.engine === engine,'sync');
+    app.turns.bind(row.id,result.session_id);
+    row.syncAccountID = app.account.account_id;
+    row.logicalSessionID = result.logical_session_id;
+    app.commit();
+  }
+  async recover(engine,id) {
+    const app = this.app;
+    const meta = app.ui.guardian.sessions?.find(s => s.logical_session_id === id);
+    const old = app.history.sessions.find(s => s.id === id);
+    demand(meta?.revision && (!old || (old.syncAccountID === app.account.account_id && !old.followUps.items.length)),'changed');
+    app.ui.recoveryPhase = 'checking';
+    app.publish();
+    const preview = await engine.call('agrippa.recovery.preview',{logical_session_id:id,expected_revision:meta.revision});
+    demand(preview.logical_session_id === id && preview.revision === meta.revision && Array.isArray(preview.blockers),'changed');
+    const blockers = preview.blockers.map(reason=>message(app,fault('recovery',reason)));
+    try { requireGit(); } catch (error) { blockers.push(message(app,error)); }
+    const cwd = await app.host.recovery(preview,blockers);
+    if (!cwd || blockers.length) return;
+    demand(!existsSync(cwd) && app.engine === engine,'changed');
+    app.network.online();
+    app.ui.recoveryPhase = 'restoring';
+    app.publish();
+    const result = await engine.call('guardian.takeover',{logical_session_id:id,cwd,expected_revision:preview.revision});
+    demand(app.engine === engine && result.logical_session_id === id && result.session_id,'recovery');
+    const row = old || session(meta.title || app.t('Recovered conversation','已恢复的对话'),id);
+    Object.assign(row,{workspacePath:cwd,workspaceID:meta.workspace_id,logicalSessionID:id,archived:false,
+      syncAccountID:app.account.account_id,canonicalBinding:{},canonicalParentID:result.parent_conversation_id});
+    if (old) select(app.history,id);
+    else app.add(row);
+    app.turns.bind(row.id,result.session_id);
+    app.commit();
+    // Ownership has changed. A display failure must never repeat the takeover.
+    try {
+      const history = await engine.call('session.history',{session_id:result.session_id});
+      if (engine !== app.engine) return;
+      const restored = recoveredTranscript(history.messages);
+      const previous = visible(row);
+      if (!previous.every((item,i)=>item.role === restored[i]?.role && item.text === restored[i]?.text)) {
+        // Never discard a local transcript to reconstruct a different projection.
+        throw fault('history');
+      }
+      row.messages.push(...restored.slice(previous.length));
+      revision(row);
+      app.commit();
+    } catch {
+      app.report('guardian.takeover',fault('history'));
+    }
+  }
+  async repair(engine,ticket) {
+    const app = this.app;
+    const issue = app.ui.guardian.issues?.find(i=>i.ticket_id === ticket);
+    demand(issue && !['closed','resolved'].includes(issue.status),'changed');
+    const result = await engine.call('guardian.repair',{ticket_id:ticket});
+    demand(result.logical_session_id && result.session_id && app.engine === engine,'sync');
+    const old = app.history.sessions.find(r=>r.repairTicketID === ticket);
+    if (old) {
+      demand(old.id === result.logical_session_id,'changed');
+      old.archived = false;
+      select(app.history,old.id);
+    } else app.add({...session(result.title,result.logical_session_id),repairTicketID:ticket,syncAccountID:app.account.account_id});
+    app.turns.bind(result.logical_session_id,result.session_id);
+    app.commit();
+  }
+}
+module.exports = {WorkspaceSync,recoveredTranscript};

@@ -57,7 +57,8 @@ def finish(service, logical):
             raise ValueError('committed snapshot identity differs from pending publication')
     else:
         raise ValueError('new remote revision conflicts with pending publication')
-    updated = {**record, 'revision': encoded['revision'], 'workspace': pending['workspace'],
+    updated = {**record, 'key_id': encoded['manifest']['key_id'],
+               'revision': encoded['revision'], 'workspace': pending['workspace'],
                'state_digest': pending['state_digest']}
     updated.pop('pending_publication')
     service._replace_record(logical, updated)

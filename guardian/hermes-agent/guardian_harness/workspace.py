@@ -12,12 +12,13 @@ import threading
 import time
 import unicodedata
 
+from guardian_harness import native_files as native
 from guardian_harness.blocks import CHUNK_SIZE, BlockStore, canonical, private_dir
 
 MAX_FILES = 10000
 MAX_BYTES = 64 * 1024 * 1024
 EXCLUDED_DIRS = {'.git', '.agrippa', '.guardian', '.hermes', '.ssh', '.aws', '.gnupg', '.venv', 'venv',
-                 'node_modules', '__pycache__', 'target', '.DS_Store'}
+                 'node_modules', '__pycache__', 'target', '.ds_store'}
 EXCLUDED_NAMES = {'credentials.json', 'auth.json', 'auths.json', 'id_rsa', 'id_ed25519',
                   'cookies.sqlite', 'cookies.txt', '.npmrc', '.pypirc', '.netrc', '.gitconfig'}
 SECRET_MARKERS = (b'-----BEGIN PRIVATE KEY-----', b'-----BEGIN RSA PRIVATE KEY-----',
@@ -30,22 +31,22 @@ def safe_relative(name: str) -> str:
     p = PurePosixPath(name)
     if p.is_absolute() or any(part in {'', '.', '..'} for part in name.split('/')):
         raise ValueError('unsafe workspace path')
-    if any(ord(c) < 32 for c in name) or any(part.endswith((' ', '.')) for part in p.parts):
+    if any(ord(c) < 32 for c in name) or any(not native.portable_name(part) for part in p.parts):
         raise ValueError('nonportable workspace path')
     return name
 
 
 def excluded(name: str) -> bool:
+    name = name.casefold()
     return (name in EXCLUDED_DIRS or name in EXCLUDED_NAMES or name == '.env'
-            or name.startswith('.env.') or name.casefold() == 'credentialvault'
-            or name.casefold().startswith(('credentials.v1.enc', '.credentials.v1.enc', '.vault-'))
+            or name.startswith('.env.') or native.private_storage_name(name)
             or name.endswith(('.pem', '.key', '.p12', '.pfx', '.keychain-db')))
 
 
 class Workspace:
     def __init__(self, root: Path, git_dir: Path, blocks: BlockStore):
         self.root = Path(root).absolute()
-        if self.root.is_symlink() or not self.root.is_dir():
+        if native.linked(self.root) or not self.root.is_dir():
             raise ValueError('workspace must be an approved real directory')
         self.git_dir = private_dir(git_dir)
         self.blocks = blocks
@@ -82,7 +83,7 @@ class Workspace:
                 if excluded(name):
                     omitted.append(relative + '/')
                     continue
-                if (Path(parent) / name).is_symlink():
+                if native.linked(Path(parent) / name):
                     raise ValueError('workspace symlink requires explicit portable mapping')
                 safe_relative(relative)
                 selected_dirs.append(name)
@@ -99,7 +100,7 @@ class Workspace:
                     raise ValueError('workspace has platform-dependent path collision')
                 identities[folded] = relative
                 path = Path(parent) / name
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                fd = native.open_regular(path)
                 try:
                     before = os.fstat(fd)
                     if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
@@ -128,6 +129,27 @@ class Workspace:
                                                             for p, row in files.items()},
                                          'directories': directories, 'excluded': omitted})).hexdigest()
 
+    def _tree(self, entries, *, missing_blobs=False):
+        index_path = self.git_dir / 'capture-index'
+        if index_path.exists():
+            index_path.unlink()
+        self.env['GIT_INDEX_FILE'] = str(index_path)
+        self._git('read-tree', '--empty')
+        if entries:
+            self._git('update-index', '-z', '--index-info', data=b''.join(entries))
+        options = ['--missing-ok'] if missing_blobs else []
+        return self._git('write-tree', *options).strip().decode()
+
+    def _legacy_tree(self):
+        """Verify v1 in a disposable index. Hash plaintext without writing blob objects."""
+        entries = []
+        files, _, _ = self.inventory()
+        for name, item in sorted(files.items()):
+            blob = self._git('hash-object', '--stdin', data=item['data']).strip().decode()
+            mode = '100755' if item['mode'] == 0o755 else '100644'
+            entries.append(f'{mode} {blob}\t{name}'.encode() + b'\0')
+        return self._tree(entries, missing_blobs=True)
+
     def capture(self, previous: dict | None = None) -> dict:
         with self._lock:
             files, directories, omitted = self.inventory()
@@ -135,30 +157,24 @@ class Workspace:
             for name, item in sorted(files.items()):
                 chunks = self.blocks.pack(item['data'], MAX_BYTES)
                 ids.update(chunks)
-                blob = self._git('hash-object', '-w', '--stdin', data=item['data']).strip().decode()
+                pointer = canonical({'version': 2, 'chunks': chunks})
+                blob = self._git('hash-object', '-w', '--stdin', data=pointer).strip().decode()
                 mode = '100755' if item['mode'] == 0o755 else '100644'
-                entries.append(f'{mode} {blob}\t{name}'.encode() + b'\0')
+                entries.append(f'{mode} {blob}\t{self.blocks.git_path(name)}'.encode() + b'\0')
                 rows[name] = {k: v for k, v in item.items() if k != 'data'} | {'chunks': chunks}
-            # A private index is never based on .git/index; plumbing bypasses content filters.
-            index_path = self.git_dir / 'capture-index'
-            if index_path.exists():
-                index_path.unlink()
-            self.env['GIT_INDEX_FILE'] = str(index_path)
-            self._git('read-tree', '--empty')
-            if entries:
-                self._git('update-index', '-z', '--index-info', data=b''.join(entries))
-            tree = self._git('write-tree').strip().decode()
+            tree = self._tree(entries)
             # Cross-file capture races require another complete inventory; no false clean revisions.
             expected = hashlib.sha256(canonical({'files': {p: {k: v for k, v in row.items() if k != 'data'}
                                                                          for p, row in files.items()},
                                                 'directories': directories, 'excluded': omitted})).hexdigest()
             if self.fingerprint() != expected:
                 raise ValueError('workspace changed across checkpoint barrier')
-            if previous and (previous.get('tree'), previous.get('files'), previous.get('directories'),
-                             previous.get('excluded')) == (tree, rows, directories, omitted):
+            previous_v2 = previous and previous.get('version') == 2
+            if previous_v2 and (previous.get('tree'), previous.get('files'), previous.get('directories'),
+                                previous.get('excluded')) == (tree, rows, directories, omitted):
                 return previous
             parents = []
-            if previous and previous.get('commit'):
+            if previous_v2 and previous.get('commit'):
                 exists = subprocess.run(['git', '--git-dir=' + str(self.git_dir), 'cat-file', '-e',
                                          previous['commit'] + '^{commit}'], env=self.env,
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
@@ -166,14 +182,15 @@ class Workspace:
                     parents = ['-p', previous['commit']]
             commit = self._git('commit-tree', tree, *parents, data=b'Agrippa private checkpoint\n').strip().decode()
             self._git('update-ref', 'refs/guardian/checkpoint', commit)
-            return {'version': 1, 'tree': tree, 'commit': commit, 'files': rows,
+            return {'version': 2, 'tree': tree, 'commit': commit, 'files': rows,
                     'directories': directories, 'excluded': omitted, 'blocks': sorted(ids),
                     'deleted': sorted(set((previous or {}).get('files', {})) - set(rows))}
 
     @staticmethod
     def validate_manifest(descriptor: dict) -> int:
         """Shared by preview and restore. Never create paths or run Git here."""
-        if descriptor.get('version') != 1 or not isinstance(descriptor.get('files'), dict):
+        if (type(descriptor.get('version')) is not int or descriptor['version'] not in (1, 2)
+                or not isinstance(descriptor.get('files'), dict)):
             raise ValueError('unsupported workspace snapshot')
         paths = list(descriptor['files']) + list(descriptor.get('directories', []))
         folded = set()
@@ -205,9 +222,9 @@ class Workspace:
     def restore(descriptor: dict, destination: Path, git_dir: Path, blocks: BlockStore) -> None:
         Workspace.validate_manifest(descriptor)
         destination = Path(destination).absolute()
-        if destination.exists() or destination.is_symlink():
+        if destination.exists() or native.linked(destination):
             raise FileExistsError('restore destination already exists; choose a new directory')
-        if not destination.parent.is_dir() or destination.parent.is_symlink():
+        if not destination.parent.is_dir() or native.linked(destination.parent):
             raise ValueError('restore parent must be a local approved directory')
         staging = Path(tempfile.mkdtemp(prefix='.guardian-restore-', dir=destination.parent))
         try:
@@ -220,8 +237,12 @@ class Workspace:
                 with target.open('xb') as output:
                     output.write(data)
                 target.chmod(row['mode'])
-            rebuilt = Workspace(staging, git_dir, blocks).capture()
-            if rebuilt['tree'] != descriptor['tree']:
+            if descriptor['version'] == 1:
+                with tempfile.TemporaryDirectory(dir=private_dir(git_dir)) as temporary:
+                    tree = Workspace(staging, Path(temporary), blocks)._legacy_tree()
+            else:
+                tree = Workspace(staging, git_dir, blocks).capture()['tree']
+            if tree != descriptor['tree']:
                 raise ValueError('restored private Git tree differs')
             os.rename(staging, destination)
         finally:

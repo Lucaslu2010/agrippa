@@ -6,9 +6,9 @@ const {mkdirSync} = require('node:fs');
 const {join, resolve} = require('node:path');
 const {pathToFileURL} = require('node:url');
 const {chromium} = require('../hermes-agent/node_modules/playwright-core');
-const output = 'build/agrippa-v2/qa/desktop';
+const output = 'build/agrippa-v3/qa/desktop';
 mkdirSync(output, {recursive:true});
-const input = pathToFileURL(resolve('native/macos/tests/ui/index.html')).href;
+const input = pathToFileURL(resolve('native/desktop/tests/ui/index.html')).href;
 
 async function exercise(browser, width, height) {
   const page = await browser.newPage({viewport:{width,height},locale:'zh-CN',reducedMotion:'reduce'});

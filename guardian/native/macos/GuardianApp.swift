@@ -464,27 +464,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             let text = string(payload, "text").trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty { remember(text) }
         case "memory.delete":
-            store.memories.removeAll { $0.id == string(payload, "id") }
+            store.memories.removeAll { $0.id == string(payload, "id") && ($0.owner ?? "local") == runtimeOwner }
         case "memory.update":
             let text = string(payload, "text").trimmingCharacters(in: .whitespacesAndNewlines)
-            if let index = store.memories.firstIndex(where: { $0.id == string(payload, "id") }), !text.isEmpty {
+            if let index = store.memories.firstIndex(where: { $0.id == string(payload, "id") && ($0.owner ?? "local") == runtimeOwner }), !text.isEmpty {
+                store.memories[index].owner = runtimeOwner
                 store.memories[index].text = String(text.prefix(2_000))
                 store.memories[index].createdAt = ISO8601DateFormatter().string(from: Date())
             }
         case "skill.save":
             saveSkill(payload)
         case "skill.toggle":
-            if let index = store.skills.firstIndex(where: { $0.id == string(payload, "id") }) { store.skills[index].enabled.toggle() }
-        case "skill.delete":
-            store.skills.removeAll { $0.id == string(payload, "id") }
-        case "capability.toggle":
-            switch string(payload, "name") {
-            case "files": store.capabilities.files.toggle()
-            case "terminal": store.capabilities.terminal.toggle()
-            case "memory": store.capabilities.memory.toggle()
-            case "skills": store.capabilities.skills.toggle()
-            default: break
+            if let index = store.skills.firstIndex(where: { $0.id == string(payload, "id") && ($0.owner ?? "local") == runtimeOwner }) {
+                store.skills[index].enabled.toggle()
+                if store.skills[index].enabled { store.skills[index].owner = runtimeOwner }
             }
+        case "skill.delete":
+            store.skills.removeAll { $0.id == string(payload, "id") && ($0.owner ?? "local") == runtimeOwner }
+        case "capability.toggle":
+            editRoutes(action, payload); return
         case "task.start":
             startSideTask(string(payload, "title"), sessionID: string(payload, "sessionID")); return
         case "task.select":
@@ -1205,11 +1203,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private func remember(_ text: String) {
         let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else { return }
-        if let index = store.memories.firstIndex(where: { $0.text.caseInsensitiveCompare(normalized) == .orderedSame }) {
+        if let index = store.memories.firstIndex(where: { ($0.owner ?? "local") == runtimeOwner && $0.text.caseInsensitiveCompare(normalized) == .orderedSame }) {
+            store.memories[index].owner = runtimeOwner
             store.memories[index].createdAt = ISO8601DateFormatter().string(from: Date())
         } else {
-            store.memories.insert(AgentMemory(id: shortID(), text: String(normalized.prefix(2_000)), createdAt: ISO8601DateFormatter().string(from: Date())), at: 0)
-            if store.memories.count > 200 { store.memories.removeLast(store.memories.count - 200) }
+            store.memories.insert(AgentMemory(owner: runtimeOwner, id: shortID(), text: String(normalized.prefix(2_000)), createdAt: ISO8601DateFormatter().string(from: Date())), at: 0)
+            if store.memories.filter({ $0.owner == runtimeOwner }).count > 200,
+               let last = store.memories.lastIndex(where: { $0.owner == runtimeOwner }) { store.memories.remove(at: last) }
         }
     }
 
@@ -1218,10 +1218,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let content = string(payload, "content").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, !content.isEmpty else { return }
         let now = ISO8601DateFormatter().string(from: Date())
-        if let id = payload["id"] as? String, let index = store.skills.firstIndex(where: { $0.id == id }) {
+        if let id = payload["id"] as? String {
+            guard let index = store.skills.firstIndex(where: { $0.id == id && ($0.owner ?? "local") == runtimeOwner }) else { return }
+            store.skills[index].owner = runtimeOwner
             store.skills[index].name = String(name.prefix(80)); store.skills[index].content = String(content.prefix(20_000)); store.skills[index].updatedAt = now
         } else {
-            store.skills.insert(AgentSkill(id: shortID(), name: String(name.prefix(80)), content: String(content.prefix(20_000)), enabled: true, usageCount: 0, updatedAt: now), at: 0)
+            store.skills.insert(AgentSkill(owner: runtimeOwner, id: shortID(), name: String(name.prefix(80)), content: String(content.prefix(20_000)), enabled: true, usageCount: 0, updatedAt: now), at: 0)
         }
     }
 
@@ -1441,6 +1443,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                         }
                         candidate.preferences.singleModel = first
                     }
+                }
+            } else if action == "capability.toggle" {
+                switch self.string(payload, "name") {
+                case "files": candidate.capabilities.files.toggle()
+                case "terminal": candidate.capabilities.terminal.toggle()
+                case "memory": candidate.capabilities.memory.toggle()
+                case "skills": candidate.capabilities.skills.toggle()
+                default: return
                 }
             } else if action == "preference.update" {
                 self.updatePreferences(payload, in: &candidate.preferences)
@@ -2052,6 +2062,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
     }
 
+    private func loadRecoveredTranscript(id: String, runtime: String, account: String, revision: String) {
+        guardianRequest("session.history", params: ["session_id": runtime]) { [weak self] result in
+            guard let self, self.guardianAccount == account,
+                  let i = self.store.sessions.firstIndex(where: { $0.id == id && $0.syncAccountID == account }),
+                  self.store.sessions[i].transcriptRevision == revision else { return }
+            let existing = self.store.sessions[i]
+            let prefix = (existing.fork?.inheritedMessages ?? []) + existing.messages
+            let restored = (result["messages"] as? [[String: Any]])?.compactMap { item -> ChatMessage? in
+                guard let role = item["role"] as? String, ["user", "assistant"].contains(role),
+                      let text = item["text"] as? String,
+                      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                return ChatMessage(role: role, text: text)
+            }
+            guard let restored, restored.count >= prefix.count,
+                  zip(prefix, restored).allSatisfy({ $0.role == $1.role && $0.text == $1.text }) else {
+                self.reportActionError(action: "guardian.takeover", message: self.localized(
+                    "Project restored. Some earlier messages could not be displayed. You can continue the conversation.",
+                    "项目已恢复，部分历史消息暂时无法显示。可以继续对话。"))
+                return
+            }
+            guard restored.count > prefix.count else { return }
+            var candidate = self.store
+            candidate.sessions[i].messages.append(contentsOf: restored.dropFirst(prefix.count))
+            guard self.persistStore(candidate) else { self.storeLoadingFailed = true; return }
+            self.store = candidate
+            self.pushState()
+        }
+    }
+
     private func recoveryAdvice(_ reason: String?) -> String {
         switch reason {
         case "destination":
@@ -2061,7 +2100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         case "no_snapshot":
             return localized("No snapshot is saved yet. Finish syncing on the source device.", "还没有已提交的快照。请先在原设备上完成同步。")
         case "enrollment":
-            return localized("Approve this device on a Mac that has access to this workspace.", "请在已能访问该工作区的 Mac 上授权此设备。")
+            return localized("Approve this device on a computer that has access to this workspace.", "请在已能访问该工作区的电脑上授权此设备。")
         case "incompatible", "runtime_build":
             return localized("This snapshot requires a compatible Agrippa runtime. Use the same build as the source device.",
                              "此快照需要匹配的 Agrippa 运行环境。请使用与原设备一致的构建版本。")
@@ -2198,6 +2237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             self.store = candidate
             self.hermesGateway.bind(localID: id, runtimeID: runtime)
             self.showSession(id); self.saveStore(); self.pushState(); self.refreshGuardian(start: false)
+            self.loadRecoveredTranscript(id: id, runtime: runtime, account: account, revision: session.transcriptRevision)
         }
     }
 
@@ -2437,6 +2477,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private func visibleStore() -> DesktopStore {
         var visible = store
         visible.sessions = store.sessions.filter { mayUseRuntime($0) }
+        visible.memories = store.memories.filter { ($0.owner ?? "local") == runtimeOwner }
+        visible.skills = store.skills.filter { ($0.owner ?? "local") == runtimeOwner }
         visible.hatchReceipts = store.hatchReceipts.filter { $0.owner == runtimeOwner }
         visible.conversationIntents = store.conversationIntents.filter { $0.owner == runtimeOwner }
         let visibleIDs = Set(visible.sessions.map(\.id))

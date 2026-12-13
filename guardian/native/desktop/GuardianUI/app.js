@@ -117,12 +117,12 @@ function sidebar() {
     group(tr("Side tasks"), tasks.map(item => taskRow(item, parents.get(item.sessionID)))) +
     messageMatches(parents, query) + group(tr("Archived"), archived.map(sessionRow));
   return `<aside class="sidebar" aria-label="${tr("Conversations")}"><div class="brand"><strong>Agrippa</strong>${uiButton(tr("Close"), 'toggleSidebar', [], 'secondary mobile-only')}</div>
-    ${button(icon('compose') + tr('New conversation') + '<kbd>⌘N</kbd>', 'session.new', {}, { className: 'new', reason: transitionPending() ? tr("Wait for the mode change.") : '' })}
+    ${button(icon('compose') + tr('New chat') + (window.agrippaDesktop ? '<kbd>Ctrl+N</kbd>' : '<kbd>⌘N</kbd>'), 'session.new', {}, { className: 'new', reason: transitionPending() ? tr("Wait for the mode change.") : '' })}
     <label class="search-label" for="session-search">${icon('search')}<span class="sr-only">${tr("Search conversations and side tasks")}</span><input class="search" id="session-search" type="search" data-draft="session-search" placeholder="${tr("Search chats and tasks")}" value="${esc(sessionSearch)}"></label>
     <div class="session-list" data-scroll-key="sidebar">${groups || `<p class="sidebar-empty">${query ? tr("No results") : tr("No conversations yet")}</p>`}</div>
     <footer class="sidebar-footer">
       ${uiButton(icon('settings') + tr('Settings'), 'openView', ['settings', 'connection'], 'navbtn', view === 'settings' ? 'aria-current="page"' : '')}
-      <button type="button" class="connection-summary" ${tip(tr("Connection settings"))} ${callAttrs('openView', ['settings', 'connection'])}>${icon('device')}${isConnectedMode() ? tr("Connected") : tr("Local only")}<span>${transitionPending() ? tr("Switching…") : isConnectedMode() ? connectionStatus().label : tr("This Mac")}</span></button>
+      <button type="button" class="connection-summary" ${tip(tr("Connection settings"))} ${callAttrs('openView', ['settings', 'connection'])}>${icon('device')}${isConnectedMode() ? tr("Connected") : tr("Local only")}<span>${transitionPending() ? tr("Switching…") : isConnectedMode() ? connectionStatus().label : tr("This computer")}</span></button>
     </footer>
   </aside>`;
 }
@@ -140,7 +140,7 @@ function sessionSyncSummary(session) {
   const canSync = !session.logicalSessionID && !session.repairTicketID;
   const detail = session.repairTicketID ? tr("Changes are isolated from the active extension.") : session.logicalSessionID ?
     `${tr("Last committed revision:")} ${esc(metadata?.revision ?? tr("not reported"))} · ${tr("Pending edits and live processes may not transfer.")}` :
-    tr("This conversation stays on this Mac until you enable sync.");
+    tr("This conversation stays on this computer until you enable sync.");
   return `<details class="session-sync" data-detail-key="sync:${esc(session.id)}"><summary>${sessionBadge(session)} ${icon('down')}</summary>
     <div class="sync-panel"><h3>${tr("Conversation sync")}</h3><p>${detail}</p>
     ${session.workspacePath ? `<p class="caption">${esc(session.workspacePath)}</p>` : ''}
@@ -224,10 +224,16 @@ function editQueued(itemID) {
   if (session.followUps.after && !send('queue.pause',{sessionID: session.id, itemID})) return;
   openEditor('queue',tr("Edit queued message"),{title:item.text, sessionID:session.id},itemID);
 }
+function modelSignInReason() {
+  const provider = connection.missingCredential && state.providers.find(item=>item.id === connection.missingCredential);
+  if (!provider) return '';
+  return provider.title + ' · ' + (provider.kind === 'subscription' ? tr("Sign in again to send messages.") : tr("Re-enter your API key to send messages."));
+}
 function mainSendBlockReason(session = active()) {
   return executionBlockReason() ||
     (!session ? tr("Start a conversation first.") : '') ||
     (!currentModel() ? tr("Choose an available model before sending.") : '') ||
+    modelSignInReason() ||
     (pendingMainSend ? tr("Sending…") : '') ||
     (session?.fork && !session.canonicalBinding ? tr("This legacy hatch contains display provenance only; execution is unavailable.") : '') ||
     (queuePredecessor(session)
@@ -253,6 +259,7 @@ function composerNotice(session, blocked, reason) {
   const side = state.sideTasks.find(item => item.sessionID === session?.id && ['running', 'intervened', 'ending', 'summarizing'].includes(item.state));
   if (approvals || pending) return `<div class="composer-block">${uiButton(approvals ? tr("Review pending command") : tr("View turn controls"), 'showTurn')}</div>`;
   if (side) return `<div class="composer-block">${button(tr("View running side task"), 'task.select', { id: side.id })}</div>`;
+  if (!blocked && reason === modelSignInReason()) return `<div class="composer-block" role="status"><span>${esc(reason)}</span>${uiButton(tr("Manage providers"), 'openView', ['settings', 'providers'])}</div>`;
   if (!session?.messages?.length && (blocked || !currentModel() || !session)) return '';
   return `<div class="composer-block" role="status"><span>${esc(reason)}</span>${blocked ? uiButton(tr("Connection settings"), 'openView', ['settings', 'connection']) : !currentModel() ? modelSetup() : ''}</div>`;
 }
@@ -267,7 +274,7 @@ function chat() {
   const open = list(state.openSessionIDs).map(id => state.sessions.find(item => item.id === id && !item.archived)).filter(Boolean);
   if (session && !open.includes(session)) open.push(session);
   const tabs = open.map(item => `<div class="tab ${item === session ? 'active' : ''}"><button type="button" class="tab-label" title="${esc(conversationTitle(item))}" ${actionAttrs('session.select', { id: item.id })} ${item === session ? 'aria-current="page"' : ''}>${esc(conversationTitle(item))}</button>${button('×', 'session.closeTab', { id: item.id }, { className: 'tab-close', label: `${tr("Close tab")} · ${item.title || tr("Conversation")}` })}</div>`).join('');
-  const taskBlock = blocked || (!session || session.fork ? tr("Use Continue on a completed reply to start a new branch.") : '');
+  const taskBlock = blocked || modelSignInReason() || (!session || session.fork ? tr("Use Continue on a completed reply to start a new branch.") : '');
   const starting = pendingTaskStart?.sessionID === session?.id && !!pendingTaskStart;
   const draft = sideTaskDraftOpen ? `<div class="side-task-draft"><label for="side-task-title">${tr("New side task")}</label><input id="side-task-title" data-draft="task-title:${esc(session?.id)}" placeholder="${tr("What should this task investigate?")}"><div class="row-actions"><span class="caption">${tr("Only the summary returns to this chat when you merge.")}</span>${uiButton(tr("Cancel"), 'cancelTaskDraft')}${uiButton(starting ? tr("Sending…") : tr("Start task"), 'createSideTask', [], 'primary', taskBlock || starting ? 'disabled' : '')}</div></div>` : '';
   const approvals = list(state.pendingApprovals).filter(item => item.gatewaySessionID === session?.id).map(safetyApprovalCard).join('');
@@ -294,7 +301,7 @@ function chat() {
               ${uiButton((queueing ? tr("Queue") : tr("Send")) + icon('up'), 'sendMain', [], 'primary send', sendBlocked ? `disabled title="${esc(sendBlocked)}"` : '')}
             </div>
           </div>
-          <div class="composer-meta"><span>${queueing ? session.followUps && !session.followUps.after ? tr("Enter to queue · Paused until you resume") : tr("Enter to queue · Sends after a successful reply") : tr("Enter to send · Shift+Enter for a new line")}</span></div>
+          <div class="composer-meta"><span>${queueing ? session.followUps?.items?.length && !session.followUps.after ? tr("Enter to queue · Paused until you resume") : tr("Enter to queue · Sends after a successful reply") : tr("Enter to send · Shift+Enter for a new line")}</span></div>
         </div>
       </section>${side ? sidePane(side) : ''}
     </div>
@@ -306,7 +313,7 @@ function sidePane(item) {
   const blocked = executionBlockReason();
   const waiting = pendingSideSend?.id === item.id;
   const needsModel = item.state === 'needs model' && !currentModel();
-  const reason = blocked || (waiting ? tr("Sending…") : needsModel ? tr("Choose an available model before sending.") : '') || (locked ? tr("Wait for this task to finish before sending another message.") : '');
+  const reason = blocked || modelSignInReason() || (waiting ? tr("Sending…") : needsModel ? tr("Choose an available model before sending.") : '') || (locked ? tr("Wait for this task to finish before sending another message.") : '');
   const label = { ending: tr("Finishing reply…"), summarizing: tr("Summarizing…"), merged: tr("Merged") }[item.state] || tr("End & merge");
   const visible = list(item.transcript).filter(message => message.role !== 'system');
   return `<aside class="side" aria-label="${tr("Side task")}"><header class="sidehead"><div><strong>${tr("Side task")}</strong><span class="badge">${esc(tr(item.state))}</span></div>${button(tr("Back to conversation"), 'task.closePane', {}, { label: tr("Hide side task") })}</header>
@@ -331,7 +338,7 @@ function messages(items, owner) {
   return markup + (owner ? runtimeStatusMarkup(owner) : '');
 }
 function processLabel(phase) {
-  return { thinking: tr("Thinking"), writing: tr("Writing response"), running: tr("Running command"), reading: tr("Reading files"), searching: tr("Searching files"), writing_file: tr("Writing files"), tool: tr("Using tool"), waiting: tr("Waiting for approval"), ready: tr("Response complete"), error: tr("Stopped") }[phase] || phase;
+  return { starting: tr("Starting the local engine"), thinking: tr("Thinking"), writing: tr("Writing response"), running: tr("Running command"), reading: tr("Reading files"), searching: tr("Searching files"), writing_file: tr("Writing files"), tool: tr("Using tool"), waiting: tr("Waiting for approval"), ready: tr("Response complete"), error: tr("Stopped") }[phase] || phase;
 }
 function processElapsed(iso) {
   const date = new Date(iso).getTime();
@@ -345,7 +352,7 @@ function runtimeStatusMarkup(id) {
   const phase = String(status.phase || 'thinking');
   const steps = list(status.steps).length ? status.steps : [{ phase, detail: status.detail, active: status.active }];
   const rows = steps.map(step => `<div class="trace-step ${step.active ? 'active' : ''}"><strong>${esc(processLabel(step.phase || 'tool'))}</strong>${step.detail ? `<span class="trace-detail">${esc(tr(step.detail))}</span>` : ''}</div>`).join('');
-  return `<details class="process-trace ${['error', 'waiting'].includes(phase) ? phase : ''}" data-detail-key="trace:${esc(id)}" ${status.active ? 'open' : ''}><summary>${esc(processLabel(phase))}${status.active ? ` <span class="process-elapsed" data-started="${esc(status.startedAt || status.updatedAt || '')}">${processElapsed(status.startedAt || status.updatedAt)}</span>` : ''}</summary><div class="trace-steps">${rows}</div></details>`;
+  return `<details class="process-trace ${['error', 'waiting'].includes(phase) ? phase : ''}" data-detail-key="trace:${esc(id)}:${status.active ? 'progress' : 'result'}" ${status.active ? 'open' : ''}><summary>${esc(processLabel(phase))}${status.active ? ` <span class="process-elapsed" data-started="${esc(status.startedAt || status.updatedAt || '')}">${processElapsed(status.startedAt || status.updatedAt)}</span>` : ''}</summary><div class="trace-steps">${rows}</div></details>`;
 }
 function safetyApprovalCard(approval) {
   return `<section tabindex="-1" class="command-approval ${approval.reviewerFailure ? 'review-failed' : ''}"><div class="section-heading"><strong>${approval.reviewerFailure ? tr("Review failed — approval required") : tr("Command approval required")}</strong></div><pre>${esc(approval.command)}</pre><p>${esc(approval.reason)}</p>${approval.reviewerFailure ? `<p><strong>${tr("Reviewer unavailable:")}</strong> ${esc(approval.reviewerFailure)}</p>` : ''}<details data-detail-key="approval:${esc(approval.id)}"><summary>${tr("Why does Agrippa want this?")}</summary><p>${esc(approval.context || tr("No additional context."))}</p></details><div class="row-actions">${button(tr("Reject"), 'command.reject', { id: approval.id })}${button(tr("Approve command"), 'command.approve', { id: approval.id }, { className: 'primary' })}</div></section>`;
@@ -933,3 +940,11 @@ window.matchMedia?.('(prefers-reduced-motion: reduce)').addEventListener?.('chan
 setInterval(() => document.querySelectorAll('.process-elapsed').forEach(node => { node.textContent = processElapsed(node.dataset.started); }), 1000);
 applyAppearance();
 render();
+
+window.agrippaDesktop?.subscribe(window.guardian.receive, window.guardian.actionError, action => {
+  if (pendingOperation?.action === action) {
+    pendingOperation = null;
+    clearTimeout(pendingTimer);
+    render();
+  }
+});

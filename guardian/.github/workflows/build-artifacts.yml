@@ -1,15 +1,23 @@
-name: Build Guardian artifacts
+name: Build Agrippa artifacts
 
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: "Choose clients (cli builds only the Windows and Linux terminal packages)"
+        type: choice
+        required: true
+        default: all
+        options: [all, windows, linux, cli, macos, ios]
   push:
     tags: ["v*.*.*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   windows-relay:
+    if: github.event_name == 'push' || inputs.target == 'all'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,34 +45,236 @@ jobs:
             build/guardian-server-windows.zip
             build/guardian-server-windows.zip.sha256
 
+  windows-client:
+    if: github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'windows' || inputs.target == 'cli'
+    runs-on: windows-latest
+    env:
+      CLIENT_TARGET: ${{ inputs.target }}
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        if: inputs.target != 'cli'
+        with:
+          node-version: "24"
+      - name: Install the shared desktop dependencies
+        if: inputs.target != 'cli'
+        run: npm ci --prefix native/desktop --ignore-scripts
+      - name: Test the shared Windows host
+        if: inputs.target != 'cli'
+        run: npm test --prefix native/desktop
+      - name: Build Windows clients
+        shell: pwsh
+        run: |
+          $target = 'x86_64-pc-windows-msvc'
+          $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build --remap-path-prefix=$env:GITHUB_WORKSPACE=/src"
+          cargo test --locked --release --target $target -p agrippa-device --bin agrippa-device
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release --target $target -p agrippa-device
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $exe = "target/$target/release/agrippa-device.exe"
+          & $exe --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $options = @()
+          if ($env:CLIENT_TARGET -eq 'cli') { $options = @('--kind', 'cli') }
+          python -B scripts/package-agrippa-release.py --out build/client --platform windows --binary $exe --triple $target @options
+      - name: Exercise the packaged Windows runtime, UI and both CLI copies
+        if: inputs.target != 'cli'
+        run: python -B scripts/test-native-desktop.py --archives build/client
+      - name: Keep rendered Windows checks separate from downloads
+        if: always() && inputs.target != 'cli'
+        uses: actions/upload-artifact@v4
+        with:
+          name: agrippa-ui-windows
+          path: build/desktop-qa/*.png
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Check the standalone Windows CLI
+        if: inputs.target == 'cli'
+        run: python -B scripts/test-native-desktop.py --archives build/client --cli-only
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agrippa-client-windows
+          path: build/client/
+          if-no-files-found: error
+          compression-level: 0
+
+  linux-client:
+    if: github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'linux' || inputs.target == 'cli'
+    runs-on: ubuntu-22.04
+    env:
+      CLIENT_TARGET: ${{ inputs.target }}
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        if: inputs.target != 'cli'
+        with:
+          node-version: "24"
+      - name: Install and test the shared Linux desktop host
+        if: inputs.target != 'cli'
+        run: |
+          npm ci --prefix native/desktop --ignore-scripts
+          npm test --prefix native/desktop
+      - name: Build Linux clients and test the account service
+        run: |
+          dependencies=(musl-tools)
+          options=()
+          if [[ "$CLIENT_TARGET" == cli ]]; then
+            options=(--kind cli)
+          else
+            dependencies+=(xvfb xauth libgtk-3-0 libnss3 libasound2 fonts-noto-cjk fonts-noto-color-emoji)
+          fi
+          sudo apt-get update
+          sudo apt-get install -y "${dependencies[@]}"
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/build"
+          export CFLAGS_x86_64_unknown_linux_musl="-ffile-prefix-map=$HOME=/build"
+          target=x86_64-unknown-linux-musl
+          cargo test --locked --release --target "$target" -p agrippa-central -p agrippa-protocol -p agrippa-device
+          # Rebuild with the release dependency features after integration tests.
+          cargo build --locked --release --target "$target" -p agrippa-device -p agrippa-central
+          "target/$target/release/agrippa-device" --version
+          python3 -B scripts/package-agrippa-release.py --out build/client --platform linux "${options[@]}"
+      - name: Exercise both archives, the desktop UI and a two-machine recovery
+        if: inputs.target != 'cli'
+        run: |
+          xvfb-run -a -s "-screen 0 1366x910x24" python3 -B scripts/test-native-desktop.py \
+            --archives build/client --central target/x86_64-unknown-linux-musl/release/agrippa-central
+      - name: Keep rendered Linux checks separate from downloads
+        if: always() && inputs.target != 'cli'
+        uses: actions/upload-artifact@v4
+        with:
+          name: agrippa-ui-linux
+          path: build/desktop-qa/*.png
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Check the standalone Linux CLI
+        if: inputs.target == 'cli'
+        run: python3 -B scripts/test-native-desktop.py --archives build/client --cli-only
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agrippa-client-linux
+          path: build/client/
+          if-no-files-found: error
+          compression-level: 0
+      - name: Retain the server separately from public clients
+        if: inputs.target != 'cli'
+        uses: actions/upload-artifact@v4
+        with:
+          name: agrippa-central-linux
+          path: target/x86_64-unknown-linux-musl/release/agrippa-central
+          if-no-files-found: error
+
   macos-desktop:
-    runs-on: macos-14
+    if: github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'macos'
+    runs-on: macos-latest
+    env:
+      AGRIPPA_BUILD_VENV: ${{ github.workspace }}/build/agrippa-python
+      AGRIPPA_FRAMEWORK_PYTHON: python3
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
-      - name: Build desktop app
-        run: ./scripts/build-macos-app.sh
-      - name: Verify desktop app
-        run: ./scripts/verify-macos-app.sh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13.3"
+          architecture: arm64
+      - name: Prepare the Python framework and agent runtime
+        run: |
+          test "$(uname -m)" = arm64
+          python3 -c 'from pathlib import Path; import sys; assert (Path(sys.base_prefix) / "Python").is_file()'
+          ./scripts/setup-macos-runtime.sh
+      - name: Build and verify the Apple silicon preview
+        run: |
+          ./scripts/build-macos-app.sh
+          python3 -I scripts/check-agrippa-recovery.py build/Agrippa-macos-aarch64.zip
+          python3 -B scripts/package-agrippa-release.py --out build/client --platform macos --mac build/Agrippa-macos-aarch64.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: guardian-macos-aarch64
-          path: |
-            build/Guardian-macos-aarch64.zip
-            build/Guardian-macos-aarch64.zip.sha256
+          name: agrippa-client-macos
+          path: build/client/
+          if-no-files-found: error
+          compression-level: 0
+
+  ios:
+    if: github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'ios'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate the project and compile the iPhone and iPad app
+        working-directory: native/ios
+        run: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen generate
+          xcodebuild -project Agrippa.xcodeproj -scheme Agrippa -configuration Release \
+            -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+      - name: Run the offline chat tests on an available iPhone
+        working-directory: native/ios
+        run: |
+          device=$(xcrun simctl list devices available --json | python3 -c 'import json, sys; print(next(d["udid"] for runtime, devices in json.load(sys.stdin)["devices"].items() if "iOS-" in runtime for d in devices if d["name"].startswith("iPhone")))')
+          xcodebuild -project Agrippa.xcodeproj -scheme Agrippa -configuration Debug \
+            -destination "platform=iOS Simulator,id=$device" -only-testing:AgrippaTests/ChatTests \
+            -parallel-testing-enabled NO test
+
+  downloads:
+    if: github.event_name == 'push' || inputs.target == 'all'
+    needs: [windows-client, linux-client, macos-desktop, ios]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: agrippa-client-*
+          path: build/archives
+          merge-multiple: true
+      - name: Validate three desktop and two standalone terminal clients and generate the website manifest
+        run: |
+          python3 -B scripts/package-agrippa-release.py --out build/downloads --archives build/archives
+          cd build/downloads
+          sha256sum --strict --check SHA256SUMS
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$(python3 -c 'import json; print(json.load(open("releases.json"))["version"])')"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agrippa-downloads
+          path: build/downloads/
+          if-no-files-found: error
+          compression-level: 0
 
   release:
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: [windows-relay, macos-desktop]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: [windows-relay, downloads]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
+          name: agrippa-downloads
           path: release
-          merge-multiple: true
-      - name: Publish release assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: guardian-server-windows
+          path: release
+      - name: Publish clients and the legacy relay on tagged builds only
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" release/* --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

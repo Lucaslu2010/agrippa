@@ -6,7 +6,6 @@ The caller must serialize this operation with config and managed-root writers.
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -20,6 +19,7 @@ import yaml
 from yaml.nodes import MappingNode, ScalarNode, SequenceNode
 from yaml.tokens import AliasToken, AnchorToken
 
+from . import native_files as native
 from .extensions import ExtensionError, _atomic, _check_config, _secret_file
 
 
@@ -133,7 +133,7 @@ def _managed_path(root, path, *, directory=False, executable=False):
             info = current.lstat()
         except FileNotFoundError as exc:
             raise MCPProjectionError("missing MCP reference") from exc
-        if stat.S_ISLNK(info.st_mode):
+        if native.linked(current):
             raise MCPProjectionError("symlink MCP reference")
     if directory:
         if not stat.S_ISDIR(info.st_mode):
@@ -212,9 +212,9 @@ class MCPProjection:
         self.state_dir = Path(state_dir).absolute()
         self.state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         s = self.state_dir.lstat()
-        if not stat.S_ISDIR(s.st_mode) or s.st_uid != os.getuid() or s.st_mode & 0o077:
+        if not stat.S_ISDIR(s.st_mode) or not native.private_entry(self.state_dir, s):
             raise MCPProjectionError("projection state directory must be private and owned")
-        if self.home.is_symlink() or not self.home.is_dir() or self.root.is_symlink():
+        if native.linked(self.home) or not self.home.is_dir() or native.linked(self.root):
             raise MCPProjectionError("invalid MCP home")
         self.state_path = self.state_dir / "mcp-projection.json"
         self.lock_path = self.state_dir / "mcp-projection.lock"
@@ -223,7 +223,7 @@ class MCPProjection:
     def _lock(self):
         fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            native.exclusive(fd)
             yield
         finally:
             os.close(fd)
@@ -257,7 +257,7 @@ class MCPProjection:
                 self._save_state(servers, False)
                 return None
             self.root.mkdir(mode=0o700, exist_ok=True)
-            if self.root.is_symlink() or not self.root.is_dir():
+            if native.linked(self.root) or not self.root.is_dir():
                 raise MCPProjectionError("invalid MCP root")
             _regular(self.projection, optional=True)
             _atomic(self.projection, payload + b"\n")
@@ -271,7 +271,7 @@ class MCPProjection:
             local = config.get("mcp_servers", {})
             _validate(local)
             state = self._state()
-            if self.root.is_symlink():
+            if native.linked(self.root):
                 raise MCPProjectionError("invalid MCP root")
             if not _regular(self.projection, optional=True):
                 incoming = {}

@@ -4,6 +4,7 @@ use agrippa_protocol::{
     AuthResponse, Challenge, Device, DeviceRegistration, Identity, SyncRequest,
     registration_message, sync_signing_bytes,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -119,6 +120,23 @@ impl Fixture {
             .send()
             .await
             .unwrap()
+    }
+    async fn expect_status(
+        &self,
+        a: &AuthResponse,
+        d: &Device,
+        k: &Identity,
+        op: &str,
+        p: Value,
+        expected: StatusCode,
+    ) {
+        let response = self.send(a, &self.request(d, k, op, p)).await;
+        assert_eq!(
+            response.status(),
+            expected,
+            "{op}: {}",
+            response.text().await.unwrap()
+        );
     }
     async fn call(&self, a: &AuthResponse, d: &Device, k: &Identity, op: &str, p: Value) -> Value {
         let r = self.request(d, k, op, p);
@@ -394,80 +412,13 @@ async fn sync_fences_replays_and_missing_blobs() {
 }
 
 #[tokio::test]
-async fn sync_extensions_keys_and_expired_leases() {
+async fn sync_extensions_and_expired_leases() {
     let f = Fixture::new().await;
     let a = f.register("sync_diana").await;
     let k1 = Identity::generate();
     let k2 = Identity::generate();
     let d1 = f.device(&a, &k1).await;
     let d2 = f.device(&a, &k2).await;
-    let key1 = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
-    let key2 = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
-    f.call(&a, &d1, &k1, "key.register", json!({"public_key":key1}))
-        .await;
-    f.call(&a, &d2, &k2, "key.register", json!({"public_key":key2}))
-        .await;
-    let keys = f.call(&a, &d1, &k1, "key.list", json!({})).await;
-    assert_eq!(keys["keys"].as_array().unwrap().len(), 2);
-    // Legacy registration can add an archive signing key exactly once.
-    let archive_key = k1.public_key();
-    let registered = f
-        .call(
-            &a,
-            &d1,
-            &k1,
-            "key.register",
-            json!({"public_key":key1,"archive_signing_key":archive_key}),
-        )
-        .await;
-    assert_eq!(registered["archive_signing_key"], archive_key);
-    let again = f
-        .call(&a, &d1, &k1, "key.register", json!({"public_key":key1}))
-        .await;
-    assert_eq!(again["archive_signing_key"], archive_key);
-    let keys = f.call(&a, &d2, &k2, "key.list", json!({})).await;
-    assert!(
-        keys["keys"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|k| k["device_id"] == d1.id && k["archive_signing_key"] == archive_key)
-    );
-    let replacement = f.request(
-        &d1,
-        &k1,
-        "key.register",
-        json!({"public_key":key1,"archive_signing_key":k2.public_key()}),
-    );
-    assert_eq!(
-        f.send(&a, &replacement).await.status(),
-        StatusCode::CONFLICT
-    );
-    let malformed = f.request(
-        &d2,
-        &k2,
-        "key.register",
-        json!({"public_key":key2,"archive_signing_key":"not-base64"}),
-    );
-    assert_eq!(
-        f.send(&a, &malformed).await.status(),
-        StatusCode::BAD_REQUEST
-    );
-    let id = "1".repeat(64);
-    f.call(
-        &a,
-        &d1,
-        &k1,
-        "key.share",
-        json!({"to":d2.id,"key_id":id,"envelope":{"ciphertext":"sealed"}}),
-    )
-    .await;
-    let envelopes = f.call(&a, &d2, &k2, "key.envelopes", json!({})).await;
-    assert_eq!(envelopes["envelopes"][0]["from"], d1.id);
-    let envelopes = f.call(&a, &d1, &k1, "key.envelopes", json!({})).await;
-    assert_eq!(envelopes["envelopes"], json!([]));
-    let replace = f.request(&d1, &k1, "key.register", json!({"public_key":key2}));
-    assert_eq!(f.send(&a, &replace).await.status(), StatusCode::CONFLICT);
     let rev = "2".repeat(64);
     f.call(&a,&d1,&k1,"extension.publish",json!({"expected_revision":null,"revision":rev,"blocks":[],"manifest":{"ciphertext":"sealed"}})).await;
     let extension = f.call(&a, &d2, &k2, "extension.get", json!({})).await;
@@ -555,8 +506,499 @@ async fn sync_simultaneous_claims_allow_only_one_owner() {
     assert_eq!(f.send(&a, &old).await.status(), StatusCode::BAD_REQUEST);
 }
 
+fn registration(fill: u8, archive: &Identity) -> Value {
+    json!({"public_key":STANDARD.encode([fill;1216]),"archive_signing_key":archive.public_key()})
+}
+
+fn envelope(
+    from: &Device,
+    to: &Device,
+    id: &str,
+    archive: &Identity,
+    legacy: bool,
+    fill: u8,
+) -> Value {
+    let mut env = json!({"version":2,"suite":"XWing-HKDF-SHA256-AES256GCM","from":from.id,"to":to.id,
+        "key_id":id,"legacy":legacy,"ciphertext":STANDARD.encode([fill;1168])});
+    env.as_object_mut().unwrap().sort_keys();
+    env["signature"] = json!(archive.sign(&serde_json::to_vec(&env).unwrap()));
+    env
+}
+
 #[tokio::test]
-async fn sync_migrates_existing_device_keys() {
+async fn hybrid_registration_checks_the_complete_key_and_pins_legacy_identity() {
+    let f = Fixture::new().await;
+    let a = f.register("hybrid_keys").await;
+    let signer = Identity::generate();
+    let archive = Identity::generate();
+    let device = f.device(&a, &signer).await;
+    let previous = STANDARD.encode([7; 32]);
+    let mut hybrid = registration(45, &archive);
+    let public = hybrid["public_key"].as_str().unwrap();
+    let mut zero_ml_kem = [1; 1216];
+    zero_ml_kem[..1184].fill(0);
+    let mut zero_x25519 = [1; 1216];
+    zero_x25519[1184..].fill(0);
+    for bad in [
+        json!({"public_key":public}),
+        json!({"public_key":previous,"archive_signing_key":archive.public_key()}),
+        json!({"public_key":public.trim_end_matches('='),"archive_signing_key":archive.public_key()}),
+        json!({"public_key":STANDARD.encode(zero_ml_kem),"archive_signing_key":archive.public_key()}),
+        json!({"public_key":STANDARD.encode(zero_x25519),"archive_signing_key":archive.public_key()}),
+        json!({"public_key":public,"archive_signing_key":"bad"}),
+        json!({"public_key":public,"archive_signing_key":archive.public_key(),"previous_public_key":public}),
+    ] {
+        f.expect_status(
+            &a,
+            &device,
+            &signer,
+            "key.register",
+            bad,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    let old_row = (
+        a.account.id.clone(),
+        device.id.clone(),
+        previous.clone(),
+        archive.public_key(),
+    );
+    f.app.db(move |c| {
+        c.execute("INSERT INTO sync_keys(account_id,device_id,public_key,archive_signing_key) VALUES(?1,?2,?3,?4)",
+            rusqlite::params![old_row.0,old_row.1,old_row.2,old_row.3])?;
+        Ok(())
+    }).await.unwrap();
+    let keys = f.call(&a, &device, &signer, "key.list", json!({})).await;
+    assert_eq!(keys["keys"][0]["public_key"], previous);
+    assert_eq!(keys["keys"][0]["archive_signing_key"], archive.public_key());
+    f.expect_status(
+        &a,
+        &device,
+        &signer,
+        "key.register",
+        hybrid.clone(),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    hybrid["previous_public_key"] = json!(STANDARD.encode([8; 32]));
+    f.expect_status(
+        &a,
+        &device,
+        &signer,
+        "key.register",
+        hybrid.clone(),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    hybrid["previous_public_key"] = json!(previous);
+    let mut rotate = hybrid.clone();
+    rotate["archive_signing_key"] = json!(signer.public_key());
+    f.expect_status(
+        &a,
+        &device,
+        &signer,
+        "key.register",
+        rotate,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    for req in [&hybrid, &hybrid, &registration(45, &archive)] {
+        let reply = f
+            .call(&a, &device, &signer, "key.register", req.clone())
+            .await;
+        assert_eq!(reply["public_key"], hybrid["public_key"]);
+        assert_eq!(reply["archive_signing_key"], archive.public_key());
+    }
+    let mut change = hybrid.clone();
+    change["previous_public_key"] = json!(STANDARD.encode([9; 32]));
+    f.expect_status(
+        &a,
+        &device,
+        &signer,
+        "key.register",
+        change,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    hybrid["public_key"] = registration(46, &archive)["public_key"].clone();
+    f.expect_status(
+        &a,
+        &device,
+        &signer,
+        "key.register",
+        hybrid,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    f.expect_status(
+        &a,
+        &device,
+        &signer,
+        "key.register",
+        json!({"public_key":previous,"archive_signing_key":archive.public_key()}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let events = f
+        .call(&a, &device, &signer, "events.poll", json!({"cursor":0}))
+        .await;
+    assert_eq!(events["events"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn all_32_hybrid_devices_fit_one_key_list_response() {
+    let f = Fixture::new().await;
+    let a = f.register("directory_size").await;
+    let signer = Identity::generate();
+    let reader = f.device(&a, &signer).await;
+    let mut restored = registration(1, &signer);
+    restored["previous_public_key"] = json!(STANDARD.encode([99; 32]));
+    f.call(&a, &reader, &signer, "key.register", restored.clone())
+        .await;
+    f.call(&a, &reader, &signer, "key.register", restored).await;
+    for fill in 2..=32 {
+        let k = Identity::generate();
+        let d = f.device(&a, &k).await;
+        f.call(&a, &d, &k, "key.register", registration(fill, &k))
+            .await;
+    }
+    let reply = f
+        .send(&a, &f.request(&reader, &signer, "key.list", json!({})))
+        .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let body = reply.bytes().await.unwrap();
+    assert!(body.len() <= agrippa_protocol::MAX_WIRE_BYTES);
+    let keys: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(keys["keys"].as_array().unwrap().len(), 32);
+}
+
+#[tokio::test]
+async fn hybrid_shares_require_registered_peers_and_an_archive_signature_on_every_request() {
+    let f = Fixture::new().await;
+    let a = f.register("hybrid_shares").await;
+    let k1 = Identity::generate();
+    let k2 = Identity::generate();
+    let archive = Identity::generate();
+    let d1 = f.device(&a, &k1).await;
+    let d2 = f.device(&a, &k2).await;
+    let id = "a".repeat(64);
+    let valid = envelope(&d1, &d2, &id, &archive, false, 0xff);
+    let share = |env: &Value| json!({"to":d2.id,"key_id":id,"envelope":env});
+    f.expect_status(
+        &a,
+        &d1,
+        &k1,
+        "key.share",
+        share(&valid),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let old_key = STANDARD.encode([55; 32]);
+    let recipient_row = (a.account.id.clone(), d2.id.clone(), old_key.clone());
+    f.app
+        .db(move |c| {
+            c.execute(
+                "INSERT INTO sync_keys(account_id,device_id,public_key) VALUES(?1,?2,?3)",
+                rusqlite::params![recipient_row.0, recipient_row.1, recipient_row.2],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    f.call(&a, &d1, &k1, "key.register", registration(56, &archive))
+        .await;
+    f.expect_status(
+        &a,
+        &d1,
+        &k1,
+        "key.share",
+        share(&valid),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let reverse = envelope(&d2, &d1, &id, &k2, false, 1);
+    f.expect_status(
+        &a,
+        &d2,
+        &k2,
+        "key.share",
+        json!({"to":d1.id,"key_id":id,"envelope":reverse}),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let mut recipient = registration(57, &k2);
+    recipient["previous_public_key"] = json!(old_key);
+    f.call(&a, &d2, &k2, "key.register", recipient).await;
+    for (field, bad) in [
+        ("version", json!(1)),
+        ("suite", json!("X25519")),
+        ("from", json!(d2.id)),
+        ("to", json!(d1.id)),
+        ("key_id", json!("b".repeat(64))),
+        ("unexpected", json!(true)),
+        ("legacy", json!(0)),
+        ("ciphertext", json!(STANDARD.encode([1; 1167]))),
+        (
+            "ciphertext",
+            json!(valid["ciphertext"].as_str().unwrap().replace('/', "_")),
+        ),
+        (
+            "signature",
+            json!(valid["signature"].as_str().unwrap().trim_end_matches('=')),
+        ),
+    ] {
+        let mut malformed = valid.clone();
+        malformed[field] = bad;
+        f.expect_status(
+            &a,
+            &d1,
+            &k1,
+            "key.share",
+            share(&malformed),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    let mut missing = valid.clone();
+    missing.as_object_mut().unwrap().remove("legacy");
+    f.expect_status(
+        &a,
+        &d1,
+        &k1,
+        "key.share",
+        share(&missing),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let wrong_signer = envelope(&d1, &d2, &id, &k1, false, 1);
+    f.expect_status(
+        &a,
+        &d1,
+        &k1,
+        "key.share",
+        share(&wrong_signer),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    f.call(&a, &d1, &k1, "key.share", share(&valid)).await;
+    f.call(
+        &a,
+        &d1,
+        &k1,
+        "key.share",
+        share(&envelope(&d1, &d2, &id, &archive, false, 2)),
+    )
+    .await;
+    let mut tampered = valid.clone();
+    tampered["ciphertext"] = json!(STANDARD.encode([2; 1168]));
+    f.expect_status(
+        &a,
+        &d1,
+        &k1,
+        "key.share",
+        share(&tampered),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    f.expect_status(
+        &a,
+        &d1,
+        &k1,
+        "key.share",
+        share(&envelope(&d1, &d2, &id, &archive, true, 2)),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let received = f.call(&a, &d2, &k2, "key.envelopes", json!({})).await;
+    assert_eq!(
+        received["envelopes"],
+        json!([{"from":d1.id,"to":d2.id,"key_id":id,"envelope":valid}])
+    );
+    assert_eq!(
+        f.call(&a, &d1, &k1, "key.envelopes", json!({})).await["envelopes"],
+        json!([])
+    );
+    let events = f
+        .call(&a, &d2, &k2, "events.poll", json!({"cursor":0}))
+        .await;
+    assert_eq!(
+        events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "key.share")
+            .count(),
+        1
+    );
+
+    let foreign = f.register("foreign_account").await;
+    let foreign_key = Identity::generate();
+    let foreign_device = f.device(&foreign, &foreign_key).await;
+    f.call(
+        &foreign,
+        &foreign_device,
+        &foreign_key,
+        "key.register",
+        registration(58, &foreign_key),
+    )
+    .await;
+    let foreign_envelope = envelope(&d1, &foreign_device, &id, &archive, false, 1);
+    f.expect_status(
+        &a,
+        &d1,
+        &k1,
+        "key.share",
+        json!({"to":foreign_device.id,"key_id":id,"envelope":foreign_envelope}),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(
+        f.call(
+            &foreign,
+            &foreign_device,
+            &foreign_key,
+            "key.envelopes",
+            json!({})
+        )
+        .await["envelopes"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn preupgrade_envelopes_stay_hidden_and_do_not_block_hybrid_grants() {
+    let f = Fixture::new().await;
+    let a = f.register("hybrid_migrate").await;
+    let k1 = Identity::generate();
+    let k2 = Identity::generate();
+    let d1 = f.device(&a, &k1).await;
+    let d2 = f.device(&a, &k2).await;
+    f.call(&a, &d1, &k1, "key.register", registration(81, &k1))
+        .await;
+    f.call(&a, &d2, &k2, "key.register", registration(82, &k2))
+        .await;
+    let id = "f".repeat(64);
+    let row = (
+        a.account.id.clone(),
+        d1.id.clone(),
+        d2.id.clone(),
+        id.clone(),
+    );
+    f.app.db(move |c| {
+        let tx = c.transaction()?;
+        for (key_id,bytes) in (0..5).map(|number|(format!("{number:064x}"),7500)).chain([(row.3,6500)]) {
+            let opaque = json!({"version":2,"ciphertext":"x".repeat(bytes)}).to_string();
+            tx.execute("INSERT INTO sync_shares(account_id,sender,recipient,key_id,envelope) VALUES(?1,?2,?3,?4,?5)",
+                rusqlite::params![row.0,row.1,row.2,key_id,opaque])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }).await.unwrap();
+    assert_eq!(
+        f.call(&a, &d2, &k2, "key.envelopes", json!({})).await["envelopes"],
+        json!([])
+    );
+    let new_id = "e".repeat(64);
+    let fresh = envelope(&d1, &d2, &new_id, &k1, false, 1);
+    f.call(
+        &a,
+        &d1,
+        &k1,
+        "key.share",
+        json!({"to":d2.id,"key_id":new_id,"envelope":fresh}),
+    )
+    .await;
+    let valid = envelope(&d1, &d2, &id, &k1, true, 1);
+    f.call(
+        &a,
+        &d1,
+        &k1,
+        "key.share",
+        json!({"to":d2.id,"key_id":id,"envelope":valid}),
+    )
+    .await;
+    f.expect_status(
+        &a,
+        &d1,
+        &k1,
+        "key.share",
+        json!({"to":d2.id,"key_id":id,"envelope":{"version":1,"ciphertext":"old"}}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let received = f.call(&a, &d2, &k2, "key.envelopes", json!({})).await;
+    assert_eq!(
+        received["envelopes"],
+        json!([{"from":d1.id,"to":d2.id,"key_id":new_id,"envelope":fresh},
+               {"from":d1.id,"to":d2.id,"key_id":id,"envelope":valid}])
+    );
+    let remaining: i64 = f
+        .app
+        .db(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM sync_shares WHERE version=1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(remaining, 5);
+}
+
+#[tokio::test]
+async fn hybrid_grants_fit_bounded_pages_in_sender_and_key_order() {
+    let f = Fixture::new().await;
+    let a = f.register("hybrid_pages").await;
+    let k1 = Identity::generate();
+    let k2 = Identity::generate();
+    let d1 = f.device(&a, &k1).await;
+    let d2 = f.device(&a, &k2).await;
+    f.call(&a, &d1, &k1, "key.register", registration(18, &k1))
+        .await;
+    f.call(&a, &d2, &k2, "key.register", registration(19, &k2))
+        .await;
+    for n in (0..32).rev() {
+        let id = format!("{n:064x}");
+        let grant = envelope(&d1, &d2, &id, &k1, false, n);
+        f.call(
+            &a,
+            &d1,
+            &k1,
+            "key.share",
+            json!({"to":d2.id,"key_id":id,"envelope":grant}),
+        )
+        .await;
+    }
+    let first = f.call(&a, &d2, &k2, "key.envelopes", json!({})).await;
+    assert_eq!(first["next"], json!([d1.id, format!("{:064x}", 19)]));
+    let next = f
+        .call(
+            &a,
+            &d2,
+            &k2,
+            "key.envelopes",
+            json!({"after":first["next"]}),
+        )
+        .await;
+    assert!(next["next"].is_null());
+    for page in [&first, &next] {
+        assert!(serde_json::to_vec(page).unwrap().len() <= 48 * 1024);
+    }
+    let ids: Vec<_> = [&first, &next]
+        .into_iter()
+        .flat_map(|page| page["envelopes"].as_array().unwrap())
+        .map(|row| row["key_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        ids,
+        (0..32).map(|n| format!("{n:064x}")).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn sync_migrates_existing_device_keys_and_marks_old_shares() {
     let dir = tempfile::tempdir().unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -565,6 +1007,8 @@ async fn sync_migrates_existing_device_keys() {
     conn.execute_batch("CREATE TABLE accounts(id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL);
         CREATE TABLE device_claims(id TEXT PRIMARY KEY, account_id TEXT NOT NULL, public_key TEXT NOT NULL);
         CREATE TABLE sync_keys(device_id TEXT PRIMARY KEY REFERENCES device_claims(id), account_id TEXT NOT NULL REFERENCES accounts(id), public_key TEXT NOT NULL);
+        CREATE TABLE sync_shares(account_id TEXT NOT NULL,sender TEXT NOT NULL,recipient TEXT NOT NULL,key_id TEXT NOT NULL,envelope TEXT NOT NULL,PRIMARY KEY(account_id,sender,recipient,key_id));
+        INSERT INTO sync_shares VALUES('old-account','old-device','old-device','key','{}');
         INSERT INTO accounts VALUES('old-account','legacy','hash');
         INSERT INTO device_claims VALUES('old-device','old-account','signing');
         INSERT INTO sync_keys VALUES('old-device','old-account','encryption');").unwrap();
@@ -589,6 +1033,17 @@ async fn sync_migrates_existing_device_keys() {
         .await
         .unwrap();
     assert_eq!(key, ("encryption".into(), None));
+    let previous_share: (String, i64) = app
+        .db(|c| {
+            Ok(c.query_row(
+                "SELECT envelope,version FROM sync_shares WHERE account_id='old-account'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(previous_share, ("{}".to_string(), 1));
     drop(app);
     // Reopening the upgraded schema is idempotent.
     App::new(config).unwrap();

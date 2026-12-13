@@ -121,6 +121,23 @@ def create_app(token: str, engine):
 
 
 async def _watch_parent(server, parent_pid: int):
+    if os.name == 'nt':
+        # Windows retains the creator's PID even after exit. Wait on the actual
+        # process handle so PID recycling cannot keep the runtime alive.
+        import _winapi
+        try:
+            handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, parent_pid)
+            try:
+                while not server.should_exit:
+                    if _winapi.WaitForSingleObject(handle, 0) != _winapi.WAIT_TIMEOUT:
+                        server.should_exit = True
+                        break
+                    await asyncio.sleep(0.5)
+            finally:
+                _winapi.CloseHandle(handle)
+        except OSError:
+            server.should_exit = True
+        return
     # Reparenting is the signal, not PID existence or an argv/process scan. PID
     # reuse cannot turn an orphan into an owned runtime again.
     while not server.should_exit:

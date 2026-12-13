@@ -20,7 +20,7 @@ from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from guardian_harness import runtime
-from tests.guardian_harness.worker_launch import observer_command
+from tests.guardian_harness.worker_launch import checkout_launcher, observer_command
 
 SOURCE = Path(__file__).resolve().parents[2]
 ROOT = SOURCE.parent
@@ -277,6 +277,18 @@ def test_parent_reparenting_requests_graceful_exit(monkeypatch):
     assert server.should_exit
 
 
+def test_desktop_launcher_help_does_not_hydrate_or_start(tmp_path):
+    command = checkout_launcher(tmp_path / "desktop")
+    home = tmp_path / "empty-home"
+    home.mkdir(mode=0o700)
+    result = subprocess.run([*command, "--help"], cwd=tmp_path, env=_environment(home, TOKEN),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert "Agrippa private native runtime" in result.stdout and "runtime" in result.stdout
+    assert not list(home.iterdir())
+
+
+@pytest.mark.macos_only
 def test_production_launcher_help_does_not_hydrate_or_start(tmp_path):
     bundle = tmp_path / "bundle"; bundle.mkdir()
     (bundle / "source").symlink_to(SOURCE, target_is_directory=True)

@@ -153,7 +153,7 @@ private struct LoginView: View {
         Welcome {
             VStack(alignment: .leading, spacing: 7) {
                 Text(words("登录 Agrippa", "Sign in to Agrippa")).font(.title2.bold())
-                Text(words("登录与 Mac 相同的账户，查看和继续对话。", "Use the same account as your Mac to read and continue conversations."))
+                Text(words("登录电脑端使用的账户，查看和继续对话。", "Use the same account as your computer to read and continue conversations."))
                     .foregroundStyle(.secondary)
             }
             VStack(alignment: .leading, spacing: 8) {
@@ -199,9 +199,9 @@ private struct PairView: View {
     var body: some View {
         Welcome {
             VStack(alignment: .leading, spacing: 8) {
-                Text(words("连接你的 Mac", "Connect your Mac")).font(.title2.bold())
-                Text(words("在 Mac 上打开 Agrippa，前往「设置 → 连接 → 配对设备」。开启共享并复制配对码。",
-                           "On your Mac, open Agrippa → Settings → Connection → Pair a device. Enable sharing and copy the code."))
+                Text(words("连接你的电脑", "Connect your computer")).font(.title2.bold())
+                Text(words("在电脑上打开 Agrippa，前往「设置 → 连接 → 配对设备」。开启共享并复制配对码。",
+                           "On your computer, open Agrippa → Settings → Connection → Pair a device. Enable sharing and copy the code."))
                     .foregroundStyle(.secondary)
             }
             if let chosen {
@@ -229,9 +229,9 @@ private struct PairView: View {
                 ProgressView(words("正在查找设备…", "Looking for devices…"))
             } else if model.warning == nil {
                 VStack(alignment: .leading, spacing: 8) {
-                    Label(words("没有正在共享的 Mac", "No Mac is sharing yet"), systemImage: "desktopcomputer").font(.headline)
-                    Text(words("确认 Mac 已联网并登录同一账户，再点「重新查找」。",
-                               "Check that your Mac is online and signed in to this account, then refresh."))
+                    Label(words("没有正在共享的电脑", "No computer is sharing yet"), systemImage: "desktopcomputer").font(.headline)
+                    Text(words("确认电脑已联网并登录同一账户，再点「重新查找」。",
+                               "Check that your computer is online and signed in to this account, then refresh."))
                         .foregroundStyle(.secondary)
                 }
             }

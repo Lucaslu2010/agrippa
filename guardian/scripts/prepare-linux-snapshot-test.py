@@ -9,7 +9,7 @@ source = root / 'hermes-agent'
 
 
 def inputs():
-    yield root / 'native/macos/guardian-harness'
+    yield root / 'native/desktop/launch.py'
     yield from source.glob('*.py')
     yield source / 'pyproject.toml'
     for name in ('agent', 'guardian_harness', 'hermes_cli', 'tui_gateway', 'tools',

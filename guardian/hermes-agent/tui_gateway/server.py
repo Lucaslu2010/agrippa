@@ -2370,9 +2370,16 @@ def _make_agent(
     # Keep implicit durable memory and conversation search out of their agent
     # so a handoff cannot silently pull in an unrelated chat. This policy is
     # attached to the harness session source, not a UI-only prompt convention.
-    guardian_side_task = bool(session and session.get("source") in {"guardian_side_task", "guardian_repair"})
-    guardian_repair = bool(session and session.get("source") == "guardian_repair")
-    guardian_hatch = bool(session and session.get("source") == "guardian_hatch")
+    # Eager resume builds the agent before registering its session. In that
+    # case _resume_eager passes the same source through platform_override.
+    source = (session or {}).get("source") or platform_override
+    guardian_side_task = source in ("guardian_side_task", "guardian_repair")
+    guardian_repair = source == "guardian_repair"
+    guardian_hatch = source == "guardian_hatch"
+    disabled = {"memory", "session_search"} if guardian_side_task else set()
+    if os.environ.get("GUARDIAN_HARNESS") == "1":
+        from guardian_harness.desktop_preferences import disabled_toolsets
+        disabled.update(disabled_toolsets(cfg.get("agrippa_capabilities", {})))
     agent = AIAgent(
         model=model, max_iterations=_cfg_max_turns(cfg, 500), provider=runtime.get("provider"),
         base_url=runtime.get("base_url"), api_key=runtime.get("api_key"), api_mode=runtime.get("api_mode"),
@@ -2383,7 +2390,7 @@ def _make_agent(
             reasoning_config_override if reasoning_config_override is not None else _load_reasoning_config(str(model or ""))),
         service_tier=service_tier_override if service_tier_override is not None else _load_service_tier(),
         enabled_toolsets=_load_enabled_toolsets(platform),
-        disabled_toolsets=["memory", "session_search"] if guardian_side_task else None,
+        disabled_toolsets=sorted(disabled) or None,
         # OpenRouter provider_routing prefs (gateway + CLI parity).
         providers_allowed=_pr.get("only"), providers_ignored=_pr.get("ignore"), providers_order=_pr.get("order"),
         provider_sort=_pr.get("sort"), provider_require_parameters=_pr.get("require_parameters", False),
@@ -2397,8 +2404,8 @@ def _make_agent(
         pass_session_id=is_truthy_value(os.environ.get("HERMES_TUI_PASS_SESSION_ID")),
         # Agrippa forks restore the frozen tool schema verbatim; only implicit
         # fresh memory/context loading is skipped, not explicit tool capability.
-        skip_context_files=ignore_rules or guardian_repair or guardian_hatch,
-        skip_memory=ignore_rules or guardian_side_task or guardian_hatch,
+        skip_context_files=ignore_rules or guardian_repair or guardian_hatch or "file" in disabled,
+        skip_memory=ignore_rules or guardian_hatch or "memory" in disabled,
         fallback_model=_load_fallback_model(),
         **_agent_cbs(sid))
     if context_cwd_is_launch_artifact is None:

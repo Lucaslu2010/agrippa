@@ -1,62 +1,166 @@
 # Agrippa
 
-[Official website](https://agrippa.wh1spered.com) · [Account and web chat](https://agrippa.wh1spered.com/#chat)
+[![License CC BY-NC 4.0](https://img.shields.io/badge/License-CC_BY--NC_4.0-lightgrey.svg)](https://creativecommons.org/licenses/by-nc/4.0/)
 
-Agrippa is a macOS assistant for conversations and work in a local project. It bundles its own agent runtime and can share a limited text-chat view with paired devices. A model provider is configured separately from an Agrippa account.
+[Website](https://agrippa.wh1spered.com) · [Public downloads](https://agrippa.wh1spered.com/#download) · [Register](https://agrippa.wh1spered.com/#register) · [Account](https://agrippa.wh1spered.com/#account) · [Devices](https://agrippa.wh1spered.com/#devices) · [Web chat](https://agrippa.wh1spered.com/#chat)
 
-## What is available
+Agrippa runs an assistant on Windows, Linux and macOS. Use it to work in a project, investigate a question in a branch, or pick up the conversation from another screen. The name comes from **Marcus Vipsanius Agrippa**.
 
-- **macOS app:** local conversations, provider and model configuration, tool activity and approvals, conversation branches, side tasks and workspace controls. Local-only mode does not require an Agrippa account; model providers may still use the network.
-- **Paired chat:** an online Mac can share selected conversations with the website, iOS/iPadOS client and terminal clients. A companion can read and send text; it cannot use the Mac's tools, edit files or approve commands.
-- **Branches and side tasks:** a canonical branch starts at an eligible completed reply and preserves runtime context; returning its summary requires preview and confirmation. Side tasks have separate transcripts and an explicit handoff. Neither provides filesystem isolation.
-- **Account service:** the central service authenticates accounts and devices and supports device discovery, signaling, opaque relay and bounded synchronization. The separate legacy GAP stack uses a shared-key trust model and is not the account transport.
+Read the [desktop and CLI build guide](guardian/native/desktop/README.md) for source-build instructions and platform-specific limitations.
 
-These are experimental components, not a promise of unattended remote execution or seamless takeover on another machine. The Mac must remain online for companion chat. See the [runtime and service guide](guardian/README.md) and [central service reference](guardian/crates/agrippa-central/README.md).
+## First conversation
 
-## Platforms
+1. Extract the desktop package for your operating system and open Agrippa. Choose **Settings → Model providers** and connect the model service you want to use. A model provider account is separate from an Agrippa account.
+2. Search the available models. Select a single model for predictable routing or choose a hierarchy and order its fallbacks. The approval reviewer has a separate route.
+3. Send a question. If Agrippa is busy, **Queue** saves the next message for this conversation. Cancelled, interrupted or unconfirmed work and app restarts leave pending messages paused until you choose to continue.
+4. Search the text of past chats to jump to a message. You can copy individual replies and code blocks or export a conversation as Markdown. The interface supports English and Chinese.
 
-| Platform | Current client |
-| --- | --- |
-| macOS | AppKit/WebKit desktop app with bundled runtime. The release packaging targets Apple silicon and macOS 14 or later. |
-| Windows x64 | Terminal text-chat client; requires an online paired Mac. |
-| Linux x64 | Terminal text-chat client; requires an online paired Mac. |
-| iOS / iPadOS 17+ | Native SwiftUI companion; physical-device installation requires suitable Apple signing and provisioning. See [iOS build instructions](guardian/native/ios/README.md). |
-| Other devices | The website provides a browser chat interface. |
+The desktop can run in **Local only** mode without an Agrippa account. Configured model services may still use the network. Local history and each connected account's history stay separate.
 
-Windows and Linux packages are not full desktop applications. Preview builds may be unsigned or unnotarized; consult the release notes for their actual signing and verification status.
+## Continue on another screen
 
-## Start on a Mac
+1. [Create an account on the website](https://agrippa.wh1spered.com/#register). Open **Settings → Connection** on the desktop, select **Connected** and sign in.
+2. Choose **Pair a device**. Keep Agrippa running and the computer online.
+3. Sign in with the same account on the [website](https://agrippa.wh1spered.com/#chat), in the iOS app or in a terminal client. Select that computer and enter the code it shows.
+4. Read a conversation or send a message. Sending from a work session opens a separate text chat using up to 20 recent complete exchanges. Long messages may be excerpted. The original session stays intact. Further replies continue in the new chat.
 
-1. Install or build the macOS app and open it. Configure a model provider and select an execution model in Settings; configure an approval reviewer separately if desired.
-2. Start a conversation. Tool actions and approvals remain on the Mac.
-3. To use another device, sign in to the same Agrippa account on the Mac and the companion, enable pairing on the Mac, and enter the pairing code on the companion. Keep the Mac online.
+Only the current profile's visible, unarchived conversations are eligible. The companion displays user and assistant text. Tools, file operations and approvals remain on the desktop. Your chosen model provider receives the relevant text. Stop sharing on the desktop when finished. A pairing lasts up to eight hours.
 
-A companion shows user and assistant text. Sending from a desktop work session starts a separate text conversation with up to 20 recent complete exchanges; long content can be excerpted and is sent to the configured model provider. The original work session is not copied with its tools or execution state. Stop sharing on the Mac when finished.
+The [account service](guardian/crates/agrippa-central/README.md) supports device registration, online signalling, an encrypted companion channel and bounded synchronization. The [distributed architecture plan](guardian/GUARDIAN_DISTRIBUTED_ARCHITECTURE_PLAN.md) also covers future execution and file transfer across machines. Today a companion needs an online desktop.
+
+## Branches and recovery
+
+- Fork from a completed reply to explore an alternative. Preview the source, last question, exact summary and destination before returning it to the parent conversation. The return waits for confirmation and does not automatically send the next prompt.
+- A recovery preview lists the captured files, sizes, exclusions and conversation state. If the runtime, workspace, content or execution lease prevents takeover, check the reason in the preview. Confirmation applies to the revision shown. External side effects such as changes to another service are outside the snapshot.
+- The local queue holds up to eight messages per conversation. You can pause it, edit entries and remove them. Delivery waits for the previous turn to finish successfully.
+
+## Side tasks
+
+A side task is a focused branch of the conversation currently selected in Agrippa. For example, while discussing a feature, you can start a side task to inspect a dependency, compare two approaches, or investigate a bug.
+
+### Workflow
+
+1. Open the parent conversation and use its **Side task** control.
+2. Enter a focused instruction. Agrippa creates a separate harness session with a bounded snapshot of the parent's conversation and your instruction.
+3. Read its output in the side panel. After a reply finishes, send follow-up messages there to refine the investigation.
+4. Keep the main conversation available while the branch has its own transcript.
+5. Choose **End & merge** when the branch is ready to report back.
+
+```text
+Main conversation ────────────────────────────────→ continues
+        │                                  ↑
+        └→ bounded context → Side task → concise handoff
+                              ↕
+                       separate follow-ups
+```
+
+### What gets merged
+
+Agrippa asks the same side-task session to produce a handoff containing its outcome, important evidence or changes, unresolved risks, and a recommended next step. It inserts that result into the **recorded parent conversation**, where it becomes context for the next main-agent submission. The detailed side transcript remains separate.
+
+If **End & merge** is clicked during a running turn, the task enters an ending state and waits for that reply to finish before requesting the summary. A failed or empty handoff remains retryable. The running task can finish before the summary is generated.
+
+### Context boundaries
+
+- A task belongs to its original, non-archived parent conversation.
+- Switching conversations does not reassign the task's parent.
+- Side sessions disable implicit persistent-memory loading and session search, using the supplied context snapshot for inherited conversation context.
+- Intermediate side-task messages stay out of the main transcript until the handoff.
+- Archiving a parent makes its tasks unavailable until restored; deleting it removes its side-task records.
+
+The two transcripts stay separate. Tasks may still share the same workspace, so coordinate concurrent file edits.
+
+## Harness foundation
+
+Agrippa's agent harness is based on **[Hermes Agent by Nous Research](https://github.com/NousResearch/hermes-agent)**.
+
+The vendored, version-pinned source lives in `guardian/hermes-agent/`. Hermes provides the agent loop, tools, session mechanics, streaming, and approval protocol. Agrippa supplies its product UI, persisted desktop state, provider credentials, model ordering, and side-task lifecycle.
+
+Each desktop application bundles the same agent source and a platform-specific Python runtime. The host starts the runtime in a private profile and checks its protocol before enabling work. The product uses the Agrippa name while preserving historical profile locations, credential identifiers and wire formats for existing users. See the [harness notes](guardian/HERMES_HARNESS_NOTES.md).
+
+## Platform support
+
+The 0.3.0 source tree builds three desktop packages and two standalone CLI packages. This describes the source tree, not necessarily the currently published downloads. Before pairing, verify that the account service, desktop and companion clients use compatible protocol versions.
+
+| Platform | Open the desktop application | Terminal chat from the desktop package |
+| --- | --- | --- |
+| Windows 10/11 x64 | Extract the entire ZIP and open `Agrippa.exe`. This preview has no publisher signature. | `.\agrippa-cli.exe chat --en` |
+| Linux x64 | Extract the tarball and run `./agrippa` as a regular user in a graphical session. | `./agrippa-cli chat --en` |
+| macOS 14+ on Apple silicon | Move `Agrippa.app` to Applications. The development archive is ad hoc signed and has no Apple notarization. | See the bundled helper path in the [build guide](guardian/README.md#build-the-clients). |
+
+For a smaller download choose the Windows or Linux archive ending in `-cli`. In the extracted `Agrippa-CLI` folder run `.\Agrippa.exe chat --zh` on Windows or `./agrippa chat --zh` on Linux. Both support `--en` and `--zh`. Use `/list` to return to conversations, `/older` for earlier messages and `/quit` to exit. Text remains visible in terminal scrollback. Terminal chat requires an online paired desktop with a model. Any of the three desktop systems can host it.
+
+[iPhone and iPad](guardian/native/ios/README.md) have a native development build for iOS and iPadOS 17+. Android and other devices can use [web chat](https://agrippa.wh1spered.com/#chat). The web and mobile clients view conversations and send text.
 
 ## Build and verify
 
-From `guardian/` on macOS, prepare Rust, Xcode command-line tools and the Python environment required by the build scripts. The setup and build scripts are:
+Start in `guardian/`. The [build guide](guardian/README.md#build-the-clients) covers Windows with MSVC, Linux with Rust and musl, and Apple silicon with Xcode. Each platform can build its own package. The [shared desktop](guardian/native/desktop/) contains the single interface, the Windows and Linux host, the runtime launcher and automated interaction tests.
+
+## Deploy the experimental distributed services
+
+The following commands are for the separate legacy GAP workspace. This stack uses a group key and has its own worker and coordinator. The website, desktop app and companion clients use the account service described above. Build the legacy roles on each host from `guardian/`.
+
+**macOS or Windows:**
 
 ```sh
-./scripts/setup-macos-runtime.sh
-./scripts/build-macos-app.sh
+cargo build --release
 ```
 
-The build script refuses to overwrite existing output paths. It can use an explicitly supplied persistent signing identity; a locally built app is not automatically notarized. See the [build guide](guardian/README.md) for requirements, cross-platform packaging and tests.
+**Linux:**
 
 ```sh
+cargo build --release -p gap -p guardian-agent
+```
+
+Configure the same private `GUARDIAN_KEY` and a `GUARDIAN_BUS` WSS relay URL on participating endpoints. Provision the separate `GUARDIAN_BUS_AUTH_KEY` on the relay; do not give it the payload key. Supply secrets through private configuration rather than shell history. Public relay connections require TLS; plaintext WS is restricted to explicitly opted-in loopback development connections.
+
+Run the roles on their respective machines:
+
+| Role | Command |
+| --- | --- |
+| Relay server | `./target/release/gap-bus 0.0.0.0:9500` |
+| Project worker | `./target/release/guardian-agent` |
+| macOS/Windows coordinator | `./target/release/guardian-hub "your task"` |
+
+Windows executables are under `target\release\` with `.exe` suffixes. Allow the configured relay TCP port through the server firewall. Worker machines need the relevant `claude` or `codex` executable and its configured account; the relay does not. The worker discovers project directories from local Claude/Codex session records.
+
+See the [service reference](guardian/README.md) for provider configuration, workspace destinations, task inspection, and protocol operations. Treat multi-device deployment as experimental and validate its recovery behavior for your setup.
+
+## Development checks
+
+From `guardian/`, install stable Rust, Node.js 22 or newer and Python 3.13. Install Chrome and the locked Playwright dependency in `hermes-agent/` to run browser tests.
+
+```sh
+npm ci --ignore-scripts --prefix native/desktop
 ./scripts/check.sh
 ./scripts/check-agrippa-clients.sh
 ```
 
-These checks have tool and platform prerequisites. They do not replace testing a signed release, native operation on each target platform, or production cross-device acceptance.
-
-## Source and privacy boundaries
-
-The `guardian/` workspace contains the desktop app, account service, device and protocol crates, and client tests. `guardian/hermes-agent/` is a vendored, modified Hermes Agent runtime, not a separately installed application. Project-specific integration is described in the [harness notes](guardian/HERMES_HARNESS_NOTES.md). Device accounts and provider credentials are distinct; do not commit credentials, private runtime data or deployment configurations.
-
-The distributed architecture document is a historical design, not evidence that its proposed features exist. Platform-specific behavior and limits above take precedence over future plans.
+The first command checks Rust formatting, dependency version floors, Clippy, workspace tests and the shared desktop. The second exercises desktop and browser interactions with synthetic accounts. POSIX hosts also test the terminal. Apple hosts with Swift run the additional Swift client checks. See [native archive verification](guardian/native/desktop/README.md#verify-the-packages) for platform-specific tests.
 
 ## License
 
-Original project material is licensed under [CC BY-NC 4.0](LICENSE), except where separately stated. Vendored Hermes and other third-party material retain their own licenses; see [third-party notices](THIRD_PARTY_NOTICES.md).
+Copyright © 2026 Lucaslu2010, for original contributions.
+
+Except for third-party material and files with a separate license notice, the
+original project source code and documentation are licensed under
+[Creative Commons Attribution-NonCommercial 4.0 International
+(CC BY-NC 4.0)](https://creativecommons.org/licenses/by-nc/4.0/).
+See the [full legal text](https://creativecommons.org/licenses/by-nc/4.0/legalcode).
+
+You may share and adapt the covered material for noncommercial purposes, provided
+you give appropriate credit, link to the license, and indicate changes. Commercial
+uses requiring permission under copyright are not granted by this license; seek
+separate permission from the relevant rights holder. The full license, including
+its exceptions and limitations, governs.
+
+Third-party code, assets, and dependencies retain their own licenses. This notice
+does not replace those licenses or restrict rights they independently grant.
+
+The modified Hermes Agent snapshot in `guardian/hermes-agent/` is excluded from
+the root CC BY-NC grant and retains its existing licenses, including the
+[Hermes MIT license](guardian/hermes-agent/LICENSE). The downloads include `ThirdPartyNotices.txt` for the device client.
+
+## Acknowledgments
+
+Documentation and publication preparation assisted by OpenAI Codex.

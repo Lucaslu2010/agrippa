@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import fcntl
 import json
 import os
 import re
@@ -11,6 +10,8 @@ import stat
 import tempfile
 import unicodedata
 from pathlib import Path, PurePosixPath
+
+from . import native_files as native
 
 
 class ExtensionError(ValueError):
@@ -31,7 +32,7 @@ def _safe_path(value):
     path = PurePosixPath(value)
     if path.is_absolute() or any(x in ("", ".", "..") for x in value.split("/")):
         raise ExtensionError("invalid path")
-    if any(unicodedata.normalize("NFC", x) != x or ":" in x for x in path.parts):
+    if any(unicodedata.normalize("NFC", x) != x or not native.portable_name(x) for x in path.parts):
         raise ExtensionError("nonportable path")
     return path
 
@@ -41,7 +42,7 @@ def _secret_file(path, data):
     name = parts[-1]
     if any(p in {".git", ".ssh", ".aws", ".gnupg", "credentials", "secrets", "node_modules", "__pycache__"} for p in parts):
         return True
-    if 'credentialvault' in parts or name.startswith(('credentials.v1.enc', '.credentials.v1.enc', '.vault-')):
+    if any(native.private_storage_name(part) for part in parts):
         return True
     if name.startswith(".env") or name in {"id_rsa", "id_ed25519", "credentials.json", "auth.json"} or name.endswith((".pem", ".key", ".p12", ".pfx")):
         return True
@@ -72,25 +73,16 @@ def _check_config(path, data):
     walk(obj)
 
 
-def _sync_dir(path):
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def _atomic(path, data):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    fd, name = native.private_temp(path.parent)
     try:
         with os.fdopen(fd, "wb") as f:
-            os.fchmod(f.fileno(), 0o600)
+            native.apply_mode(f, 0o600)
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(name, path)
-        _sync_dir(path.parent)
+        native.replace_private(name, path)
     finally:
         if os.path.exists(name):
             os.unlink(name)
@@ -103,7 +95,7 @@ class ExtensionRegistry:
             raise ExtensionError("missing registry scope")
         self.roots = {str(k): Path(v).absolute() for k, v in managed_roots.items()}
         for name, root in self.roots.items():
-            if len(_safe_path(name).parts) != 1 or root.is_symlink() or not root.is_dir():
+            if len(_safe_path(name).parts) != 1 or native.linked(root) or not root.is_dir():
                 raise ExtensionError("invalid managed root")
         resolved_roots = [root.resolve() for root in self.roots.values()]
         if any(a == b or a in b.parents or b in a.parents for i, a in enumerate(resolved_roots) for b in resolved_roots[i+1:]):
@@ -113,7 +105,7 @@ class ExtensionRegistry:
         self.device_id, self.account_id = device_id, account_id
         self.max_bytes, self.max_files, self.block_size = max_bytes, max_files, block_size
         self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if self.dir.is_symlink():
+        if native.linked(self.dir):
             raise ExtensionError("invalid state directory")
         self.dir = self.dir.resolve()
         if any(self.dir == r.resolve() or r.resolve() in self.dir.parents for r in self.roots.values()):
@@ -143,22 +135,24 @@ class ExtensionRegistry:
         if name == 'skills' and relative.as_posix() == '.bundled_manifest':
             return True  # local installer provenance, never a transferable extension
         source = baseline / relative
-        if (source.is_symlink() or not source.is_file()
-                or any(parent.is_symlink() for parent in source.parents if parent == baseline or baseline in parent.parents)
+        if (native.linked(source) or not source.is_file()
+                or any(native.linked(parent) for parent in source.parents if parent == baseline or baseline in parent.parents)
                 or source.stat().st_size > self.max_bytes):
             return False
         return source.read_bytes() == data
 
-    def capture(self):
+    def capture(self, *, store=None):
         self._assert_no_deployment()
-        return self._capture()
+        return self._capture(store)
 
-    def _capture(self):
+    def _capture(self, store=None):
+        store = self.store if store is None else store
+        reference = store.block_id if getattr(store, 'read_only', False) else store.put
         files, blocks, seen, total = [], set(), set(), 0
         for name, root in sorted(self.roots.items()):
             for base, dirs, names in os.walk(root, followlinks=False):
                 for d in dirs:
-                    if (Path(base) / d).is_symlink():
+                    if native.linked(Path(base) / d):
                         raise ExtensionError("symlinks are not transferable")
                 for n in sorted(names):
                     p = Path(base) / n
@@ -172,7 +166,7 @@ class ExtensionRegistry:
                         raise ExtensionError("unsupported file")
                     if len(files) >= self.max_files or total + before.st_size > self.max_bytes:
                         raise ExtensionError("snapshot quota exceeded")
-                    fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                    fd = native.open_regular(p)
                     with os.fdopen(fd, "rb") as f:
                         data = f.read(self.max_bytes + 1)
                         after = os.fstat(f.fileno())
@@ -183,7 +177,7 @@ class ExtensionRegistry:
                     if _secret_file(rel, data):
                         raise ExtensionError("secret or private file in managed roots")
                     _check_config(rel, data)
-                    ids = [self.store.put(data[i:i+self.block_size]) for i in range(0, len(data), self.block_size)]
+                    ids = [reference(data[i:i+self.block_size]) for i in range(0, len(data), self.block_size)]
                     if not all(isinstance(i, str) and i for i in ids):
                         raise ExtensionError("invalid block id")
                     blocks.update(ids)
@@ -237,8 +231,9 @@ class ExtensionRegistry:
             raise ExtensionError("state scope mismatch")
         return value
 
-    def stage(self, descriptor):
+    def stage(self, descriptor, *, store=None):
         self._assert_no_deployment()
+        store = self.store if store is None else store
         rev = self._validate(descriptor)
         target = self.dir / "revisions" / rev
         existing = self.state(rev)
@@ -253,7 +248,7 @@ class ExtensionRegistry:
                 chunks = []
                 length = 0
                 for block_id in item["blocks"]:
-                    chunk = self.store.get(block_id)
+                    chunk = store.get(block_id)
                     if not isinstance(chunk, bytes) or len(chunk) > self.block_size:
                         raise ExtensionError("invalid block content")
                     length += len(chunk)
@@ -291,7 +286,7 @@ class ExtensionRegistry:
         for base, dirs, files in os.walk(root, followlinks=False):
             for name in dirs + files:
                 p = Path(base) / name
-                if p.is_symlink():
+                if native.linked(p):
                     raise ExtensionError("staged symlink")
             actual.update((Path(base) / n).relative_to(root).as_posix() for n in files)
         if actual != expected:
@@ -299,7 +294,7 @@ class ExtensionRegistry:
         for f in descriptor["files"]:
             p = root.joinpath(*PurePosixPath(f["path"]).parts)
             data = p.read_bytes()
-            if len(data) != f["size"] or _hash(data) != f["sha256"] or stat.S_IMODE(p.stat().st_mode) != f["mode"] & 0o555:
+            if len(data) != f["size"] or _hash(data) != f["sha256"] or not native.staged_mode_matches(p.stat(), f["mode"]):
                 raise ExtensionError("staged content changed")
 
     def scan(self, revision, scanner, *, scan_key=None, retry_incomplete=False):
@@ -311,7 +306,7 @@ class ExtensionRegistry:
         lockdir = self.dir / "locks"
         lockdir.mkdir(mode=0o700, exist_ok=True)
         with (lockdir / revision).open("a+b") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            native.exclusive(lock.fileno())
             return self._scan_locked(revision, scanner, scan_key, retry_incomplete)
 
     def _scan_locked(self, revision, scanner, scan_key, retry_incomplete):
@@ -356,7 +351,7 @@ class ExtensionRegistry:
         lockdir = self.dir / "locks"
         lockdir.mkdir(mode=0o700, exist_ok=True)
         with (lockdir / "deployment").open("a+b") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            native.exclusive(lock.fileno())
             return self._activate_locked(revision, expected_local_revision)
 
     def _activate_locked(self, revision, expected_local_revision):
@@ -382,7 +377,7 @@ class ExtensionRegistry:
         journal = self.dir / "deployment.json"
         try:
             for name, live in sorted(self.roots.items()):
-                if live.is_symlink() or not live.is_dir():
+                if native.linked(live) or not live.is_dir():
                     raise ExtensionError("managed root changed")
                 mode = stat.S_IMODE(live.stat().st_mode)
                 new = Path(tempfile.mkdtemp(prefix=".guardian-new-", dir=live.parent))
@@ -398,7 +393,7 @@ class ExtensionRegistry:
                             info = source.lstat()
                             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                                 raise ExtensionError('managed baseline changed')
-                            with os.fdopen(os.open(source, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)), 'rb') as inp:
+                            with os.fdopen(native.open_regular(source), 'rb') as inp:
                                 data = inp.read(self.max_bytes + 1)
                             relative = source.relative_to(live)
                             # Exact incoming overrides are installed below with
@@ -409,7 +404,7 @@ class ExtensionRegistry:
                                 destination.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
                                 with destination.open('xb') as out:
                                     out.write(data)
-                                    os.fchmod(out.fileno(), stat.S_IMODE(info.st_mode))
+                                    native.apply_mode(out, stat.S_IMODE(info.st_mode))
                 for item in descriptor["files"]:
                     parts = PurePosixPath(item["path"]).parts
                     if parts[0] != name:
@@ -422,11 +417,11 @@ class ExtensionRegistry:
                     with destination.open("xb") as out:
                         out.write(data)
                         out.flush()
-                        os.fchmod(out.fileno(), item["mode"])
+                        native.apply_mode(out, item["mode"])
                         os.fsync(out.fileno())
                 new.chmod(mode)
                 for directory, _, _ in os.walk(new, topdown=False):
-                    _sync_dir(directory)
+                    native.sync_dir(directory)
             self._verify(root, descriptor)
             if self.capture()["revision"] != expected_local_revision:
                 raise ExtensionError("managed roots changed during preparation")
@@ -442,17 +437,17 @@ class ExtensionRegistry:
                 if current["files"] != sorted(expected_files, key=lambda f: f["path"]):
                     raise ExtensionError("managed roots changed during deployment")
                 os.rename(live, backups[name] / "root")
-                _sync_dir(live.parent)
-                _sync_dir(backups[name])
+                native.sync_dir(live.parent)
+                native.sync_dir(backups[name])
                 os.rename(prepared[name], live)
-                _sync_dir(live.parent)
+                native.sync_dir(live.parent)
                 installed.add(name)
             if self._capture()["revision"] != revision:
                 raise ExtensionError("deployed contents do not match revision")
             _atomic(self.dir / "active.json", _json({"revision": revision, "device_id": self.device_id, "account_id": self.account_id}))
             self._set(revision, "active")
             journal.unlink()
-            _sync_dir(self.dir)
+            native.sync_dir(self.dir)
             return root
         finally:
             # Once the journal exists every prepared tree/backup is recovery evidence.

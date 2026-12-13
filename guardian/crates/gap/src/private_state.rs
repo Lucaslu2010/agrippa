@@ -1,7 +1,9 @@
 //! Local private state primitives. Callers must choose a dedicated application
 //! directory; we never change permissions on an arbitrary shared parent.
 use anyhow::{Context, Result, ensure};
-use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -74,6 +76,9 @@ fn create_private_dir(path: &Path) -> Result<()> {
             "private directory parent is a symlink"
         );
     }
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
+    #[cfg(unix)]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -99,6 +104,9 @@ pub fn check_private_parent(path: &Path) -> Result<()> {
 }
 
 fn private_options() -> OpenOptions {
+    #[cfg(not(unix))]
+    let options = OpenOptions::new();
+    #[cfg(unix)]
     let mut options = OpenOptions::new();
     #[cfg(unix)]
     {
