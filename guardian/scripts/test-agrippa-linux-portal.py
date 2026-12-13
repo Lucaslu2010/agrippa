@@ -72,7 +72,7 @@ def linux_side(central, client, home):
         with local.open(register, timeout=10) as response:
             assert response.status in (200, 201)
         with child([client, 'bridge', '--disable-p2p'], **io) as bridge:
-            send(bridge.stdin, dict(id=1, command='login', server=origin, device_name='Studio Mac', **creds))
+            send(bridge.stdin, dict(id=1, command='login', server=origin, device_name='Studio Linux', **creds))
             device = None
             while True:
                 frame = get(bridge.stdout)

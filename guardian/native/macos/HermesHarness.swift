@@ -38,6 +38,11 @@ struct HermesHarnessConfiguration {
             "# Source of truth: Agrippa's desktop state and encrypted credential vault.",
             "toolsets:",
             "  - hermes-cli",
+            "agrippa_capabilities:",
+            "  files: \(store.capabilities.files)",
+            "  terminal: \(store.capabilities.terminal)",
+            "  memory: \(store.capabilities.memory)",
+            "  skills: \(store.capabilities.skills)",
             "approvals:",
             "  mode: \(store.preferences.autoMode && !approval.isEmpty ? "smart" : "manual")",
             "model:"
@@ -50,6 +55,7 @@ struct HermesHarnessConfiguration {
             for route in executionFallbacks { appendFallback(route, into: &lines, indent: "  ") }
         }
         lines.append("auxiliary:")
+        lines.append("  title_generation: {enabled: false}")
         lines.append("  approval:")
         // Auxiliary routes use `model`, unlike the primary `model` section's
         // `default`. Using `default` here leaves Smart Approval with no

@@ -6,6 +6,8 @@ Run through scripts/run_tests.sh; this deliberately waits for the actual lease.
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,7 +24,7 @@ import yaml
 from websockets.asyncio.client import connect
 
 from tests.agent.test_api_content_sidecar import _MockHandler, _tc_resp, _text_resp
-from tests.guardian_harness.worker_launch import observer_command
+from tests.guardian_harness.worker_launch import checkout_launcher, observer_command
 
 SOURCE = Path(__file__).resolve().parents[2]
 ROOT = SOURCE.parent
@@ -195,6 +197,27 @@ async def _revision(helper, logical, old=None):
     raise AssertionError("new durable snapshot was not published")
 
 
+def _legacy_archive(home, database, account, device):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+    from guardian_harness.blocks import atomic_private, b64, canonical
+
+    identity = X25519PrivateKey.generate()
+    signer = Ed25519PrivateKey.generate()
+    key = secrets.token_bytes(32)
+    key_id = hashlib.sha256(key).hexdigest()
+    namespace = hashlib.sha256(f"{account}:{device}".encode()).hexdigest()
+    path = home / "guardian-sync" / namespace / "replica" / "keys" / "device.json"
+    atomic_private(path, canonical({"account": account, "device": device,
+        "encryption": b64(identity.private_bytes_raw()), "signing": b64(signer.private_bytes_raw()),
+        "keys": {key_id: b64(key)}}))
+    with sqlite3.connect(database) as connection:
+        connection.execute("INSERT INTO sync_keys(device_id,account_id,public_key,archive_signing_key) "
+                           "VALUES(?,?,?,?)", (device, account, b64(identity.public_key().public_bytes_raw()),
+                                              b64(signer.public_key().public_bytes_raw())))
+    return key_id
+
+
 def test_real_distributed_takeover(tmp_path, guardian_bundle):
     asyncio.run(_run_distributed_takeover(tmp_path, guardian_bundle))
 
@@ -225,13 +248,9 @@ async def _run_distributed_takeover(tmp_path, guardian_bundle=None, *, canonical
     bundle = guardian_bundle
     device = (bundle.parents[1] / 'MacOS/agrippa-device' if bundle is not None
               else ROOT / 'target/debug/agrippa-device')
-    if bundle is None:
-        bundle = tmp_path / "bundle"
-        bundle.mkdir()
-        (bundle / "source").symlink_to(SOURCE, target_is_directory=True)
-        (bundle / "venv").symlink_to(ROOT / ".venvs/hermes-harness", target_is_directory=True)
-        shutil.copy(ROOT / "native/macos/guardian-harness", bundle / "agrippa-harness")
-        (bundle / "agrippa-harness").chmod(0o700)
+    if not canonical_hatch:
+        launcher = (checkout_launcher(tmp_path / "bundle") if bundle is None
+                    else [str(bundle / "agrippa-harness")])
     central_port = _port()
     central_env = _environment(homes[0]) | {"AGRIPPA_BIND": f"127.0.0.1:{central_port}",
         "AGRIPPA_DATABASE": str(tmp_path / "central.sqlite3"), "AGRIPPA_PUBLIC_ORIGIN": "http://127.0.0.1", "AGRIPPA_STUN_URLS": ""}
@@ -257,6 +276,10 @@ async def _run_distributed_takeover(tmp_path, guardian_bundle=None, *, canonical
         await a.command("login", server=server, username="synthetic", password=password, device_name="A")
         await b.command("login", server=server, username="synthetic", password=password, device_name="B")
         assert a.credentials and b.credentials and a.credentials["account_id"] == b.credentials["account_id"]
+        historical = None
+        if not canonical_hatch:
+            historical = _legacy_archive(homes[0], tmp_path / "central.sqlite3",
+                                         a.credentials["account_id"], a.credentials["device_id"])
         for home, helper in zip(homes, helpers):
             port = _port()
             env = _environment(home) | {"AGRIPPA_RUNTIME_TOKEN": secrets.token_urlsafe(32)}
@@ -265,7 +288,8 @@ async def _run_distributed_takeover(tmp_path, guardian_bundle=None, *, canonical
                 env.update({'GUARDIAN_HARNESS': '1', 'PYTHONPATH': str(SOURCE), 'AGRIPPA_FIXTURE_TRACE': '1'})
                 command = observer_command(env, guardian_bundle)
             else:
-                command = [str(bundle / 'agrippa-harness')]
+                env["GUARDIAN_HARNESS"] = "1"
+                command = launcher
             with log.open("wb") as output:
                 process = await asyncio.create_subprocess_exec(*command, "runtime", "--parent-pid", str(os.getpid()), "--port", str(port),
                           env=env, cwd=str(tmp_path), stdout=output, stderr=output)
@@ -281,6 +305,22 @@ async def _run_distributed_takeover(tmp_path, guardian_bundle=None, *, canonical
                 raise AssertionError(f"{exc}; gateway log={log.read_text(errors='replace')[-8000:]}") from exc
         ga, gb = gateways
         await ga.call("guardian.enroll", {"device_id": b.credentials["device_id"]})
+        keys = await b.command("sync", operation="key.list", payload={})
+        assert len(keys["keys"]) == 2
+        assert all(len(base64.b64decode(row["public_key"], validate=True)) == 1216 for row in keys["keys"])
+        grants = await b.command("sync", operation="key.envelopes", payload={})
+        rows = grants["envelopes"]
+        current, = [row["key_id"] for row in rows if row["envelope"]["legacy"] is False]
+        assert current != historical
+        assert [row["key_id"] for row in rows if row["envelope"]["legacy"]] == (
+            [historical] if historical else [])
+        for grant in rows:
+            assert grant["from"] == a.credentials["device_id"] and grant["to"] == b.credentials["device_id"]
+            assert grant["envelope"]["suite"] == "XWing-HKDF-SHA256-AES256GCM"
+            assert grant["envelope"]["version"] == 2
+            assert len(base64.b64decode(grant["envelope"]["ciphertext"], validate=True)) == 1168
+        await ga.call("guardian.enroll", {"device_id": b.credentials["device_id"]})
+        assert await b.command("sync", operation="key.envelopes", payload={}) == grants
         logical = 'synthetic-child' if canonical_hatch else 'synthetic-session'
         if canonical_hatch:
             created = await ga.call('agrippa.conversation.open', {'conversation_id': 'synthetic-parent', 'cwd': str(source_workspace), 'title': 'Synthetic parent'})
@@ -309,6 +349,9 @@ async def _run_distributed_takeover(tmp_path, guardian_bundle=None, *, canonical
         sample.write_text("synthetic changed file\n")
         latest = await _revision(a, logical, baseline["revision"])
         assert latest["revision"] != baseline["revision"]
+        snapshot = await b.command("sync", operation="snapshot.get",
+                                   payload={"session_id": logical, "revision": latest["revision"]})
+        assert snapshot["manifest"]["key_id"] == current
         first_requests = list(LocalModel.captured_requests)
         assert any("synthetic original file" in str(m.get("content")) for req in first_requests for m in req.get("messages", []) if m.get("role") == "tool"), f"completion={completion}; requests={[(list(req), [m.get('role') for m in req.get('messages', [])]) for req in first_requests]}; log={(homes[0] / 'server.log').read_text(errors='replace')[-4000:]}"
         with sqlite3.connect(homes[0] / "state.db") as database:

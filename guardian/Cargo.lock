@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "agrippa-central"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agrippa-protocol",
  "anyhow",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "agrippa-device"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes-gcm",
  "agrippa-protocol",

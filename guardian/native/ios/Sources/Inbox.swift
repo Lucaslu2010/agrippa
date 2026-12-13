@@ -53,7 +53,7 @@ struct Inbox: View {
             }
             .padding(.horizontal, 18).frame(minHeight: 62)
             HStack {
-                Label(model.host?.name ?? "Mac", systemImage: "desktopcomputer")
+                Label(model.host?.name ?? words("电脑", "Computer"), systemImage: "desktopcomputer")
                     .foregroundStyle(.secondary).lineLimit(1)
                 Spacer(minLength: 4)
                 Button(words("断开", "Disconnect")) { disconnecting = true }
@@ -174,7 +174,7 @@ private struct Reader: View {
                         MessageRow(line: line).id(line.id)
                     }
                     if model.current?.busy == true {
-                        HStack { ProgressView(); Text(words("正在等待 Mac 回复…", "Waiting for your Mac…")) }
+                        HStack { ProgressView(); Text(words("正在等待电脑回复…", "Waiting for your computer…")) }
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     Color.clear.frame(height: 1).id("end-anchor")
@@ -204,7 +204,7 @@ private struct Reader: View {
                               "Opens a text chat with up to 20 recent turns. Long messages may be excerpted. The original stays unchanged."))
                     .font(.footnote).foregroundStyle(.secondary)
             } else if !short {
-                Text(words("纯文本对话 · 使用 Mac 上的模型", "Text only · Uses your Mac’s model"))
+                Text(words("纯文本对话 · 使用电脑上的模型", "Text only · Uses your computer’s model"))
                     .font(.footnote).foregroundStyle(.secondary)
             }
             HStack(alignment: .bottom, spacing: 6) {

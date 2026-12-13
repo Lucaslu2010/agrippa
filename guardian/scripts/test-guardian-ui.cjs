@@ -3,9 +3,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { createDOM, decode } = require('../native/macos/tests/ui/dom.cjs');
+const { createDOM, decode } = require('../native/desktop/tests/ui/dom.cjs');
 
-const uiDirectory = path.resolve(__dirname, '../native/macos');
+const uiDirectory = path.resolve(__dirname, '../native/desktop');
 const html = fs.readFileSync(path.join(uiDirectory, 'GuardianUI.html'), 'utf8');
 const { document, root, Element } = createDOM();
 const actions = [], timers = new Map(), mediaListeners = new Map();

@@ -9,6 +9,8 @@ import sqlite3
 import stat
 from pathlib import Path
 
+from .native_files import create_private, private_entry
+
 
 _CODES = {"missing_environment", "install_script", "suspicious_source", "dependency_version", "missing_dependency",
           "os_mismatch", "cpu_mismatch", "missing_executable", "missing_reference", "invalid_manifest",
@@ -22,7 +24,7 @@ class RepairTicketStore:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._check_parent()
         try:
-            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            fd = create_private(self.path)
         except FileExistsError:
             self._check_file()
         else:
@@ -32,12 +34,12 @@ class RepairTicketStore:
 
     def _check_parent(self):
         info = self.path.parent.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+        if not stat.S_ISDIR(info.st_mode) or not private_entry(self.path.parent, info):
             raise PermissionError("ticket directory must be private and owned by the current user")
 
     def _check_file(self):
         info = self.path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) & 0o077:
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not private_entry(self.path, info):
             raise PermissionError("ticket database must be a private, owned regular file")
         return info
 

@@ -20,6 +20,7 @@ from types import SimpleNamespace
 
 import yaml
 
+from .native_files import linked, open_owned
 from .extensions import ExtensionError, _hash, _json, _safe_path
 
 MAX_AGE_DAYS = 7
@@ -35,27 +36,18 @@ def _read_local(home, relative, limit=256 * 1024):
     parts = _safe_path(relative).parts
     # A home may have OS-level aliases (e.g. /var on macOS); the profile itself may not be a link.
     home = Path(home)
-    if home.is_symlink():
+    if linked(home):
         raise ExtensionError('profile home is a symlink')
-    fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        for part in parts[:-1]:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            os.close(fd)
-            fd = child
-        file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-        with os.fdopen(file_fd, 'rb') as inp:
-            before = os.fstat(inp.fileno())
-            if not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid() or before.st_nlink != 1 or before.st_size > limit:
-                raise ExtensionError('local scan input must be a bounded owned regular file')
-            data = inp.read(limit + 1)
-            after = os.fstat(inp.fileno())
-            identity = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
-            if len(data) > limit or identity(before) != identity(after):
-                raise ExtensionError('local scan input changed while reading')
-            return data
-    finally:
-        os.close(fd)
+    with open_owned(home, parts) as inp:
+        before = os.fstat(inp.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > limit:
+            raise ExtensionError('local scan input must be a bounded owned regular file')
+        data = inp.read(limit + 1)
+        after = os.fstat(inp.fileno())
+        identity = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+        if len(data) > limit or identity(before) != identity(after):
+            raise ExtensionError('local scan input changed while reading')
+        return data
 
 
 def profile_environment(home):

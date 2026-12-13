@@ -1567,7 +1567,7 @@ pub async fn run() -> Result<()> {
     let first = args.next();
     if matches!(first.as_deref(), Some("--help" | "-h" | "help")) {
         eprintln!(
-            "Agrippa chat [--zh | --en] [--server HTTPS_ORIGIN]\n    Read and chat with a paired Mac. Sign up on the website.\nagrippa-device bridge [--profile PATH] [--disable-p2p]\nJSON-lines helper: login/resume/devices/sync/ping/logout/shutdown.\nNever pass passwords in argv. Send username/password on private stdin.\nstdout is JSON only. credentials events contain secrets: capture in Keychain, never WebView.\nWithout --profile nothing is persisted. --profile is for private CLI testing (0600).\nOnly HTTPS origins are allowed, except localhost HTTP for tests. Only peer ping/echo and bounded ciphertext blob.get are supported."
+            "Agrippa chat [--zh | --en] [--server HTTPS_ORIGIN]\n    Read and chat with a paired desktop. Sign up on the website.\nagrippa-device bridge [--profile PATH] [--disable-p2p]\nJSON-lines helper: login/resume/devices/sync/ping/logout/shutdown.\nNever pass passwords in argv. Send username/password on private stdin.\nstdout is JSON only. credentials events contain secrets: store in the system vault, never WebView.\nWithout --profile nothing is persisted. --profile is for private CLI testing (0600).\nOnly HTTPS origins are allowed, except localhost HTTP for tests. Only peer ping/echo and bounded ciphertext blob.get are supported."
         );
         return Ok(());
     }

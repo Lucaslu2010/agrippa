@@ -8,8 +8,9 @@ import yaml
 
 from .blocks import atomic_private, read_private
 from .mcp_projection import _read_config
+from .desktop_preferences import disabled_toolsets
 
-_OWNED = {'model', 'fallback_providers', 'toolsets', 'approvals', 'auxiliary'}
+_OWNED = {'agrippa_capabilities', 'model', 'fallback_providers', 'toolsets', 'approvals', 'auxiliary'}
 _FORBIDDEN = {'api_key', 'token', 'password', 'authorization', 'client_secret'}
 
 
@@ -33,8 +34,11 @@ def install_routing(home: Path) -> bool:
     _, desired, _ = _read_config(proposal)
     if set(desired) - _OWNED or not isinstance(desired.get('auxiliary', {}), dict):
         raise ValueError('unsupported native routing proposal')
-    if set(desired.get('auxiliary', {})) - {'approval'}:
-        raise ValueError('native proposal may configure only its approval auxiliary route')
+    auxiliary = desired.get('auxiliary', {})
+    if set(auxiliary) - {'approval', 'title_generation'} or (
+            'title_generation' in auxiliary and auxiliary['title_generation'] != {'enabled': False}):
+        raise ValueError('native proposal can only configure approval or disable duplicate title generation')
+    disabled_toolsets(desired.get('agrippa_capabilities', {}))
     _nonsecret(desired)
     digest = hashlib.sha256(raw).hexdigest().encode()
     applied = home / 'guardian-routing.applied'

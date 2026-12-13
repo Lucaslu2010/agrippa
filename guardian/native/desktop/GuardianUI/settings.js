@@ -20,17 +20,18 @@ function settings() {
   </main>`;
 }
 function credentialMigrationCopy() {
-  return credentialVaultStatus() ? `<p class="caption">${tr("After switching to encrypted credential storage, previously saved model-provider and Agrippa credentials need a one-time re-sign-in. Connect subscriptions or update API keys on the same providers to keep their discovered models, execution routes and approval reviewer routes. Sign in to Agrippa again in Connected mode.")}</p>` : '';
+  return !window.agrippaDesktop && credentialVaultStatus() ? `<p class="caption">${tr("After switching to encrypted credential storage, previously saved model-provider and Agrippa credentials need a one-time re-sign-in. Connect subscriptions or update API keys on the same providers to keep their discovered models, execution routes and approval reviewer routes. Sign in to Agrippa again in Connected mode.")}</p>` : '';
 }
 function credentialVaultNotice() {
   const status = credentialVaultStatus();
+  if (connection.credentialVault?.transient) return `<p class="notice warning" role="status">${tr("No system keyring is available. Sign-in and API keys last only until you quit Agrippa.")}</p>`;
   if (!status || status === 'ready') return '';
   const pending = credentialVaultInFlight;
   const labels = { uninitialized: tr("Set up encrypted credential storage"), authorization_required: tr("Credential storage authorization required"), error: tr("Credential storage unavailable") };
   return `<section class="notice ${status === 'error' ? 'error' : 'warning'}" aria-label="${tr("Encrypted credential storage")}">
-    <h2>${labels[status]}</h2><p>${tr("Authorize encrypted credential storage before signing in or saving keys. macOS may ask once during setup; typical future credential reads are silent in the background. macOS may request authorization again if access changes.")}</p>
+    <h2>${labels[status]}</h2><p>${window.agrippaDesktop ? tr("Unlock your system keyring to save credentials. You can still use a local model without a key.") : tr("Authorize encrypted credential storage before signing in or saving keys. macOS may ask once during setup; typical future credential reads are silent in the background. macOS may request authorization again if access changes.")}</p>
     <p class="caption">${tr("No password or unlock step is required on each normal launch. Local work and keyless endpoints remain available.")}</p>
-    <div role="status" aria-live="polite">${connection.credentialVault.message ? `<p>${esc(tr(connection.credentialVault.message))}</p>` : ''}${pending ? `<p>${tr("Waiting for native authorization. Complete or cancel the macOS request.")}</p>` : ''}</div>
+    <div role="status" aria-live="polite">${connection.credentialVault.message ? `<p>${esc(tr(connection.credentialVault.message))}</p>` : ''}${pending ? `<p>${tr("Complete or cancel the system authorization request.")}</p>` : ''}</div>
     ${uiButton(pending ? tr("Authorizing…") : status === 'error' ? tr("Retry authorization") : tr("Authorize credential storage"), 'authorizeCredentialVault', [], 'primary', pending ? 'disabled' : '')}${credentialMigrationCopy()}
   </section>`;
 }
@@ -58,7 +59,7 @@ function pairedChatSettings() {
   const enabled = connection.pairedChat;
   return '<div class="paired-chat"><div><h3>' + tr("Web and mobile chat") + '</h3><p class="caption">' +
     (enabled ? tr("Sharing is on. Paste the code in Chat on the website or in the mobile app. Sharing ends after 8 hours or on disconnect.")
-      : tr("Read conversations and chat from another screen. This Mac stays in control of its tools and files.")) +
+      : tr("Read conversations and chat from another screen. This computer stays in control of its tools and files.")) +
     '</p></div><div class="row-actions">' +
     button(enabled ? tr("Show pairing code") : tr("Pair a device"), 'companion.pair', {}, { reason: transportReason() }) +
     (enabled ? button(tr("Stop sharing"), 'companion.stop', {}, { className: 'secondary danger' }) : '') +
@@ -165,14 +166,14 @@ function providerFormView() {
     const provider = state.providers.find(item => item.id === providerForm.credentials && item.kind !== 'subscription');
     if (!provider) return '';
     const reason = credentialVaultReason();
-    return `<form id="provider-credentials-form" data-submit="provider-credentials" class="form-panel"><h2>${tr("Update API key ·")} ${esc(provider.title)}</h2><p class="caption">${tr("Update this existing provider without replacing its models or either routing hierarchy.")}</p><label>${tr("New API key")}<input id="provider-credential-key" data-secret="provider" type="password" autocomplete="off" required></label><p class="caption">${tr("The key is sent only to native encrypted credential storage and immediately cleared from this form. Leaving the form clears it too.")}</p>${reason ? `<p class="disabled-reason">${esc(reason)}</p>` : ''}<div class="row-actions"><button type="submit" class="primary" ${reason ? `disabled title="${esc(reason)}"` : ''}>${tr("Save API key")}</button>${uiButton(tr("Cancel"), 'showProviderForm', [null])}</div></form>`;
+    return `<form id="provider-credentials-form" data-submit="provider-credentials" class="form-panel"><h2>${tr("Update API key ·")} ${esc(provider.title)}</h2><p class="caption">${tr("Update this existing provider without replacing its models or either routing hierarchy.")}</p><label>${tr("New API key")}<input id="provider-credential-key" data-secret="provider" type="password" autocomplete="off" required></label><p class="caption">${connection.credentialVault?.transient ? tr("This key stays in memory until you quit Agrippa.") : tr("The key is sent only to native encrypted credential storage and immediately cleared from this form. Leaving the form clears it too.")}</p>${reason ? `<p class="disabled-reason">${esc(reason)}</p>` : ''}<div class="row-actions"><button type="submit" class="primary" ${reason ? `disabled title="${esc(reason)}"` : ''}>${tr("Save API key")}</button>${uiButton(tr("Cancel"), 'showProviderForm', [null])}</div></form>`;
   }
   if (providerForm === 'codex') return `<section class="form-panel"><h2>${tr("ChatGPT or Codex subscription")}</h2><p>${tr("Start a fresh device-code sign-in. Agrippa never reads your Codex CLI credentials.")}</p><div class="row-actions">${uiButton(tr("Continue with OpenAI"), 'createCodexProvider', [], 'primary', credentialVaultReason() ? `disabled title="${esc(credentialVaultReason())}"` : '')}${uiButton(tr("Cancel"), 'showProviderForm', [null])}</div></section>`;
   if (providerForm === 'claude') return `<section class="form-panel"><h2>${tr("Claude subscription setup")}</h2><p>${tr("Complete")} <code>claude setup-token</code> ${tr("in your own Terminal, then add the appropriate endpoint and token using the API form. Agrippa does not run this command or read existing credentials.")}</p><div class="row-actions">${uiButton(tr("Copy setup command"), 'copySetupCommand')}${uiButton(tr("Add endpoint"), 'showProviderForm', ['endpoint'], 'primary')}${uiButton(tr("Close"), 'showProviderForm', [null])}</div></section>`;
   return `<form id="provider-form" data-submit="endpoint" class="form-panel"><h2>${tr("Add API endpoint")}</h2><div class="formgrid">
     <label>${tr("Provider name")}<input id="provider-name" data-draft="provider-name" placeholder="${tr("Local runtime or API provider")}" required></label>
     <label>${tr("Endpoint URL")}<input id="provider-endpoint" data-draft="provider-endpoint" type="url" placeholder="http://127.0.0.1:1234/v1" required></label>
-    <label>${tr("API key")}<input id="provider-key" data-secret="provider" type="password" autocomplete="off" placeholder="${tr("Optional; encrypted storage by native")}"></label>
+    <label>${tr("API key")}<input id="provider-key" data-secret="provider" type="password" autocomplete="off" placeholder="${connection.credentialVault?.transient ? tr("Optional · this launch only") : tr("Optional; encrypted storage by native")}"></label>
     <label>${tr("API adapter")}<select id="provider-adapter" data-draft="provider-adapter"><option value="openai_compatible">${tr("OpenAI-compatible")}</option><option value="anthropic">${tr("Anthropic Messages API")}</option></select></label>
     </div><p class="caption">${tr("The key stays only in this form until submitted, then is cleared. Leaving the form clears it too.")}</p><div class="row-actions"><button type="submit" class="primary">${tr("Add endpoint")}</button>${uiButton(tr("Cancel"), 'showProviderForm', [null])}</div></form>`;
 }
@@ -387,17 +388,21 @@ function models() {
 }
 function agentSettings() {
   const capabilities = state.capabilities || {};
+  const busy = routeBusyReason();
+  const retained = item => !window.agrippaDesktop && !item.owner ?
+    `<p class="caption">${tr("Saved in an earlier version. Edit and save to include this item in your work conversations.")}</p>` : '';
   const controls = [
-    ['files', tr("Files"), tr("Inspect ordinary local files. Private key and credential stores remain blocked.")],
-    ['terminal', tr("Terminal"), tr("Commands requiring approval are reviewed or shown for your decision.")],
+    ['files', tr("Files"), tr("Allow file tools to read, search and edit project files.")],
+    ['terminal', tr("Terminal"), tr("Allow terminal commands and code execution. Commands that need approval wait for review.")],
     ['memory', tr("Memory"), tr("Retain durable preferences and facts between conversations.")],
     ['skills', tr("Skills"), tr("Use reusable, human-readable workflows.")],
-  ].map(([name, title, description]) => `<div class="pref"><div><strong>${title}</strong><p class="caption">${description}</p></div>${button(capabilities[name] !== false ? tr("Enabled") : tr("Disabled"), 'capability.toggle', { name })}</div>`).join('');
-  const memories = list(state.memories).map(memory => `<div class="resource-row"><p>${esc(memory.text)}</p><div class="row-actions">${uiButton(tr("Edit"), 'editMemory', [memory.id])}${button(tr("Forget"), 'memory.delete', { id: memory.id }, { className: 'secondary danger' })}</div></div>`).join('');
-  const skills = list(state.skills).map(skill => `<article class="resource-row stack"><div class="section-heading"><div><h3>${esc(skill.name)} <span class="badge">${skill.enabled ? tr("Enabled") : tr("Disabled")}</span></h3><p class="caption">${tr("Used")} ${esc(skill.usageCount || 0)} ${tr("times")}</p></div><div class="row-actions">${button(skill.enabled ? tr("Turn off") : tr("Turn on"), 'skill.toggle', { id: skill.id })}${uiButton(tr("Edit"), 'editSkill', [skill.id])}${button(tr("Delete"), 'skill.delete', { id: skill.id }, { className: 'secondary danger' })}</div></div><pre class="skill-content">${esc(skill.content)}</pre></article>`).join('');
+  ].map(([name, title, description]) => `<div class="pref"><div><strong>${title}</strong><p class="caption">${description}</p></div>${button(capabilities[name] !== false ? tr("Enabled") : tr("Disabled"), 'capability.toggle', { name }, { reason: busy })}</div>`).join('');
+  const memories = list(state.memories).map(memory => `<div class="resource-row"><div><p>${esc(memory.text)}</p>${retained(memory)}</div><div class="row-actions">${uiButton(tr("Edit"), 'editMemory', [memory.id])}${button(tr("Forget"), 'memory.delete', { id: memory.id }, { className: 'secondary danger' })}</div></div>`).join('');
+  const skills = list(state.skills).map(skill => `<article class="resource-row stack"><div class="section-heading"><div><h3>${esc(skill.name)} <span class="badge">${skill.enabled ? tr("Enabled") : tr("Disabled")}</span></h3>${retained(skill)}</div><div class="row-actions">${button(skill.enabled ? tr("Turn off") : tr("Turn on"), 'skill.toggle', { id: skill.id })}${uiButton(tr("Edit"), 'editSkill', [skill.id])}${button(tr("Delete"), 'skill.delete', { id: skill.id }, { className: 'secondary danger' })}</div></div><pre class="skill-content">${esc(skill.content)}</pre></article>`).join('');
   const activity = list(state.activities).slice(0, 12).map(item => `<div class="resource-row"><div><strong>${esc(item.tool)}</strong><p class="caption">${esc(item.summary)}</p></div><span class="badge">${esc(tr(item.state) || tr("Unknown"))}</span></div>`).join('');
   return `<p class="lede">${tr("Control the desktop agent, its saved context and synchronized extensions.")}</p>
     <section class="settings-section"><h2>${tr("Capabilities")}</h2><div class="prefs">${controls}</div><div class="pref"><div><strong>${tr("Smart Approval")}</strong><p class="caption">${tr("Configured reviewers may approve commands. If review is unavailable, you decide.")}</p></div>${button(state.preferences.autoMode ? tr("Enabled") : tr("Disabled"), 'preference.update', { autoMode: !state.preferences.autoMode })}</div>${uiButton(tr("Configure reviewer routes"), 'openView', ['settings', 'models'])}</section>
+    <p class="caption">${tr("Your selected model receives enabled notes and skills for regular work conversations in this profile. Keep secrets out. Branches, side tasks and paired text chats do not receive these settings.")}</p>
     <section class="settings-section"><div class="section-heading"><h2>${tr("Persistent memory")}</h2>${uiButton(tr("Add memory"), 'addMemory')}</div>${memories || `<p class="empty-row">${tr("No saved memories yet.")}</p>`}</section>
     <section class="settings-section"><div class="section-heading"><h2>${tr("Reusable skills")}</h2>${uiButton(tr("Create skill"), 'addSkill')}</div>${skills || `<p class="empty-row">${tr("No reusable skills yet.")}</p>`}</section>
     ${extensionPanel()}<section class="settings-section"><h2>${tr("Recent agent activity")}</h2><p class="caption">${tr("Showing the latest 12 activities. Native retains up to 120 locally.")}</p>${activity || `<p class="empty-row">${tr("No agent activity yet.")}</p>`}</section>`;
@@ -406,7 +411,7 @@ function appearance() {
   const preferences = state.preferences;
   const option = (value, label, current) => `<option value="${value}" ${value === current ? 'selected' : ''}>${label}</option>`;
   return `<div class="prefs">
-    <label class="pref"><span><strong>${tr("Theme")}</strong><span class="caption">${tr("System follows your Mac’s light or dark appearance.")}</span></span><select id="appearance" data-preference="appearance">${[['system', tr('Follow system')], ['light', tr("Light")], ['dark', tr("Dark")]].map(([value, label]) => option(value, label, preferences.appearance || 'system')).join('')}</select></label>
+    <label class="pref"><span><strong>${tr("Theme")}</strong><span class="caption">${tr("System follows the device’s light or dark appearance.")}</span></span><select id="appearance" data-preference="appearance">${[['system', tr('Follow system')], ['light', tr("Light")], ['dark', tr("Dark")]].map(([value, label]) => option(value, label, preferences.appearance || 'system')).join('')}</select></label>
     <label class="pref"><span><strong>${tr("Sidebar density")}</strong><span class="caption">${tr("Adjust conversation row spacing.")}</span></span><select id="density" data-preference="density">${[['comfortable', tr("Comfortable")], ['compact', tr("Compact")]].map(([value, label]) => option(value, label, preferences.density || 'comfortable')).join('')}</select></label>
     <label class="pref"><span><strong>${tr("Reduced motion")}</strong><span class="caption">${tr("System reduced-motion preferences are always respected.")}</span></span><input id="reduced-motion" type="checkbox" data-preference="reducedMotion" ${preferences.reducedMotion ? 'checked' : ''}></label>
     <label class="pref"><span><strong>${tr("Notifications")}</strong><span class="caption">${tr("Task completion, failure and fallback notifications.")}</span></span><input id="notifications" type="checkbox" data-preference="notifications" ${preferences.notifications !== false ? 'checked' : ''}></label>

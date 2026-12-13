@@ -9,6 +9,17 @@ from .blocks import atomic_private, canonical, identifier, private_dir, read_pri
 from .extensions import ExtensionError, ExtensionRegistry
 
 
+def _recapture_unchanged_files(registry, baseline, store):
+    current = registry.capture(store=store)
+
+    def inventory(descriptor):
+        return [(row['path'], row['size'], row['sha256'], row['mode']) for row in descriptor['files']]
+
+    if inventory(current) != inventory(baseline):
+        raise ExtensionError('managed roots changed during archive key rotation')
+    return current
+
+
 class ExtensionSync:
     def __init__(self, service, roots, route=None, advisory=None):
         self.service, self.roots = service, roots
@@ -26,11 +37,17 @@ class ExtensionSync:
             self._application_status('incomplete')
 
     def _save(self):
+        if self.registry is not None:
+            self.state['key_id'] = self.registry.store.key_id
         atomic_private(self.path, canonical(self.state))
 
     def _registry(self):
         if self.registry is None:
-            self.registry = ExtensionRegistry(self.roots, self.service.replica.store(),
+            replica = self.service.replica
+            key_id = self.state.get('key_id')
+            if not key_id and 'local_revision' in self.state:
+                key_id = max(filter(replica.vault.is_legacy, replica.vault.key_ids()), default=None)
+            self.registry = ExtensionRegistry(self.roots, replica.store(key_id),
                                              self.service.root / 'extensions',
                                              self.service.device, self.service.account,
                                              baseline_roots={'skills': Path(__file__).resolve().parent.parent / 'skills'})
@@ -94,11 +111,15 @@ class ExtensionSync:
         self.service.extension_status = {'status': 'active', 'revision': revision}
         return True
 
-    def _publish(self, descriptor, expected):
+    def _publish(self, registry, descriptor, expected):
         service = self.service
+        store = registry.store
+        if store.read_only:
+            store = service.replica.store()
+            descriptor = _recapture_unchanged_files(registry, descriptor, store)
         body = {'version': 1, 'account_id': service.account, 'scope': 'account-extensions',
                 'extension': descriptor, 'content_blocks': descriptor['blocks']}
-        encoded = service.replica.encode(body, 'account-extensions', self.registry.store.key_id)
+        encoded = service.replica.encode(body, 'account-extensions', store.key_id)
         return service.backend('extension.publish', {'expected_revision': expected, **encoded})
 
     def _descriptor(self, revision):
@@ -224,8 +245,9 @@ class ExtensionSync:
                 if new_head:
                     body, store = service.replica.decode(head, 'account-extensions')
                     descriptor = body['extension']
-                    registry.store = store
-                    registry.stage(descriptor)
+                    registry.stage(descriptor, store=store)
+                    if store.key_id != registry.store.key_id:
+                        local = _recapture_unchanged_files(registry, local, store)
                 else:
                     _, descriptor = self._descriptor(self.state['candidate'])
                 # A first connection with nonempty local roots is not consent to
@@ -236,6 +258,9 @@ class ExtensionSync:
                                                 'pending_revision': descriptor['revision']}
                     service.notify(service.status())
                     return
+                if new_head and store.key_id != registry.store.key_id:
+                    registry.store = store
+                    self.state['local_revision'] = local['revision']
                 result = self._scan_candidate(descriptor['revision'])
                 service.extension_status = {'revision': self._applied_revision(),
                                             'pending_revision': descriptor['revision'],
@@ -260,7 +285,7 @@ class ExtensionSync:
                 service.extension_status['status'] = 'conflict'
                 service.notify(service.status())
                 return
-            self._publish(local, head.get('revision'))
+            self._publish(registry, local, head.get('revision'))
             # Remember the local baseline, NEVER a merely received candidate.
             # The next tick scans the writer's own revision just like any receiver.
             self.state['local_revision'] = local['revision']
@@ -299,7 +324,8 @@ class ExtensionSync:
                 repair = ExtensionRegistry(roots, registry.store,
                                             self.service.root / ('repair-state-' + ticket_id),
                                             self.service.device, self.service.account)
-                repairs[ticket_id] = {'baseline': repair.capture()['revision'], 'head': head['revision']}
+                repairs[ticket_id] = {'baseline': repair.capture()['revision'], 'head': head['revision'],
+                                      'key_id': registry.store.key_id}
                 self._save()
             return base
 
@@ -308,7 +334,8 @@ class ExtensionSync:
         for ticket_id, state in self.state.get('repairs', {}).items():
             base = self.service.root / 'repair-workspaces' / identifier(ticket_id)
             roots = {name: base / name for name in self.roots}
-            repair = ExtensionRegistry(roots, registry.store,
+            store = self.service.replica.store(state.setdefault('key_id', registry.store.key_id))
+            repair = ExtensionRegistry(roots, store,
                                         self.service.root / ('repair-state-' + ticket_id),
                                         self.service.device, self.service.account)
             descriptor = repair.capture()
@@ -318,7 +345,7 @@ class ExtensionSync:
                 self.service.extension_status['status'] = 'conflict'
                 self.service.notify(self.service.status())
                 return True
-            published = self._publish(descriptor, state['head'])
+            published = self._publish(repair, descriptor, state['head'])
             state.update({'baseline': descriptor['revision'], 'head': published['revision']})
             self._save()
             return True

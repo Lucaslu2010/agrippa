@@ -19,8 +19,8 @@ struct MobileIntegration {
         let user = try await client.account(token)
         guard user.username == input.username else { throw ServiceIssue("account") }
         await model.findDevices()
-        guard let mac = model.shareable.first else { throw ServiceIssue("devices") }
-        await model.pair(mac, code: input.code)
+        guard let desktop = model.shareable.first else { throw ServiceIssue("devices") }
+        await model.pair(desktop, code: input.code)
         guard model.threads.count == 2 else { throw ServiceIssue("pair") }
         await model.select(model.threads.last)
         for _ in 0..<15 where model.before != nil { await model.earlier() }
@@ -42,6 +42,6 @@ struct MobileIntegration {
         await model.logout()
         do { _ = try await client.account(token); throw ServiceIssue("logout") }
         catch let issue as ServiceIssue where issue.error == "expired" {}
-        print("PASS native Swift account + Rust relay/device + desktop CryptoKit: login, list, page, read, continue, send, logout")
+        print("PASS native Swift account + Rust relay/device + paired desktop: login, list, page, read, continue, send, logout")
     }
 }

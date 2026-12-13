@@ -10498,6 +10498,29 @@
         "title": "DelegationStatusResult",
         "type": "object"
       },
+      "DesktopContext": {
+        "additionalProperties": false,
+        "properties": {
+          "memory": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 200,
+            "title": "Memory",
+            "type": "array"
+          },
+          "skills": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 200,
+            "title": "Skills",
+            "type": "array"
+          }
+        },
+        "title": "DesktopContext",
+        "type": "object"
+      },
       "DiagnosticsShareNousParams": {
         "additionalProperties": false,
         "properties": {
@@ -30566,6 +30589,17 @@
             "minLength": 1,
             "title": "Conversation Id",
             "type": "string"
+          },
+          "desktop_context": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DesktopContext"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "text": {
             "maxLength": 1048576,

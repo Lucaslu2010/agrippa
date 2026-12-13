@@ -1,7 +1,7 @@
 //! Terminal reader for the same opt-in text protocol used on iOS and the web.
 use crate::client::{Api, DEFAULT_SERVER};
 use aes_gcm::{
-    Aes128Gcm, KeyInit, Nonce,
+    Aes256Gcm, KeyInit, Nonce,
     aead::{Aead, Payload},
 };
 use agrippa_protocol::Credentials;
@@ -45,7 +45,7 @@ struct Reply {
 
 struct Pair {
     device: String,
-    aes: Aes128Gcm,
+    aes: Aes256Gcm,
 }
 impl Pair {
     fn new(device: String, code: &str) -> Result<Self> {
@@ -55,20 +55,20 @@ impl Pair {
                 .collect::<String>(),
         );
         ensure!(
-            compact.len() == 32 && compact.bytes().all(|c| c.is_ascii_hexdigit()),
-            "Invalid pairing code / 配对码格式错误"
+            compact.len() == 64 && compact.bytes().all(|c| c.is_ascii_hexdigit()),
+            "Enter the 64-digit hexadecimal pairing code. If your computer shows a shorter code, update the desktop app and restart sharing. / 请输入 64 位十六进制配对码。如果电脑显示旧的短码，请更新桌面端并重新开启共享。"
         );
-        let mut key = Zeroizing::new([0u8; 16]);
+        let mut key = Zeroizing::new([0u8; 32]);
         for (i, byte) in key.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&compact[2 * i..2 * i + 2], 16)?;
         }
         Ok(Self {
             device,
-            aes: Aes128Gcm::new((&*key).into()),
+            aes: Aes256Gcm::new((&*key).into()),
         })
     }
     fn aad(&self, id: &str, direction: &str) -> String {
-        format!("agrippa-companion-v1\n{direction}\n{}\n{id}", self.device)
+        format!("agrippa-companion-v2\n{direction}\n{}\n{id}", self.device)
     }
     fn seal(&self, id: &str, data: &[u8], direction: &str) -> Result<String> {
         ensure!(
@@ -125,9 +125,20 @@ fn safe(text: &str) -> String {
         })
         .collect()
 }
-fn input(label: &str) -> Result<String> {
+fn show_prompt(label: &str) -> io::Result<()> {
     print!("{label}");
-    io::stdout().flush()?;
+    io::stdout().flush()
+}
+
+fn hidden_input(label: &str) -> io::Result<String> {
+    // Rust's terminal stdout supports Unicode on Windows, even when CONOUT$
+    // interprets plain UTF-8 writes using a different console code page.
+    show_prompt(label)?;
+    rpassword::read_password()
+}
+
+fn input(label: &str) -> Result<String> {
+    show_prompt(label)?;
     let mut value = String::new();
     ensure!(io::stdin().read_line(&mut value)? > 0, "Input closed");
     Ok(value.trim().to_owned())
@@ -170,8 +181,8 @@ impl Reader<'_> {
                 ),
                 _ => localized(
                     self.zh,
-                    "会话暂时不可用。请检查 Mac。",
-                    "Unavailable. Check your Mac.",
+                    "会话暂时不可用。请检查电脑。",
+                    "Unavailable. Check your computer.",
                 ),
             };
             bail!("{text}");
@@ -425,8 +436,8 @@ async fn connect(api: &Api, token: &str, zh: bool) -> Result<()> {
             "\n{}",
             localized(
                 zh,
-                "在 Mac 上打开 Agrippa → 设置 → 连接 → 配对设备，开启共享。",
-                "On your Mac, open Agrippa → Settings → Connection → Pair a device and enable sharing."
+                "在电脑上打开 Agrippa → 设置 → 连接 → 配对设备，开启共享。",
+                "On your computer, open Agrippa → Settings → Connection → Pair a device and enable sharing."
             )
         );
         for (index, d) in devices.iter().enumerate() {
@@ -454,7 +465,7 @@ async fn connect(api: &Api, token: &str, zh: bool) -> Result<()> {
         else {
             continue;
         };
-        let code = Zeroizing::new(rpassword::prompt_password(localized(
+        let code = Zeroizing::new(hidden_input(localized(
             zh,
             "配对码（隐藏输入）> ",
             "Pairing code (hidden) > ",
@@ -481,8 +492,8 @@ async fn connect(api: &Api, token: &str, zh: bool) -> Result<()> {
                     "{}",
                     localized(
                         zh,
-                        "请检查 Mac 的连接和配对码。",
-                        "Check the connection and pairing code on your Mac."
+                        "请检查电脑的连接和配对码。",
+                        "Check the connection and pairing code on your computer."
                     )
                 );
             }
@@ -508,7 +519,7 @@ pub async fn run() -> Result<()> {
             }
             "-h" | "--help" => {
                 println!(
-                    "Agrippa chat [--zh | --en] [--server HTTPS_ORIGIN]\nRead and chat with an online Mac. Sign up on the web. Password and pairing code are prompted privately."
+                    "Agrippa chat [--zh | --en] [--server HTTPS_ORIGIN]\nRead and chat with an online desktop. Sign up on the web. Password and pairing code are prompted privately."
                 );
                 return Ok(());
             }
@@ -530,7 +541,7 @@ pub async fn run() -> Result<()> {
     if username.is_empty() {
         return Ok(());
     }
-    let password = rpassword::prompt_password(localized(
+    let password = hidden_input(localized(
         zh,
         "账户密码（隐藏输入）> ",
         "Account password (hidden) > ",
@@ -569,9 +580,18 @@ mod tests {
 
     #[test]
     fn only_accept_replies_to_the_current_device_and_request() -> Result<()> {
-        let code = "aBcd1234-5678-1234-9876-abcdefff0123";
+        let code =
+            "0001-0203-0405-0607-0809-0a0b-0C0d-0E0f-1011-1213-1415-1617-1819-1a1b-1c1d-1e1f";
         let peer = Pair::new("host".into(), code)?;
         let reader = Pair::new("host".into(), &code.replace('-', " ").to_ascii_uppercase())?;
+        let vector_id = "a26cbf89-fc7d-44d6-9632-0aabd0849928";
+        let aes256_v2_aad =
+            "ECEyQ1RldoeYqbrLPS0T1KiDMkUs7_4agyFlVL8HIslpBnW2QT9Q-tb0uof-FlJ-MDnhO1V_";
+        let aes256_v1_aad =
+            "ECEyQ1RldoeYqbrLPS0T1KiDMkUs7_4agyFlVL8HIslpBnW2QT8D5ygEnIZ6fR8SMXjncImO";
+        assert!(reader.open(vector_id, aes256_v2_aad)?.more);
+        assert!(reader.open(vector_id, aes256_v1_aad).is_err());
+
         let id = Uuid::new_v4().to_string();
         let data = br#"{"threads":[],"more":true}"#;
         let request = peer.seal(&id, data, "request")?;
@@ -584,7 +604,9 @@ mod tests {
                 .open(&id, &response)
                 .is_err()
         );
-        assert!(Pair::new("host".into(), "abc").is_err());
+        for invalid in ["abc", &"a".repeat(32), &"g".repeat(64), &"f".repeat(65)] {
+            assert!(Pair::new("host".into(), invalid).is_err());
+        }
         assert!(reader.open(&id, "short").is_err());
         Ok(())
     }

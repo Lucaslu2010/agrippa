@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from functools import wraps
+from .native_files import linked
 from contextvars import copy_context
 import hashlib
 import json
@@ -216,9 +217,10 @@ class SyncService:
             try:
                 for logical in list(self.watchers):
                     self.renew(logical)
-                self.replica.refresh_keys()
                 result = self.backend('events.poll', {'cursor': self.cursor, 'limit': 100})
                 changed = result.get('events', [])
+                if any(event['kind'] in {'key.register', 'key.share'} for event in changed):
+                    self.replica.refresh_keys()
                 self.cursor = result.get('cursor', self.cursor)
                 if self.extension_sync is not None:
                     self.sync_extensions()
@@ -276,7 +278,7 @@ class SyncService:
     def create(self, logical: str, cwd: str, title: str, messages: list, workspace_id=None):
         self._ensure_open()
         path = Path(cwd).absolute()
-        if not path.is_dir() or path.is_symlink():
+        if not path.is_dir() or linked(path):
             raise ValueError('choose a real local workspace directory')
         if logical in self.records:
             record = self.records[logical]
@@ -301,10 +303,7 @@ class SyncService:
             self.failures.pop(logical, None)
             self._save(); self._watch(logical)
             return self._response(logical)
-        if not self.replica.vault.key_ids():
-            # Creating a new local workspace is explicit. Its new archive key is
-            # not an authorization to decrypt any pre-existing account history.
-            self.replica.vault.create_key()
+        key_id = self.replica.new_workspace_key()
         metadata = self.backend('session.create', {'session_id': logical,
                                 'workspace_id': workspace_id or _namespace(str(path)),
                                 'executor': 'hermes', 'runtime_version': RUNTIME_VERSION})
@@ -317,7 +316,7 @@ class SyncService:
                                  'stored_session_id': created['stored_session_id'],
                                  'runtime_session_id': created['session_id'], 'cwd': str(path),
                                  'title': title[:200], 'epoch': claimed['epoch'], 'revision': None,
-                                 'key_id': self.replica.vault.key_ids()[-1], 'workspace': None,
+                                 'key_id': key_id, 'workspace': None,
                                  'extension_revision': self.extension_status.get('revision'),
                                  'runtime_fingerprint': runtime_fingerprint()}
         _bind(self, logical, created['stored_session_id'])
@@ -334,7 +333,7 @@ class SyncService:
         from guardian_harness.pending_publication import finish
         self._ensure_open()
         path = Path(cwd)
-        if not path.is_absolute() or not path.is_dir() or path.is_symlink():
+        if not path.is_absolute() or not path.is_dir() or linked(path):
             raise ValueError('choose a real absolute local workspace')
         state = export_session(self.db_path, stored_id)
         has_history = any(segment['messages'] for segment in state['segments'])
@@ -355,8 +354,7 @@ class SyncService:
             claimed = self.backend('session.claim', {'session_id': logical, 'expected_revision': meta['revision']})
             record = dict(self.records[logical], epoch=claimed['epoch'], runtime_session_id=runtime_session_id)
         else:
-            if not self.replica.vault.key_ids():
-                self.replica.vault.create_key()
+            key_id = self.replica.new_workspace_key()
             meta = self.backend('session.create', {'session_id': logical,
                                 'workspace_id': workspace_id or _namespace(str(path)),
                                 'executor': 'hermes', 'runtime_version': RUNTIME_VERSION})
@@ -366,7 +364,7 @@ class SyncService:
             record = {'logical_session_id': logical, 'workspace_id': meta['workspace_id'],
                       'stored_session_id': stored_id, 'runtime_session_id': runtime_session_id,
                       'cwd': str(path), 'title': title[:200], 'epoch': claimed['epoch'],
-                      'revision': None, 'key_id': self.replica.vault.key_ids()[-1], 'workspace': None,
+                      'revision': None, 'key_id': key_id, 'workspace': None,
                       'extension_revision': self.extension_status.get('revision'),
                       'runtime_fingerprint': runtime_fingerprint()}
         # Bind before checkpoint: failures then fence the existing agent too.
@@ -400,16 +398,20 @@ class SyncService:
             finish(self, logical)
             record = self.records[logical]
             state = export_session(self.db_path, record['stored_session_id'])
-            workspace = self._new_workspace(logical, record['cwd'], record['key_id'])
+            key_id = record['key_id']
+            if self.replica.vault.is_legacy(key_id):
+                key_id = self.replica.vault.write_key_id()
+            workspace = self._new_workspace(logical, record['cwd'], key_id)
             descriptor = workspace.capture(record.get('workspace'))
             state_bytes = canonical(state)
             digest = hashlib.sha256(state_bytes).hexdigest()
-            if record.get('revision') and record.get('state_digest') == digest and descriptor == record.get('workspace'):
+            if (key_id == record['key_id'] and record.get('revision') and
+                    record.get('state_digest') == digest and descriptor == record.get('workspace')):
                 self.failures.pop(logical, None)
                 if logical not in self.watchers:
                     self._watch(logical)
                 return {'revision': record['revision']}
-            store = self.replica.store(record['key_id'])
+            store = self.replica.store(key_id)
             state_chunks = store.pack(state_bytes)
             content = sorted(set(descriptor['blocks']) | set(state_chunks))
             body = {'version': 1, 'account_id': self.account, 'scope': logical,
@@ -418,7 +420,7 @@ class SyncService:
                     'parent': record.get('revision'),
                     'epoch': record['epoch'], 'workspace': descriptor, 'state_chunks': state_chunks,
                     'extension_revision': record.get('extension_revision'), 'content_blocks': content}
-            encoded = self.replica.encode(body, logical, record['key_id'], lambda: self.renew(logical))
+            encoded = self.replica.encode(body, logical, key_id, lambda: self.renew(logical))
             stage(self, logical, encoded, descriptor, digest)
             metadata = finish(self, logical)
             self.failures.pop(logical, None)
@@ -526,8 +528,8 @@ class SyncService:
         from guardian_harness.session_adapter import import_session
         self._ensure_open()
         target = Path(cwd)
-        if (not target.is_absolute() or target.exists() or target.is_symlink()
-                or not target.parent.is_dir() or target.parent.is_symlink()):
+        if (not target.is_absolute() or target.exists() or linked(target)
+                or not target.parent.is_dir() or linked(target.parent)):
             raise RecoveryBlocked('destination')
         meta, record, body, store, state, origin = self._recovery_material(logical, expected_revision)
         needed_extension = body.get('extension_revision')

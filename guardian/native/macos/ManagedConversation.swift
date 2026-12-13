@@ -200,7 +200,7 @@ final class ManagedConversationCoordinator {
         candidate.sessions[index].messages.append(reply)
         guard commit(candidate) else { return }
         turnStarted(id)
-        var params: Reply = ["conversation_id": id, "title": selected.title,
+        var params: Reply = ["conversation_id": id, "title": String(selected.title.prefix(200)),
             "require_existing": selected.canonicalBinding != nil || selected.fork != nil,
             "cwd": selected.workspacePath ?? FileManager.default.homeDirectoryForCurrentUser.path]
         if selected.canonicalBinding == nil && selected.fork == nil {
@@ -221,8 +221,15 @@ final class ManagedConversationCoordinator {
             if let parent = result["parent_conversation_id"] as? String { next.sessions[i].canonicalParentID = parent }
             guard self.commit(next) else { return }
             self.bind(id, runtime)
-            self.invoke(intent, method: "agrippa.conversation.submit", params: ["conversation_id": id,
-                "operation_id": intent.id, "text": text, "purpose": purpose])
+            var submission: Reply = ["conversation_id": id, "operation_id": intent.id, "text": text, "purpose": purpose]
+            if purpose == "normal", selected.fork == nil, selected.canonicalParentID == nil {
+                let memories = next.memories.filter { $0.owner == expectedOwner }.prefix(200).map(\.text)
+                let skills = next.skills.filter { $0.owner == expectedOwner && $0.enabled }
+                    .prefix(200).map { $0.name + "\n" + $0.content }
+                submission["desktop_context"] = ["memory": next.capabilities.memory ? memories : [],
+                                                 "skills": next.capabilities.skills ? skills : []]
+            }
+            self.invoke(intent, method: "agrippa.conversation.submit", params: submission)
         }
     }
     private func invoke(_ intent: ConversationIntent, method: String, params: Reply) {

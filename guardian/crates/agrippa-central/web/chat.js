@@ -38,16 +38,17 @@ class AgrippaChat {
   failure(error) {
     const {t} = this;
     return ({
-      pairing_required: t('配对码无效或已过期。请在 Mac 上重新查看配对码。','Invalid or expired code. Check the code on your Mac.'),
+      pairing_code_format: t('请输入 64 位十六进制配对码。如果电脑显示旧的短码，请更新桌面端并重新开启共享。','Enter the 64-digit hexadecimal pairing code. If your computer shows a shorter code, update the desktop app and restart sharing.'),
+      pairing_required: t('配对码无效或已过期。请在电脑上重新查看配对码。','Invalid or expired code. Check the code on your computer.'),
       clock: t('设备时间不同步，请检查日期和时间。','Check the date and time on both devices.'),
-      offline: t('Mac 没有响应，请确认它仍在线。','Your Mac did not respond. Check that it is online.'),
+      offline: t('电脑没有响应，请确认它仍在线。','Your computer did not respond. Check that it is online.'),
       busy: t('对话正在处理其他请求，请稍后重试。','This conversation is busy. Try again shortly.'),
-      unavailable: t('Mac 已断开、停止共享，或对话已不可用。','Your Mac disconnected, stopped sharing or the conversation is unavailable.'),
+      unavailable: t('电脑已断开、停止共享，或对话已不可用。','Your computer disconnected, stopped sharing or the conversation is unavailable.'),
       changed: t('对话已更新。请查看最新内容后再发送。','The conversation changed. Check the latest messages before sending.'),
       read_only: t('这个工作会话只能查看。请另开纯文本对话。','This is a work thread. Continue in a new text chat.'),
       invalid_text: t('单条消息不能超过 16 KB。','Each message must be 16 KB or less.'),
-      model: t('请先在 Mac 上配置可用的模型。','Set up a model on your Mac first.'),
-      storage: t('Mac 无法保存这条消息，请检查本机存储。','Your Mac could not save this message. Check its storage.'),
+      model: t('请先在电脑上配置可用的模型。','Set up a model on your computer first.'),
+      storage: t('电脑无法保存这条消息，请检查本机存储。','Your computer could not save this message. Check its storage.'),
       browser: t('请使用新版浏览器和 HTTPS 进行配对。','Open this page over HTTPS in a current browser to pair.')
     })[error.message] || this.errorMessage(error);
   }
@@ -55,8 +56,8 @@ class AgrippaChat {
     const {t,esc} = this;
     const epoch = ++this.epoch;
     this.page.innerHTML = `<section class="auth content pair">
-      <h1>${t('连接你的 Mac','Connect to your Mac')}</h1>
-      <p>${t('在 Mac 上打开 Agrippa，进入「设置 → 连接 → 配对设备」，开启共享并复制配对码。','On your Mac, open Agrippa → Settings → Connection → Pair a device. Enable sharing and copy the code.')}</p>
+      <h1>${t('连接你的电脑','Connect to your computer')}</h1>
+      <p>${t('在电脑上打开 Agrippa，进入「设置 → 连接 → 配对设备」，开启共享并复制配对码。','On your computer, open Agrippa → Settings → Connection → Pair a device. Enable sharing and copy the code.')}</p>
       <div id="pair-form" aria-live="polite">${t('正在查找可配对的设备…','Looking for available devices…')}</div>
       <div class="row"><button id="find" class="link">${t('重新查找','Refresh devices')}</button><a href="#devices">${t('管理设备','Manage devices')}</a></div></section>`;
     this.node('find').onclick = () => this.pair(preferred);
@@ -66,9 +67,9 @@ class AgrippaChat {
       if (epoch !== this.epoch) return;
       const available = devices.filter(d => d.chat_available && d.online);
       if (!available.length) {
-        box.innerHTML = `<div class="onboard"><h2>${t('还没有可配对的 Mac','No Mac is sharing yet')}</h2>
-          <p>${devices.length ? t('请保持 Mac 在线，开启共享后点击「重新查找」。','Keep your Mac online. Enable sharing, then refresh devices.')
-          : t('先在 Mac 上登录同一账户，再开启共享。','Sign in to the same account on your Mac first.')}</p>
+        box.innerHTML = `<div class="onboard"><h2>${t('还没有可配对的电脑','No computer is sharing yet')}</h2>
+          <p>${devices.length ? t('请保持电脑在线，开启共享后点击「重新查找」。','Keep your computer online. Enable sharing, then refresh devices.')
+          : t('先在电脑上登录同一账户，再开启共享。','Sign in to the same account on your computer first.')}</p>
           ${!devices.length ? `<a href="#download">${t('下载桌面端','Download the desktop app')} →</a>` : ''}</div>`;
         return;
       }
@@ -76,7 +77,7 @@ class AgrippaChat {
         <label for="host">${t('在线设备','Online device')}</label>
         <select id="host">${available.map((d,i) => `<option value="${i}" ${preferred === d.id ? 'selected' : ''}>${esc(d.name)}</option>`).join('')}</select>
         <label for="code">${t('配对码','Pairing code')}</label>
-        <input id="code" type="password" minlength="32" maxlength="80" autocomplete="off" spellcheck="false" placeholder="${t('从 Mac 粘贴配对码','Paste the code from your Mac')}" required>
+        <input id="code" type="password" autocomplete="off" spellcheck="false" placeholder="${t('从电脑粘贴配对码','Paste the code from your computer')}" required>
         <small>${t('仅当前页面使用。刷新后需要重新配对。','The key stays in this page. Refreshing it will require pairing again.')}</small>
         <p id="pair-error" role="alert" class="error"></p>
         <button type="submit" class="button full">${t('连接并查看对话','Connect and view chats')}</button></form>`;
@@ -199,10 +200,10 @@ class AgrippaChat {
     this.node('new-chat').disabled = this.sending;
     this.node('send').textContent = this.sending ? t('发送中…','Sending…')
       : retry ? t('重试','Retry') : fork ? t('另开对话','Continue in chat') : t('发送','Send');
-    this.node('chat-note').textContent = busy ? t('正在等待 Mac 完成回复…','Waiting for your Mac to finish…')
+    this.node('chat-note').textContent = busy ? t('正在等待电脑完成回复…','Waiting for your computer to finish…')
       : fork ? t('发送将新建纯文本对话，使用最近 20 轮以内的对话，过长内容会节选。不会执行工具或修改原会话。',
         'Continue in a new text chat with up to 20 recent turns. Long replies may be excerpted. No tools or changes to the original thread.')
-      : t('纯文本对话 · 使用所连接 Mac 的模型','Text only · Uses your Mac’s model');
+      : t('纯文本对话 · 使用所连接电脑的模型','Text only · Uses your computer’s model');
   }
   display(older = false) {
     const view = this.node('transcript');

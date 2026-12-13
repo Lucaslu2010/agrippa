@@ -1,4 +1,6 @@
 """Guardian private Git and encrypted incremental content contracts."""
+import hashlib
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -13,6 +15,53 @@ def stores(tmp_path):
     key = os.urandom(32)
     return (BlockStore(tmp_path / 'a', key, 'account', 'workspace'),
             BlockStore(tmp_path / 'b', key, 'account', 'workspace'))
+
+
+def test_private_git_contains_only_keyed_paths_and_sealed_block_references(tmp_path):
+    a, b = stores(tmp_path)
+    source = tmp_path / 'source'
+    source.mkdir()
+    text = b'synthetic private file' * 650
+    name = 'personal-notes.txt'
+    (source / name).write_bytes(text)
+    work = Workspace(source, tmp_path / 'private', a)
+    capture = work.capture()
+    assert capture['version'] == 2
+    paths = work._git('ls-tree', '-r', '--name-only', capture['tree']).decode().splitlines()
+    assert paths == [a.git_path(name)] and name not in paths
+    data = work._git('show', capture['tree'] + ':' + paths[0])
+    assert json.loads(data) == {'version': 2, 'chunks': capture['files'][name]['chunks']}
+    assert text not in data
+    assert a.unpack(json.loads(data)['chunks']) == text
+    assert Workspace(source, tmp_path / 'independent', b).capture()['tree'] == capture['tree']
+    other, _ = stores(tmp_path / 'other')
+    assert other.git_path(name) != paths[0]
+    assert Workspace(source, tmp_path / 'rotated', other).capture()['tree'] != capture['tree']
+
+
+def test_legacy_tree_can_be_verified_and_restored_without_new_plaintext_git_blobs(tmp_path):
+    a, _ = stores(tmp_path)
+    data = b'from the previous version'
+    source = tmp_path / 'v1-workspace'
+    source.mkdir()
+    (source / 'old.txt').write_bytes(data)
+    subprocess.run(['git', 'init', '-q', str(source)], check=True)
+    subprocess.run(['git', '-C', str(source), 'add', 'old.txt'], check=True)
+    tree = subprocess.check_output(['git', '-C', str(source), 'write-tree']).decode().strip()
+    row = {'hash': hashlib.sha256(data).hexdigest(), 'mode': 0o644, 'size': len(data),
+           'chunks': a.pack(data)}
+    descriptor = {'version': 1, 'tree': tree, 'files': {'old.txt': row}, 'blocks': row['chunks']}
+    history = BlockStore(a.root, a.key, a.account, a.scope, read_only=True)
+    with pytest.raises(ValueError, match='read-only'):
+        history.put(b'unseen')
+    git = tmp_path / 'restored-git'
+    dest = tmp_path / 'restored'
+    Workspace.restore(descriptor, dest, git, history)
+    assert (dest / 'old.txt').read_bytes() == data
+    assert not list(git.rglob('objects/??/*'))
+    with pytest.raises(ValueError, match='tree differs'):
+        Workspace.restore({**descriptor, 'tree': '0' * len(tree)}, tmp_path / 'bad', git, history)
+    assert not (tmp_path / 'bad').exists()
 
 
 def test_incremental_blocks_restore_without_source_and_keep_git_index(tmp_path):

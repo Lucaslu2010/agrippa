@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The macOS build's rsync source projection; never prune the checkout or venv.
+"""Copy the same runtime sources for every desktop without modifying the checkout.
 
 Keep unknown files, Python helpers (including CLI/old host modules), and runtime
 resources by default. This is not an import-graph minimizer or a new packager.
@@ -10,13 +10,14 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
-import subprocess
+from fnmatch import fnmatchcase
+import shutil
 import tempfile
 
 
 # Preserve the existing recursive checkout/dependency exclusions OUTSIDE skills.
 # The immutable runtime digest hashes all skill files except __pycache__, so the
-# ordered include in copy_source must precede these excludes. Product/dev rules
+# skills subtree is retained after the universal privacy exclusions. Product/dev rules
 # are ROOT-ANCHORED: plugins/web and nested skill resources are not frontends.
 EXCLUDES = (
     '.git', 'node_modules', '.venv',
@@ -47,15 +48,17 @@ def copy_source(source: Path, destination: Path) -> None:
     if destination.exists() or destination.is_symlink():
         raise ValueError('source bundle destination already exists: ' + str(destination))
     source, destination = _paths(source, destination)
-    subprocess.run(
-        ['rsync', '-a', '--exclude', '__pycache__',
-         '--exclude', '.env', '--exclude', '.env.*.local', '--exclude', '.env.local',
-         '--exclude', '*.pem', '--exclude', '*.key', '--exclude', '*.p12',
-         '--include', '/skills/***',
-         *(arg for pattern in EXCLUDES for arg in ('--exclude', pattern)),
-         '--', str(source) + '/', str(destination) + '/'],
-        check=True, timeout=120,
-    )
+    always_exclude = ('__pycache__', '.env', '.env.*.local', '.env.local', '*.pem', '*.key', '*.p12')
+    top_level = {item[1:] for item in EXCLUDES if item.startswith('/')}
+    recursive = tuple(item for item in EXCLUDES if not item.startswith('/'))
+
+    def ignore(directory, names):
+        local = Path(directory).relative_to(source)
+        rules = always_exclude if local.parts[:1] == ('skills',) else always_exclude + recursive
+        return {name for name in names if (not local.parts and name in top_level)
+                or any(fnmatchcase(name, rule) for rule in rules)}
+
+    shutil.copytree(source, destination, symlinks=True, ignore=ignore)
 
 
 def _inventory(root: Path) -> dict:
@@ -103,7 +106,7 @@ def main() -> None:
     args = parser.parse_args()
     try:
         {'copy': copy_source, 'check': check_source}[args.operation](args.source, args.destination)
-    except (ValueError, subprocess.SubprocessError) as exc:
+    except (ValueError, OSError) as exc:
         parser.exit(1, str(exc) + '\n')
 
 

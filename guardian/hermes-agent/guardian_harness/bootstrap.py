@@ -5,7 +5,7 @@ once through the launch environment, used only in memory, and returned (includin
 rotations) on the private native stdout pipe, never the public event transport.
 
 Keep product-specific startup work here. Do not add fallbacks to ``~/.codex``,
-``~/.hermes``, PATH, or an external Hermes checkout: Agrippa.app must remain
+``~/.hermes``, PATH, or an external Hermes checkout: the desktop must remain
 operable when those installations do not exist.
 """
 
@@ -61,7 +61,7 @@ def _credential_sink(stream, provider_id, credential_epoch):
 
 def _hydrate_guardian_codex_account() -> None:
     if os.environ.get("GUARDIAN_HARNESS") != "1":
-        raise SystemExit("Agrippa harness bootstrap must be launched by Agrippa.app")
+        raise SystemExit("Agrippa harness bootstrap must be launched by the Agrippa desktop")
 
     native_stdout = sys.stdout
     raw_tokens = os.environ.pop("GUARDIAN_HARNESS_CODEX_TOKENS", None)
@@ -94,7 +94,7 @@ def _hydrate_guardian_codex_account() -> None:
 
 def main() -> None:
     if os.environ.get("GUARDIAN_HARNESS") != "1":
-        raise SystemExit("Agrippa harness bootstrap must be launched by Agrippa.app")
+        raise SystemExit("Agrippa harness bootstrap must be launched by the Agrippa desktop")
 
     # Parse/validate native ownership before hydration, configuration or imports
     # with runtime side effects. --help never starts a service or touches state.

@@ -3,15 +3,21 @@
 import json
 import os
 import pty
+import re
 import select
 import signal
 import sys
 import time
 
-def exercise(binary, data):
+def visible_text(raw):
+    # Console hosts can advance the cursor instead of printing a trailing space.
+    return re.sub(rb'\x1b\[[0-9;?]*[ -/]*[@-~]', b'', raw.replace(b'\x1b[1C', b' '))
+
+
+def exercise(binary, data, zh):
     pid, fd = pty.fork()
     if pid == 0:
-        os.execv(binary, [binary, 'chat', '--en', '--server', data['origin']])
+        os.execv(binary, [binary, 'chat', '--zh' if zh else '--en', '--server', data['origin']])
     transcript, buffer = bytearray(), bytearray()
     def wait(marker):
         marker = marker.encode()
@@ -25,35 +31,41 @@ def exercise(binary, data):
                 raise AssertionError('Terminal closed before ' + marker.decode())
             transcript.extend(block)
             buffer.extend(block)
+            if b'\x1b' in buffer:
+                buffer[:] = visible_text(buffer)
         del buffer[:buffer.index(marker) + len(marker)]
         print("Received", marker.decode(), flush=True)
     def enter(value):
         time.sleep(0.12)
-        os.write(fd, (value + '\n').encode())
+        os.write(fd, (value + '\r').encode())
     try:
-        wait('Username > ')
+        menu = '编号 · 回车刷新 · q 退出 > ' if zh else 'q to quit > '
+        wait('用户名 > ' if zh else 'Username > ')
         enter(data['username'])
-        wait('password (hidden) > ')
+        wait('账户密码（隐藏输入）> ' if zh else 'password (hidden) > ')
         enter(data['password'])
-        wait('Studio Mac')
-        wait('q quit > ')
+        wait('设备编号 · 回车刷新 · q 退出 > ' if zh else 'q quit > ')
         enter('1')
-        wait('code (hidden) > ')
+        wait('配对码（隐藏输入）> ' if zh else 'code (hidden) > ')
         enter(data['code'])
         wait('周五的产品演示')
-        wait('q to quit > ')
+        wait(menu)
         enter('1')
         wait('周五只有 15 分钟，演示怎么安排？')
-        wait('original stays unchanged.')
+        wait('原会话不变。' if zh else 'original stays unchanged.')
         wait('\n> ')
-        enter('Demo opening')
-        wait('Agrippa received · Demo opening')
+        enter('/older')
+        wait('已是最早内容' if zh else 'Start of history')
         wait('\n> ')
-        enter('Add a topic')
-        wait('Agrippa received · Add a topic')
+        enter('')
+        wait('周五只有 15 分钟，演示怎么安排？')
         wait('\n> ')
+        for message in (['先写开场', '再加一个话题'] if zh else ['Demo opening', 'Add a topic']):
+            enter(message)
+            wait('Agrippa received · ' + message)
+            wait('\n> ')
         enter('/list')
-        wait('q to quit > ')
+        wait(menu)
         enter('q')
         # Some macOS PTYs hold the child in exit until the master drains.
         deadline = time.monotonic() + 9
@@ -79,10 +91,12 @@ def exercise(binary, data):
             pid = None
             assert os.waitstatus_to_exitcode(status) == 0
         assert pid is None
-        assert data['password'].encode() not in transcript
-        assert data['code'].encode() not in transcript
-        assert b'NOT_FOR_COMPANION' not in transcript
-        print('PASS terminal prompts, pairing, read, continue, reply, list and exit')
+        screen = visible_text(transcript)
+        assert data['password'].encode() not in screen
+        assert data['code'].encode() not in screen
+        assert b'NOT_FOR_COMPANION' not in screen
+        print('PASS terminal prompts, pairing, read, older, refresh, continue, reply, list and exit',
+              'zh' if zh else 'en')
     finally:
         if fd is not None:
             os.close(fd)
@@ -94,4 +108,4 @@ def exercise(binary, data):
                 pass
 
 if __name__ == '__main__':
-    exercise(sys.argv[1], json.load(sys.stdin))
+    exercise(sys.argv[1], json.load(sys.stdin), '--zh' in sys.argv[2:])

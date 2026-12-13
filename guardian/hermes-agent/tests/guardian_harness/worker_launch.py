@@ -2,6 +2,19 @@
 import os
 from pathlib import Path
 import sys
+import shutil
+import sysconfig
+
+
+def checkout_launcher(folder: Path) -> list[str]:
+    """Use the same isolated bootstrap as a Windows or Linux desktop checkout."""
+    source = Path(__file__).resolve().parents[2]
+    folder.mkdir()
+    launcher = folder / "launch.py"
+    shutil.copyfile(source.parent / "native/desktop/launch.py", launcher)
+    (folder / "source").symlink_to(source, target_is_directory=True)
+    (folder / "packages").symlink_to(Path(sysconfig.get_path("purelib")), target_is_directory=True)
+    return [sys.executable, "-I", "-S", "-B", "-u", "-X", "utf8", str(launcher)]
 
 
 def observer_command(env: dict[str, str], bundle: Path | None) -> list[str]:

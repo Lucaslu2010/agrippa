@@ -182,7 +182,7 @@ function send(action, payload = {}) {
   if (action === 'provider.credentials') payload = { id: payload.id, apiKey: payload.apiKey };
   const reason = actionBlockReason(action, payload);
   if (reason) { showActionError({ action, message: reason }); return false; }
-  const native = window.webkit?.messageHandlers?.guardian;
+  const native = window.agrippaDesktop || window.webkit?.messageHandlers?.guardian;
   if (!native) { showActionError({ action, message: tr("The native bridge is unavailable. No action was sent.") }); return false; }
   if (['session.new', 'session.select', 'session.duplicate', 'task.select'].includes(action)) {
     clearVisibleSecrets();

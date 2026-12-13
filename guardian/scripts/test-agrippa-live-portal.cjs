@@ -15,7 +15,7 @@ async function main() {
   if (!['--public','--disposable-ipad'].includes(mode)) throw new Error('Choose a public smoke test or authorized disposable QA');
   const live = mode === '--disposable-ipad';
   if (live && (!device || !existsSync(binary) || !/^visit-[0-9]+$/.test(run))) throw new Error('Missing device, helper or run name');
-  const base = 'build/agrippa-v2', output=join(base,'qa',live ? run : 'public');
+  const base = 'build/agrippa-v3', output=join(base,'qa',live ? run : 'public');
   mkdirSync(output,{recursive:true,mode:0o700});
   const registry=join(output,'account.json');
   if (live && existsSync(registry)) throw new Error('Run name already used');
@@ -48,15 +48,17 @@ async function main() {
     const links=page.locator('#packages a[download]');
     await links.first().waitFor();
     const expected = JSON.parse(readFileSync(join(base,'release/releases.json'),'utf8')).packages;
-    assert.deepEqual(await links.evaluateAll(nodes=>nodes.map(a=>a.getAttribute('href'))),
-                     expected.map(p=>'/downloads/'+p.file));
+    const hrefs = await links.evaluateAll(nodes=>nodes.map(a=>a.getAttribute('href')));
+    assert.deepEqual(hrefs.sort(),expected.map(p=>'/downloads/'+p.file).sort());
+    assert.equal(expected.filter(item=>item.kind === 'desktop').length,3);
+    assert.equal(expected.filter(item=>item.kind === 'cli').length,2);
     if (!live) await shot('download',390,844);
     await page.goto(origin+'/#register');
     await node('repeat').waitFor();
     if (!live) {
       await shot('sign-up',390,844);
       assert.equal(errors.length,0);
-      console.log('PASS public homepage, three download links, responsive signup form');
+      console.log('PASS public homepage, three desktop and two terminal downloads, responsive signup form');
       return;
     }
     step='signup';

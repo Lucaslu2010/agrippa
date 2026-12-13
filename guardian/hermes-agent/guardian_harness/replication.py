@@ -34,8 +34,7 @@ class Replicator:
 
     @_serialized
     def enroll_self(self):
-        self.backend('key.register', {'public_key': self.vault.public_key,
-                                     'archive_signing_key': self.vault.archive_signing_key})
+        self.backend('key.register', self.vault.registration())
         self.refresh_keys()
         if len(self.keys) == 1 and not self.vault.key_ids():
             self.vault.create_key()
@@ -43,11 +42,37 @@ class Replicator:
     @_serialized
     def refresh_keys(self):
         value = self.backend('key.list', {})
-        self.keys = {row['device_id']: row for row in value['keys']}
-        for row in self.backend('key.envelopes', {})['envelopes']:
+        keys = {row['device_id']: row for row in value['keys']}
+        own = keys.get(self.device, {})
+        if (own.get('public_key') != self.vault.public_key or
+                own.get('archive_signing_key') != self.vault.archive_signing_key):
+            raise ValueError('hybrid archive registration mismatch')
+        self.keys = keys
+        for row in self._grants():
             sender = self.keys.get(row['from'])
             if sender and sender.get('archive_signing_key'):
+                if (row['to'] != self.device or not isinstance(row.get('envelope'), dict) or
+                        row['key_id'] != row['envelope'].get('key_id')):
+                    raise ValueError('archive grant does not match the directory')
                 self.vault.accept_share(row['envelope'], row['from'], sender['archive_signing_key'])
+
+    def _grants(self):
+        after = None
+        total = 0
+        while True:
+            result = self.backend('key.envelopes', {'after': after} if after else {})
+            rows = result['envelopes']
+            total += len(rows)
+            if total > 128:
+                raise ValueError('archive grant quota exceeded')
+            cursor = result.get('next')
+            if cursor is not None and (not rows or cursor != [rows[-1]['from'], rows[-1]['key_id']]
+                                       or (after is not None and cursor <= after)):
+                raise ValueError('invalid archive grant cursor')
+            yield from rows
+            if cursor is None:
+                return
+            after = cursor
 
     @_serialized
     def authorize_device(self, device: str):
@@ -55,21 +80,30 @@ class Replicator:
         if device == self.device or device not in self.keys:
             raise ValueError('select a different enrolled account device')
         recipient = self.keys[device]
-        for key_id in self.vault.key_ids():
+        if not recipient.get('archive_signing_key') or len(unb64(recipient['public_key'], 1216)) != 1216:
+            raise ValueError('upgrade the recipient before granting hybrid archive access')
+        current = self.vault.write_key_id()
+        remaining = [key for key in self.vault.key_ids() if key != current]
+        for key_id in [current, *remaining]:
             self.backend('key.share', {'to': device, 'key_id': key_id,
                                       'envelope': self.vault.share(key_id, device, recipient['public_key'])})
         return {'status': 'enrolled', 'device_id': device}
 
     @_serialized
+    def new_workspace_key(self) -> str:
+        """Only explicit workspace creation may start an independent archive."""
+        if not self.vault.key_ids():
+            return self.vault.create_key()[0]
+        return self.vault.write_key_id()
+
+    @_serialized
     def store(self, key_id: str | None = None):
         if key_id is None:
-            ids = self.vault.key_ids()
-            if not ids:
-                raise ValueError('archive key unavailable; approve enrollment on an existing device')
-            key_id = ids[-1]
+            key_id = self.vault.write_key_id()
         if key_id not in self._stores:
             self._stores[key_id] = BlockStore(private_dir(self.root / ('blocks-' + identifier(key_id))),
-                                               self.vault.key(key_id), self.account, 'account-data')
+                                               self.vault.key(key_id), self.account, 'account-data',
+                                               read_only=self.vault.is_legacy(key_id))
             self._stores[key_id].key_id = key_id
         return self._stores[key_id]
 
@@ -109,7 +143,9 @@ class Replicator:
     @_serialized
     def encode(self, body: dict, scope: str, key_id=None, renew=None) -> dict:
         store = self.store(key_id)
-        key_id = key_id or self.vault.key_ids()[-1]
+        key_id = store.key_id
+        if self.vault.is_legacy(key_id):
+            raise ValueError('historical archive keys are read-only')
         chunks = store.pack(canonical(body))
         if len(chunks) > 256:
             raise ValueError('snapshot root document exceeds bounded manifest references')

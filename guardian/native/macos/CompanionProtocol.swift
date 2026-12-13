@@ -51,12 +51,12 @@ struct CompanionCipher {
 
     init(deviceID: String) {
         self.deviceID = deviceID
-        key = SymmetricKey(size: .bits128)
+        key = SymmetricKey(size: .bits256)
     }
 
     init(deviceID: String, code: String) throws {
         let hex = code.filter { !$0.isWhitespace && $0 != "-" }
-        guard hex.utf8.count == 32, hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { throw Failure.invalidKey }
+        guard hex.utf8.count == 64, hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { throw Failure.invalidKey }
         let bytes = Array(hex.utf8)
         let data = try stride(from: 0, to: bytes.count, by: 2).map { index -> UInt8 in
             guard let byte = UInt8(String(decoding: bytes[index..<(index + 2)], as: UTF8.self), radix: 16) else {
@@ -77,7 +77,7 @@ struct CompanionCipher {
     }
 
     private func binding(_ id: String, _ reply: Bool) -> Data {
-        Data("agrippa-companion-v1\n\(reply ? "reply" : "request")\n\(deviceID)\n\(id)".utf8)
+        Data("agrippa-companion-v2\n\(reply ? "reply" : "request")\n\(deviceID)\n\(id)".utf8)
     }
 
     func seal<T: Encodable>(_ object: T, id: String, reply: Bool) throws -> String {

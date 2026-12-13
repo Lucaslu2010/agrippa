@@ -6,7 +6,13 @@ struct CompanionTests {
         let device = UUID().uuidString.lowercased()
         let host = CompanionHost()
         host.enable(deviceID: device)
-        let client = try CompanionCipher(deviceID: device, code: host.pairingCode!.lowercased())
+        let code = host.pairingCode!
+        let groups = code.components(separatedBy: "-")
+        precondition(groups.count == 16 && groups.allSatisfy { $0.utf8.count == 4 })
+        let client = try CompanionCipher(deviceID: device, code: groups.joined(separator: " -\n").lowercased())
+        for invalid in [String(repeating: "a", count: 32), String(repeating: "g", count: 64), code + "0"] {
+            precondition((try? CompanionCipher(deviceID: device, code: invalid)) == nil)
+        }
         let request = CompanionRequest(action: "list")
         let envelope = try client.envelope(request)
         let id = envelope.request_id
@@ -30,6 +36,7 @@ struct CompanionTests {
         let next = try client.envelope(request)
         precondition(host.receive(deviceID: device, id: next.request_id, payload: next.payload, perform: respond).isEmpty)
         host.enable(deviceID: device)
+        precondition(host.pairingCode != code)
         precondition(host.receive(deviceID: device, id: next.request_id, payload: next.payload, perform: respond).isEmpty)
 
         var store = DesktopStore.defaultValue

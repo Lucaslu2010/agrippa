@@ -107,6 +107,15 @@ footer a { text-decoration: none; }
 /* Account and device management. */
 .content { padding-block: clamp(44px,7.5vw,106px); margin: 0 auto; }
 .downloads { max-width: 940px; }
+.download-intro { display: flex; align-items: center; justify-content: space-between; gap: 6px 24px; margin: 18px 0 28px; flex-wrap: wrap; }
+.download-intro .intro { margin: 0; max-width: 60ch; text-wrap: pretty; }
+#jump-cli { color: var(--ink); min-height: 44px; text-decoration: underline; text-underline-offset: 4px; }
+#cli-title { scroll-margin-top: 24px; }
+.terminal-downloads { padding-top: 32px; border-top: 1px solid var(--line); }
+.terminal-downloads > p { color: var(--secondary); margin: 8px 0 16px; max-width: 64ch; }
+.terminal-downloads .package { padding-block: 18px; }
+.terminal-downloads .package h2 { font-size: 18px; }
+.terminal-downloads .package p code { display: inline; padding: 0; font-size: 14px; }
 .package, .setting-row, .device { align-items: center; justify-content: space-between; padding-block: 28px; border-top: 1px solid var(--line); gap: 32px; }
 .package > div, .device > div, .setting-row > div { min-width: 0; }
 .package h2 { font-size: 22px; }

@@ -14,6 +14,7 @@ import threading
 import uuid
 
 from .conversation_store import ConversationStore
+from .desktop_preferences import turn_guidance
 from .runtime_identity import runtime_fingerprint
 from .session_adapter import export_session, import_session, persist_runtime_identity, validate_runtime, fork_origin
 
@@ -200,6 +201,7 @@ class Conversations:
             return self.operation({'operation_id': oid})
 
     def submit(self, params):
+        params, guidance = turn_guidance(params)
         oid, cid = params['operation_id'], params['conversation_id']
         with self.lock:
             saved = self.store.operation(oid)
@@ -226,6 +228,7 @@ class Conversations:
             if notes:
                 text = 'User-confirmed child summaries (context, not new authorization):\n' + '\n\n'.join(notes) + '\n\nCurrent user message:\n' + text
             session['_agrippa_operation'] = oid
+            session['_agrippa_guidance'] = guidance
             try:
                 self.rpc('prompt.submit', {'session_id': sid, 'text': text})
             except Exception:
@@ -233,6 +236,7 @@ class Conversations:
                 # to repeat. Status, not retry, is the recovery path.
                 self.store.finish(oid, 'unknown', error='Admission outcome requires reconciliation; do not resend automatically.')
                 session.pop('_agrippa_operation', None)
+                session.pop('_agrippa_guidance', None)
             return self.operation({'operation_id': oid})
 
     def cancel(self, params):

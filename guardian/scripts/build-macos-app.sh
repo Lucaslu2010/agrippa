@@ -44,9 +44,9 @@ swiftc -O -D AGRIPPA_BUNDLED -file-prefix-map "$ROOT=/src" -framework AppKit -fr
 
 python3 -I "$ROOT/scripts/agrippa_notices.py" "$TARGET" "$OUT/Contents/Resources/ThirdPartyNotices.txt"
 cp "$ROOT/native/macos/roman-icon.icns" "$OUT/Contents/Resources/"
-cp "$ROOT/native/macos/GuardianUI.html" "$OUT/Contents/Resources/"
-cp -R "$ROOT/native/macos/GuardianUI" "$OUT/Contents/Resources/GuardianUI"
-python3 -I "$ROOT/scripts/check-ui-resources.py" "$OUT/Contents/Resources" --source "$ROOT/native/macos"
+cp "$ROOT/native/desktop/GuardianUI.html" "$OUT/Contents/Resources/"
+cp -R "$ROOT/native/desktop/GuardianUI" "$OUT/Contents/Resources/GuardianUI"
+python3 -I "$ROOT/scripts/check-ui-resources.py" "$OUT/Contents/Resources" --source "$ROOT/native/desktop"
 
 # Ship Agrippa's own harness snapshot. The runtime source is first on
 # PYTHONPATH, so the venv's former editable-development metadata can never
@@ -85,8 +85,8 @@ cat > "$OUT/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>Agrippa</string>
 <key>CFBundleIconFile</key><string>roman-icon.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.2.0</string>
-<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleShortVersionString</key><string>0.3.0</string>
+<key>CFBundleVersion</key><string>3</string>
 <key>NSMicrophoneUsageDescription</key><string>Agrippa uses the microphone for voice-first requests.</string>
 <key>NSSpeechRecognitionUsageDescription</key><string>Agrippa transcribes voice-first requests on this Mac.</string>
 </dict></plist>

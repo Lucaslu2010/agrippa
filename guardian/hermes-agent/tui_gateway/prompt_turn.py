@@ -602,9 +602,15 @@ def _invoke_agent(
     agent._on_session_title = lambda t, _src, _k=_title_key: _emit(
         "session.title", sid, {"session_id": _k, "title": t})
     _usage_stop, _usage_thread = _start_usage_ticker(sid, agent)
+    guidance = session.pop('_agrippa_guidance', '') if session.get('_agrippa_operation') else ''
+    original_prompt = getattr(agent, 'ephemeral_system_prompt', None)
     try:
+        if guidance:
+            agent.ephemeral_system_prompt = '\n\n'.join(filter(None, [original_prompt, guidance]))
         st.result = agent.run_conversation(run_message, **st.run_kwargs)
     finally:
+        if guidance:
+            agent.ephemeral_system_prompt = original_prompt
         # Stop AND join before anything emits: a tick surviving past message.complete would
         # roll the client's usage back to a stale snapshot (unbounded join: same worst case).
         _usage_stop.set()

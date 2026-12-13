@@ -18299,6 +18299,26 @@ def test_guardian_side_task_uses_only_supplied_conversation_context(monkeypatch,
     assert kwargs["disabled_toolsets"] == (["memory", "session_search"] if isolated else None)
 
 
+@pytest.mark.parametrize(("source", "skip_memory", "skip_files", "limited"), [
+    ("guardian", False, False, False),
+    ("guardian_side_task", True, False, True),
+    ("guardian_repair", True, True, True),
+    ("guardian_hatch", True, True, False),
+])
+def test_agrippa_eager_resume_uses_source_before_session_registration(
+    monkeypatch, source, skip_memory, skip_files, limited
+):
+    """Eager resume constructs the agent before _init_session registers the runtime id."""
+    _setup_make_agent_mocks(monkeypatch, {})
+    monkeypatch.delitem(server._sessions, "agrippa-resuming", raising=False)
+    with patch("run_agent.AIAgent") as make:
+        server._make_agent("agrippa-resuming", "agrippa-stored", platform_override=source)
+    opts = make.call_args.kwargs
+    assert opts["skip_memory"] is skip_memory
+    assert opts["skip_context_files"] is skip_files
+    assert opts["disabled_toolsets"] == (["memory", "session_search"] if limited else None)
+
+
 def test_make_agent_waits_for_shared_mcp_discovery(monkeypatch):
     _setup_make_agent_mocks(monkeypatch, {})
     waited = []

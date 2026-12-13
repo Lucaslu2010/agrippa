@@ -11,14 +11,15 @@ func message(for error: Error) -> String {
     case "credentials": return words("用户名或密码不正确。", "Check your username and password.")
     case "store": return words("暂时无法使用钥匙串。请解锁设备后再试。", "Could not access Keychain. Unlock this device and retry.")
     case "rate_limited": return words("操作太频繁，请稍后重试。", "Too many requests. Try again shortly.")
-    case "model": return words("请先在 Mac 上选择可用的模型，再重试。", "Choose an available model on your Mac, then retry.")
-    case "storage": return words("Mac 暂时无法保存这条消息。请检查它的剩余空间。", "Your Mac could not save the message. Check the space available on it.")
+    case "model": return words("请先在电脑上选择可用的模型，再重试。", "Choose an available model on your computer, then retry.")
+    case "storage": return words("电脑暂时无法保存这条消息。请检查它的剩余空间。", "Your computer could not save the message. Check the space available on it.")
     case "read_only": return words("这条对话只能查看。请新建纯文本对话。", "This conversation is read-only. Start a new text chat.")
     case "clock": return words("两台设备时间不一致。请检查系统时间。", "Check the date and time on both devices.")
-    case "busy": return words("Mac 正在忙，请稍后重试。", "Your Mac is busy. Try again shortly.")
-    case "offline": return words("Mac 没有响应。请确认它仍在线。", "Your Mac did not respond. Check that it is online.")
-    case "unavailable": return words("对话或设备不可用。请检查 Mac 的共享状态。", "Conversation unavailable. Check sharing on your Mac.")
-    case "pairing_required": return words("配对码无效或已过期，请在 Mac 上重新查看。", "Invalid or expired pairing code. Check the code on your Mac.")
+    case "busy": return words("电脑正在忙，请稍后重试。", "Your computer is busy. Try again shortly.")
+    case "offline": return words("电脑没有响应。请确认它仍在线。", "Your computer did not respond. Check that it is online.")
+    case "unavailable": return words("对话或设备不可用。请检查电脑的共享状态。", "Conversation unavailable. Check sharing on your computer.")
+    case "pairing_code_format": return words("请输入 64 位十六进制配对码。如果电脑显示旧的短码，请更新桌面端并重新开启共享。", "Enter the 64-digit hexadecimal pairing code. If your computer shows a shorter code, update the desktop app and restart sharing.")
+    case "pairing_required": return words("配对码无效或已过期，请在电脑上重新查看。", "Invalid or expired pairing code. Check the code on your computer.")
     case "invalid_text": return words("消息过长，请分段发送。", "This message is too long. Send it in smaller parts.")
     case "changed": return words("对话已更新。请刷新并查看最新消息后再发送。", "Refresh to read the latest messages before sending.")
     default: return words("连接未完成。请检查网络后重试。", "Could not connect. Check your network and try again.")
@@ -196,7 +197,7 @@ final class ChatModel {
         defer { if epoch == generation { working = false } }
         do {
             guard let cipher = try? CompanionCipher(deviceID: device.id, code: code) else {
-                throw ServiceIssue("pairing_required")
+                throw ServiceIssue("pairing_code_format")
             }
             let result = try await call(CompanionRequest(action: "list"), using: cipher)
             guard epoch == generation else { return }

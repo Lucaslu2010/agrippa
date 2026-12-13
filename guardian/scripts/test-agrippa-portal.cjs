@@ -1,10 +1,12 @@
 'use strict';
 const assert = require('node:assert/strict');
-const {mkdirSync} = require('node:fs');
+const {mkdirSync,readFileSync,statSync} = require('node:fs');
+const {join} = require('node:path');
+const {version} = require('../native/desktop/package.json');
 const {randomBytes} = require('node:crypto');
 const {chromium} = require('../hermes-agent/node_modules/playwright-core');
 const {fixture} = require('./portal-fixture.cjs');
-const output = 'build/agrippa-v2/qa/web';
+const output = 'build/agrippa-v3/qa/web';
 mkdirSync(output,{recursive:true});
 
 (async() => {
@@ -31,25 +33,87 @@ mkdirSync(output,{recursive:true});
     await page.locator('.hero').waitFor();
     await shot('home-desktop',1370,912);
     await shot('home-phone',390,844);
-    const files = ['Agrippa-0.2.0-macos-arm64.zip','Agrippa-0.2.0-windows-x64.zip','Agrippa-0.2.0-linux-x64.tar.gz'];
-    let releasesOK = false;
-    await page.route('**/downloads/releases.json', route => route.fulfill(releasesOK ? { json: {
-      version: '0.2.0', packages: ['macos','windows','linux'].map((platform,index) => ({
-        platform, file:files[index], bytes:1024*1024*(index+1), sha256:'a'.repeat(64)
+    const files = ['macos-arm64.zip','windows-x64.zip','linux-x64.tar.gz','windows-x64-cli.zip','linux-x64-cli.tar.gz']
+      .map(suffix=>'Agrippa-'+version+'-'+suffix);
+    const downloads = process.env.AGRIPPA_TEST_DOWNLOADS;
+    const release = downloads ? JSON.parse(readFileSync(join(downloads,'releases.json'),'utf8')) : {
+      version, packages: ['macos','windows','linux','windows','linux'].map((platform,index) => ({
+        platform, kind:index < 3 ? 'desktop':'cli', file:files[index], bytes:1024*1024*(index+1), sha256:'a'.repeat(64)
       })).concat([null, {platform:'linux',file:'other',bytes:1,sha256:'a'.repeat(64)}])
-    }} : {status:503, json:{}}));
+    };
+    if (downloads) {
+      assert.equal(release.version,version);
+      assert.deepEqual(release.packages.map(p=>p.file).sort(),files.slice().sort());
+      for (const item of release.packages) {
+        const archive = join(downloads,item.file);
+        assert.equal(statSync(archive).size,item.bytes);
+        assert.equal(readFileSync(archive+'.sha256','utf8').trim(),item.sha256+'  '+item.file);
+      }
+    }
+    let releasesOK = false;
+    await page.route('**/downloads/releases.json', route => route.fulfill(releasesOK ? {json:release} : {status:503, json:{}}));
     await page.locator('#top a[href="#download"]').click();
     await show('retry');
+    assert.equal(await find('jump-cli').count(),0);
     releasesOK = true;
     await find('retry').click();
     const links=page.locator('#packages a[download]');
     await links.first().waitFor();
-    assert.deepEqual(await links.evaluateAll(items=>items.map(a=>a.getAttribute('href'))),files.map(file=>'/downloads/'+file));
+    assert.deepEqual((await links.evaluateAll(items=>items.map(a=>a.getAttribute('href')))).sort(),files.map(file=>'/downloads/'+file).sort());
+    const ordered=await page.locator('#packages [data-kind]').evaluateAll(items=>items.map(i=>[i.dataset.kind,i.dataset.platform]));
+    assert.deepEqual(ordered.map(i=>i[0]),['desktop','desktop','desktop','cli','cli']);
+    if (['linux','darwin','win32'].includes(process.platform)) assert.equal(ordered[0][1],{darwin:'macos',win32:'windows',linux:'linux'}[process.platform]);
+    assert.match(await find('packages').textContent(),/Agrippa.exe/);
+    assert.match(await find('packages').textContent(),/\.\/agrippa/);
     assert.match(await find('packages').textContent(),/终端对话/);
     await page.locator('#packages summary').first().click();
-    assert.equal(await page.locator('#packages details[open] code').textContent(),'a'.repeat(64));
+    await page.locator('#packages details[open] code').waitFor({state:'visible'});
+    for (const item of release.packages.filter(p=>files.includes(p?.file))) {
+      const card = page.locator('#packages [data-platform="'+item.platform+'"][data-kind="'+item.kind+'"]');
+      assert.equal(await card.locator('details code').textContent(),item.sha256);
+      const link = card.locator('a[download]');
+      assert.equal(await link.getAttribute('href'),'/downloads/'+item.file);
+      assert((await link.textContent()).includes((item.bytes/1048576).toFixed(1)+' MiB'));
+    }
+    if (downloads) console.log('PASS local release manifest, filenames, displayed sizes and checksums');
     await shot('downloads-phone',360,812);
     await shot('downloads-desktop',1370,912);
+    for (const [platform,agent] of [['windows','Windows NT 10.0; Win64; x64'],['linux','X11; Linux x86_64'],
+        ['macos','Macintosh; Intel Mac OS X 10_15_7'],['mobile','iPhone; CPU iPhone OS 17_0 like Mac OS X']]) {
+      const phone = platform === 'mobile';
+      const visit = await browser.newPage({locale:'zh-CN',userAgent:'Mozilla/5.0 ('+agent+')',
+        viewport:phone ? {width:375,height:812} : {width:1240,height:850}});
+      try {
+        await visit.route('**/downloads/releases.json',route=>route.fulfill({json:release}));
+        await visit.goto(service.origin+'/#download');
+        await visit.locator('#packages a[download]').first().waitFor();
+        assert.equal(await visit.locator('#packages a[download]').count(),5);
+        if (phone) {
+          assert(await visit.locator('#mobile-download a').evaluate(link=>link.getBoundingClientRect().bottom < innerHeight));
+          assert.equal(await visit.locator('#packages a[download]:not(.secondary)').count(),0);
+        } else {
+          const cards = visit.locator('#packages [data-kind=desktop]');
+          assert.equal(await cards.first().getAttribute('data-platform'),platform);
+          assert.equal(await cards.first().locator('a:not(.secondary)').count(),1);
+          if (platform !== 'macos')
+            assert.equal(await visit.locator('#packages [data-kind=cli]').first().getAttribute('data-platform'),platform);
+        }
+        assert(await visit.evaluate(()=>document.body.scrollWidth <= innerWidth+1));
+        await visit.screenshot({path:output+'/downloads-'+platform+'-client.png',animations:'disabled'});
+      } finally { await visit.close(); }
+    }
+    const jump = find('jump-cli');
+    await page.evaluate(()=>window.scrollTo(0,0));
+    assert(await jump.evaluate(node=>node.getBoundingClientRect().bottom<=innerHeight));
+    await jump.focus();
+    await jump.press('Enter');
+    await page.locator('#cli-title:focus').waitFor({state:'visible'});
+    assert(await page.locator('.terminal-downloads a[download]').first().evaluate(a=>{
+      const rect = a.getBoundingClientRect();
+      return rect.top >= 0 && rect.bottom <= innerHeight;
+    }));
+    assert.equal(new URL(page.url()).hash,'#download');
+    console.log('PASS installer priority for Windows, Linux, macOS, mobile chat and CLI keyboard shortcut');
     await page.locator('#top a[href="#home"]').first().click();
     await page.locator('.hero').waitFor();
     await page.setViewportSize({width:390,height:844});
@@ -73,9 +137,9 @@ mkdirSync(output,{recursive:true});
     const code=await service.pairHost(username,password);
     await find('refresh').click();
     await page.locator('[data-rename]').first().click();
-    await find('new-name').fill('书房 Mac');
+    await find('new-name').fill('书房电脑');
     await page.locator('#confirm [type=submit]').click();
-    await page.getByRole('heading',{name:'书房 Mac'}).waitFor();
+    await page.getByRole('heading',{name:'书房电脑'}).waitFor();
     await shot('devices-tablet',1024,768);
     await page.locator('[data-remove]').first().click();
     await find('dismiss').click();
@@ -86,8 +150,11 @@ mkdirSync(output,{recursive:true});
     await find('code').fill('1'.repeat(32));
     await page.locator('#pair-device [type=submit]').click();
     await show('pair-error');
-    assert.match(await find('pair-error').textContent(),/无效/);
-    await find('code').fill(code);
+    assert.match(await find('pair-error').textContent(),/64.*更新桌面端/);
+    await find('code').fill('1'.repeat(64));
+    await page.locator('#pair-device [type=submit]').click();
+    await page.getByText(/配对码无效/).waitFor();
+    await find('code').fill(' ' + code.replaceAll('-', ' - ') + ' ');
     await page.locator('#pair-device [type=submit]').click();
     await page.locator('.thread').first().click();
     await page.getByText('周五只有 15 分钟，演示怎么安排？',{exact:true}).waitFor();
@@ -147,7 +214,7 @@ mkdirSync(output,{recursive:true});
     await page.emulateMedia({colorScheme:'dark'});
     await shot('english-dark',1360,880);
     assert.deepEqual(errors,[]);
-    console.log('PASS web signup, cookie, device rename/remove, CryptoKit pairing, read, draft, pagination, chat, password rotation, sign out, download retry, release links, 15 responsive views');
+    console.log('PASS web signup, cookie, device rename/remove, desktop pairing, read, draft, pagination, chat, password rotation, sign out, download retry, release links, 15 responsive views');
   } finally {
     await browser.close();
     service.close();

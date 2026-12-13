@@ -10,9 +10,9 @@ final class PreviewStorage: SessionStorage {
 }
 
 actor PreviewDesktop: MobileTransport {
-    static let code = "01234567-89ABCDEF-01234567-89ABCDEF"
+    static let code = "0001-0203-0405-0607-0809-0A0B-0C0D-0E0F-1011-1213-1415-1617-1819-1A1B-1C1D-1E1F"
     let user = MobileAccount(id: "example", username: "studio")
-    let device = MobileDevice(id: "desktop", name: "Studio Mac", online: true, chat_available: true)
+    let device = MobileDevice(id: "desktop", name: "Studio", online: true, chat_available: true)
     var didLogout = false
     var lostReply = false
     var invalidated = false

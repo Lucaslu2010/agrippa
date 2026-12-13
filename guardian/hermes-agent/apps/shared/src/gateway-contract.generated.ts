@@ -1503,8 +1503,13 @@ export interface OperationParams {
 export interface SubmitParams {
   operation_id: string
   conversation_id: string
+  desktop_context?: DesktopContext | null
   text: string
   purpose?: 'normal' | 'summary'
+}
+export interface DesktopContext {
+  memory?: string[]
+  skills?: string[]
 }
 export interface CancelParams {
   operation_id: string

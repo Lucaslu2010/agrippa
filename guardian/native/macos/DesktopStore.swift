@@ -35,6 +35,7 @@ struct PendingCommandApproval: Codable, Identifiable {
 }
 
 struct AgentMemory: Codable, Identifiable {
+    var owner: String? = nil
     var id: String
     var text: String
     var createdAt: String
@@ -43,6 +44,7 @@ struct AgentMemory: Codable, Identifiable {
 /// A durable, human-editable instruction. Skills are data, never executable code:
 /// they only become model context when enabled and still cannot bypass approvals.
 struct AgentSkill: Codable, Identifiable {
+    var owner: String? = nil
     var id: String
     var name: String
     var content: String
