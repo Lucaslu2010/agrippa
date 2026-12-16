@@ -39,9 +39,9 @@ def instructions(platform):
 终端对话
 
 1. 在 https://agrippa.wh1spered.com/#register 注册。已有账户可直接登录。
-2. 在任一台电脑的 Agrippa 桌面端选好模型。在设置的连接页登录，开启配对并复制配对码。
+2. 在电脑上打开 Agrippa，选好模型并在「设置 → 连接」中登录。同账号默认可以访问对话，可在此关闭。
 3. 保持电脑在线。打开解压目录里的终端，输入 {launch} chat --zh
-4. 按提示输入用户名、账户密码，选中电脑后粘贴配对码。密码和配对码不会回显。
+4. 用同一账号登录，密码不会回显。如果有多台可用电脑，请选择一台。
 5. 选择一条对话。直接回车刷新，输入 /older 看更早的消息，/list 回到列表，/quit 退出。
 
 向桌面工作会话发消息时，会新建一条纯文字对话，带入最近最多 20 轮完整问答。
@@ -52,10 +52,9 @@ def instructions(platform):
 Terminal chat
 
 1. Create an account at https://agrippa.wh1spered.com/#register or use an existing account.
-2. Choose a model on your computer. Sign in under Settings → Connection, enable pairing and copy the code.
+2. Choose a model on your computer. Sign in under Settings → Connection. You can turn off same-account chat access there.
 3. Keep your computer online. Open a terminal in the extracted folder and run {launch} chat --en
-4. Enter your username and password, select your computer, and paste the pairing code.
-   Password and pairing inputs are hidden.
+4. Sign in with the same account. Your password is hidden. Choose a computer if several are available.
 5. Select a conversation. Press Enter to refresh, /older for earlier messages, /list for the list, or /quit to exit.
 
 Writing to a desktop work session starts a separate text chat with up to 20 recent complete turns.

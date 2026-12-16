@@ -18,8 +18,6 @@ func message(for error: Error) -> String {
     case "busy": return words("电脑正在忙，请稍后重试。", "Your computer is busy. Try again shortly.")
     case "offline": return words("电脑没有响应。请确认它仍在线。", "Your computer did not respond. Check that it is online.")
     case "unavailable": return words("对话或设备不可用。请检查电脑的共享状态。", "Conversation unavailable. Check sharing on your computer.")
-    case "pairing_code_format": return words("请输入 64 位十六进制配对码。如果电脑显示旧的短码，请更新桌面端并重新开启共享。", "Enter the 64-digit hexadecimal pairing code. If your computer shows a shorter code, update the desktop app and restart sharing.")
-    case "pairing_required": return words("配对码无效或已过期，请在电脑上重新查看。", "Invalid or expired pairing code. Check the code on your computer.")
     case "invalid_text": return words("消息过长，请分段发送。", "This message is too long. Send it in smaller parts.")
     case "changed": return words("对话已更新。请刷新并查看最新消息后再发送。", "Refresh to read the latest messages before sending.")
     default: return words("连接未完成。请检查网络后重试。", "Could not connect. Check your network and try again.")
@@ -50,7 +48,6 @@ final class ChatModel {
     @ObservationIgnored private let transport: MobileTransport
     @ObservationIgnored private let storage: SessionStorage
     @ObservationIgnored private var token = ""
-    @ObservationIgnored private var key: CompanionCipher?
     @ObservationIgnored private var generation = 0
 
     init(transport: MobileTransport = AccountClient(), storage: SessionStorage = LocalSession()) {
@@ -58,7 +55,7 @@ final class ChatModel {
         self.storage = storage
     }
 
-    var shareable: [MobileDevice] { devices.filter { $0.online && $0.chat_available } }
+    var shareable: [MobileDevice] { devices.filter { $0.peer != nil } }
     private var threadID: String { current?.id ?? "" }
     var draft: String {
         get { drafts[threadID, default: ""] }
@@ -91,8 +88,7 @@ final class ChatModel {
             if issue.error == "expired" {
                 reset()
                 try? storage.clear()
-            } else if issue.error == "pairing_required", stage == .inbox { disconnect() }
-            else if issue.error == "unavailable", stage == .inbox { lines = []; before = nil }
+            } else if issue.error == "unavailable", stage == .inbox { lines = []; before = nil }
         }
         warning = message(for: error)
     }
@@ -107,9 +103,7 @@ final class ChatModel {
             guard let saved = try storage.read() else { stage = .login; return }
             let user = try await transport.account(saved)
             guard epoch == generation else { return }
-            account = user
-            token = saved
-            stage = .devices
+            await signedIn(user, token: saved, epoch: epoch)
         } catch { fail(error, at: epoch) }
     }
 
@@ -125,10 +119,25 @@ final class ChatModel {
             guard epoch == generation else { try? await transport.logout(session.token); return }
             do { try storage.save(session.token) }
             catch { try? await transport.logout(session.token); throw error }
-            account = session.account
-            token = session.token
-            stage = .devices
+            await signedIn(session.account, token: session.token, epoch: epoch)
         } catch { fail(error, at: epoch) }
+    }
+
+    private func signedIn(_ user: MobileAccount, token: String, epoch: Int) async {
+        self.account = user
+        self.token = token
+        do {
+            let result = try await transport.devices(token)
+            guard generation == epoch else { return }
+            devices = result
+            if shareable.count == 1, let desktop = shareable.first {
+                try await open(desktop, epoch: epoch)
+            } else { stage = .devices }
+        } catch {
+            guard generation == epoch else { return }
+            stage = .devices
+            fail(error, at: epoch)
+        }
     }
 
     private func reset() {
@@ -155,7 +164,6 @@ final class ChatModel {
     func disconnect() {
         invalidate()
         host = nil
-        key = nil
         current = nil
         threads = []
         lines = []
@@ -177,37 +185,56 @@ final class ChatModel {
             if generation == epoch { devices = result }
         } catch { fail(error, at: epoch) }
     }
-    private func call(_ request: CompanionRequest, using cipher: CompanionCipher? = nil) async throws -> CompanionReply {
-        guard let cipher = cipher ?? key else { throw ServiceIssue("pairing_required") }
-        let envelope: CompanionEnvelope
-        do { envelope = try cipher.envelope(request) }
-        catch { throw ServiceIssue("invalid_text") }
-        let payload = try await transport.relay(envelope, token: token)
-        guard let reply = try? cipher.open(CompanionReply.self, from: payload, id: envelope.request_id, reply: true)
-        else { throw ServiceIssue("pairing_required") }
+    private func exchange(_ request: CompanionRequest, with device: MobileDevice) async throws -> CompanionReply {
+        guard let peer = device.peer else { throw ServiceIssue("unavailable") }
+        guard let outgoing = try? peer.send(request) else { throw ServiceIssue("invalid_text") }
+        let payload = try await transport.relay(outgoing.envelope, token: token)
+        guard let reply = try? outgoing.exchange.openReply(payload) else { throw ServiceIssue("unavailable") }
+        return reply
+    }
+
+    private func call(_ request: CompanionRequest) async throws -> CompanionReply {
+        guard let host else { throw ServiceIssue("unavailable") }
+        let epoch = generation
+        let reply: CompanionReply
+        do { reply = try await exchange(request, with: host) }
+        catch let issue as ServiceIssue where issue.error == "unavailable" || issue.error == "offline" {
+            guard generation == epoch else { throw CancellationError() }
+            let fresh = try await transport.devices(token)
+            guard generation == epoch else { throw CancellationError() }
+            devices = fresh
+            guard let updated = shareable.first(where: { $0.id == host.id }) else {
+                disconnect()
+                warning = message(for: issue)
+                throw CancellationError()
+            }
+            guard updated.chat_public_key != host.chat_public_key else { throw issue }
+            self.host = updated
+            reply = try await exchange(request, with: updated)
+        }
         if let code = reply.error { throw ServiceIssue(code) }
         return reply
     }
 
-    func pair(_ device: MobileDevice, code: String) async {
+    private func open(_ device: MobileDevice, epoch: Int) async throws {
+        let result = try await exchange(CompanionRequest(action: "list"), with: device)
+        guard epoch == generation else { return }
+        if let error = result.error { throw ServiceIssue(error) }
+        guard let list = result.threads else { throw ServiceIssue("invalid_response") }
+        host = device
+        threads = list
+        more = result.more == true
+        stage = .inbox
+    }
+
+    func connect(_ device: MobileDevice) async {
         guard stage == .devices, !working, shareable.contains(device) else { return }
         working = true
         warning = nil
         let epoch = generation
         defer { if epoch == generation { working = false } }
-        do {
-            guard let cipher = try? CompanionCipher(deviceID: device.id, code: code) else {
-                throw ServiceIssue("pairing_code_format")
-            }
-            let result = try await call(CompanionRequest(action: "list"), using: cipher)
-            guard epoch == generation else { return }
-            guard let list = result.threads else { throw ServiceIssue("invalid_response") }
-            key = cipher
-            host = device
-            threads = list
-            more = result.more == true
-            stage = .inbox
-        } catch { fail(error, at: epoch) }
+        do { try await open(device, epoch: epoch) }
+        catch { fail(error, at: epoch) }
     }
 
     func select(_ thread: CompanionThread?) async {

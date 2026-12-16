@@ -1,11 +1,17 @@
 # Agrippa
 
 [First conversation](../README.md) · [Desktop and CLI](native/desktop/README.md) · [Website](https://agrippa.wh1spered.com)
-Windows, Linux and macOS can each host Agrippa work conversations. The [shared interface](native/desktop/GuardianUI/) talks to a desktop host, which runs the bundled agent and manages device connections. Start with a model in **Local only** mode. Registration is only available on the website. Sign in under **Settings → Connection** for pairing and synchronization.
+Windows, Linux and macOS can each host Agrippa work conversations. The [shared interface](native/desktop/GuardianUI/) talks to a desktop host, which runs the bundled agent and manages device connections. Start with a model in **Local only** mode. Registration is only available on the website. Sign in under **Settings → Connection** for same-account chat and synchronization.
+
+An online desktop shares chat with devices on the same account by default. Choose **Turn off chat sharing** in **Settings → Connection** to stop access for this account on this computer. File recovery still requires approval from a device that holds the archive keys. Back up archive keys before upgrading and check compatibility of X-Wing archive grants and AES-256-GCM encryption.
+
+To [copy model access to another desktop](docs/model-sync.md), open **Settings → Connection → Your devices** and click **Sync models** next to the destination. Choose providers and confirm your Agrippa password on the source. The other computer adds new providers automatically and keeps its current model selection. Both desktops and the account service need 0.3.1 or later.
+
+Desktop work chats and side tasks support [local file and photo previews](native/desktop/README.md#attach-files-and-photos). Each draft keeps its own cards. Sending passes the paths along with the text.
 
 ## Build the clients
 
-Run commands from this directory. Check out the full `hermes-agent/` source, use stable Rust and install the build tools for the selected platform. A single-platform build does not require the other operating systems.
+Run commands from this directory. Check out the full `agrippa-runtime/` source, use stable Rust and install the build tools for the selected platform. A single-platform build does not require the other operating systems.
 
 | Target | Source build | Package contents |
 | --- | --- | --- |
@@ -14,11 +20,11 @@ Run commands from this directory. Check out the full `hermes-agent/` source, use
 | macOS 14+ on Apple silicon | [Xcode and the Python framework](#apple-silicon) | ZIP containing `Agrippa.app` with its Rust helper |
 | iPhone and iPad | [Xcode project and simulator tests](native/ios/README.md) | Development build for iOS and iPadOS 17+ |
 
-For desktop packaging on Windows or Linux install Node.js 22 or newer, Python 3.13 with pip, curl and the locked JavaScript dependencies. For just the CLI, use the native Rust build and the platform packaging command with `--kind cli`. CLI packages use the same Rust device binary as the desktop. They work as paired text clients in a terminal, including headless Linux systems.
+For desktop packaging on Windows or Linux install Node.js 22 or newer, Python 3.13 with pip, curl and the locked JavaScript dependencies. For just the CLI, use the native Rust build and the platform packaging command with `--kind cli`. CLI packages use the same Rust device binary as the desktop. They work as text clients for the same account in a terminal, including headless Linux systems.
 
 ### Apple silicon
 
-With Xcode and the Python.org 3.13.3 framework installed, prepare a fresh environment. The [wheel lock](native/macos/requirements-0.2.0.lock) is shared with the previous preview.
+With Xcode and the Python.org 3.13.3 framework installed, prepare a fresh environment. Use the current [wheel lock](native/macos/requirements-0.3.1.lock), which includes the Anthropic Messages client and the cryptography update for archive key grants.
 
 ```sh
 export AGRIPPA_BUILD_VENV="$PWD/build/agrippa-python"
@@ -45,7 +51,7 @@ python3 -B scripts/package-agrippa-release.py --platform linux --out build/linux
 
 ### Combined downloads
 
-The [build workflow definition](.github/workflows/build-artifacts.yml) describes separate native builders. It resides under `guardian/`, not the repository-root `.github/workflows/` directory, so GitHub Actions does not discover it there automatically.
+The [build workflow definition](.github/workflows/build-artifacts.yml) describes separate native builders. It lives under `guardian/`, not the repository-root `.github/workflows/` directory, so GitHub Actions does not discover it there automatically.
 
 | Target | What runs |
 | --- | --- |
@@ -74,13 +80,13 @@ npm test --prefix native/desktop
 AGRIPPA_TEST_DOWNLOADS=build/downloads node scripts/test-agrippa-portal.cjs
 ```
 
-On Windows, run the npm commands and [native package validation](native/desktop/README.md#verify-the-packages) in PowerShell. The workspace gate includes the Unix account service. The browser checks require Chrome and the locked `playwright-core` dependency in `hermes-agent/node_modules`. Linux and macOS exercise the local website, shared desktop host and interactive CLI with disposable peers. Apple hosts also check Swift interoperability. The native package tests verify the shipped runtime, the UI and both CLI copies on Windows or Linux.
+On Windows, run the npm commands and [native package validation](native/desktop/README.md#verify-the-packages) in PowerShell. The workspace gate includes the Unix account service. The browser checks require Chrome and the locked `playwright-core` dependency in `agrippa-runtime/node_modules`. Linux and macOS exercise the local website, shared desktop host and interactive CLI with disposable peers. Apple hosts also check Swift interoperability. The native package tests verify the shipped runtime, the UI and both CLI copies on Windows or Linux.
 
 ## Accounts and compatibility
 
 [agrippa-central](crates/agrippa-central/README.md) provides account management, device enrollment, signalling, the companion relay and synchronization. A signed-in computer can explicitly share conversation text with the web, mobile or CLI client. The host retains project and approval controls. Verify protocol compatibility across devices before an upgrade.
 
-Historical directory names, profile paths and credential identifiers remain for compatibility. The [upstream Hermes Agent license](hermes-agent/LICENSE) and attribution ship with the runtime.
+Historical directory names, profile paths and credential identifiers remain for compatibility. The [upstream MIT license](agrippa-runtime/LICENSE) and attribution ship with the runtime.
 
 ---
 
@@ -443,8 +449,8 @@ Agents honor `GUARDIAN_PROXY_URL` when spawning Claude/Codex, injecting only
 child-process proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, and equivalents).
 
 The Windows, Linux and macOS apps connect to the bundled Agrippa runtime
-through an authenticated loopback gateway. Device registration, chat pairing
-and synchronization use the Agrippa account service. The [harness notes](HERMES_HARNESS_NOTES.md)
+through an authenticated loopback gateway. Device registration, encrypted chat
+and synchronization use the Agrippa account service. The [harness notes](AGRIPPA_HARNESS_NOTES.md)
 and [project overview](../README.md) cover desktop setup and current limitations.
 
 

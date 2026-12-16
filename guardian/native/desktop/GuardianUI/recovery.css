@@ -1,0 +1,19 @@
+.confirm-card:has(.recovery-panel), .confirm-card:has(.revision-dialog) { width:min(560px,100%); }
+.restore-mode { margin-bottom:18px; }
+.restore-mode button { flex:1; min-height:33px; }
+.recovery-panel .past-text { max-height:90px; margin-block:10px 16px; }
+.restore-rows { max-height:32vh; overflow:auto; border-block:1px solid var(--line); }
+.restore-row { display:flex; align-items:flex-start; gap:10px; padding:10px 4px; font-size:13px; }
+.restore-row+.restore-row { border-top:1px solid var(--line); }
+.restore-row > span, .restore-row > details { min-width:0; flex:1; }
+.restore-row > small { font-size:12px; color:var(--secondary); }
+.restore-row > .icon { margin:3px 1px; color:var(--secondary); }
+.restore-select { flex:none; padding:0; display:grid; place-content:center; min-height:18px; height:18px; width:18px; border-radius:5px; border:1px solid var(--border); margin:2px 0; background:var(--surface); }
+.restore-select[aria-pressed="false"] .icon { visibility:hidden; }
+.restore-select[aria-pressed="true"], .restore-select[aria-pressed="true"]:hover:not(:disabled) { background:var(--accent); color:var(--accent-ink); }
+.restore-row summary { cursor:pointer; }
+.restore-row details[open]+small { position:sticky; top:0; background:var(--surface); }
+.restore-diff { margin-top:8px; }
+.recovery-panel .bench-hint { padding:8px 0; }
+.recovery-paths { border-radius:9px; background:var(--soft); padding:12px; margin:10px 0; font-size:13px; max-height:30vh; overflow:auto; }
+.recovery-paths code { display:block; margin-top:4px; }

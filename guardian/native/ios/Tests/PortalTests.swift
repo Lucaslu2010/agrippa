@@ -9,7 +9,6 @@ final class PortalTests: XCTestCase {
     private struct Fixture: Decodable {
         let username: String
         let password: String
-        let code: String
     }
 
     func testDeployedPortal() async throws {
@@ -27,16 +26,19 @@ final class PortalTests: XCTestCase {
         let model = ChatModel(transport: transport, storage: storage)
         await model.start()
         await model.login(fixture.username, password: fixture.password)
-        guard model.stage == .devices, let token = try storage.read() else {
+        guard model.account != nil, let token = try storage.read() else {
             XCTFail("Website sign-in failed")
             return
         }
         do {
             let user = try await transport.account(token)
             XCTAssertEqual(user.username, fixture.username)
-            await model.findDevices()
-            let desktop = try XCTUnwrap(model.shareable.first { $0.name == "Studio" })
-            await model.pair(desktop, code: fixture.code)
+            if model.stage == .devices {
+                await model.findDevices()
+                let desktop = try XCTUnwrap(model.shareable.first { $0.name == "Studio" })
+                await model.connect(desktop)
+            }
+            XCTAssertEqual(model.host?.name, "Studio")
             XCTAssertEqual(model.stage, .inbox)
             let example = try XCTUnwrap(model.threads.first { $0.id == "work-example" })
             await model.select(example)

@@ -2,7 +2,7 @@
 """Loopback-only Linux acceptance for the released client.
 
 The Linux side owns the disposable account, center, helper and terminal.
-The controller passes only a test device id, ephemeral pairing code and opaque
+The controller passes only a test device id, temporary public key and opaque
 request/reply frames between the Linux test and the Swift fixture.
 """
 import argparse
@@ -81,14 +81,14 @@ def linux_side(central, client, home):
                 if not device:
                     device = frame['device_id']
                     send(sys.stdout, {'device': device})
-                    code = get(sys.stdin)['code']
-                    send(bridge.stdin, dict(id=2, command='companion_mode', enabled=True))
-                if any(d['id'] == device and d.get('chat_available') for d in frame['devices']):
+                    public_key = get(sys.stdin)['public_key']
+                    send(bridge.stdin, dict(id=2, command='companion_mode', public_key=public_key))
+                if any(d['id'] == device and d.get('chat_public_key') == public_key for d in frame['devices']):
                     break
             driver = Path(__file__).with_name('test-agrippa-terminal.py')
             with child([sys.executable, str(driver), client], stdin=subprocess.PIPE, stdout=sys.stderr,
                        env=env, text=True) as terminal:
-                send(terminal.stdin, dict(origin=origin, code=code, **creds))
+                send(terminal.stdin, dict(origin=origin, **creds))
                 terminal.stdin.close()
                 import select
                 number = 2

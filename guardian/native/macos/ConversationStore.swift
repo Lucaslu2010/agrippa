@@ -1,4 +1,33 @@
+import CoreFoundation
 import Foundation
+
+struct AttachmentReference: Codable, Equatable {
+    let path: String
+    let size: Int
+    let sha256: String?
+
+    static func parse(_ value: Any?) -> [Self]? {
+        guard let value else { return [] }
+        guard let raw = value as? [[String: Any]], raw.count <= 8,
+              let data = try? JSONSerialization.data(withJSONObject: raw),
+              let rows = try? JSONDecoder().decode([Self].self, from: data),
+              rows.allSatisfy(\.valid) else { return nil }
+        return rows
+    }
+
+    // Joiners are used in emoji and scripts such as Persian. Continue to reject
+    // other controls, including line breaks and directional overrides.
+    private static let pathControls = CharacterSet.controlCharacters.subtracting(CharacterSet(charactersIn: "\u{200C}\u{200D}"))
+    static func validPath(_ path: String) -> Bool {
+        path.hasPrefix("/") && !path.hasPrefix("//") && path.utf8.count <= 4096 &&
+        path.rangeOfCharacter(from: pathControls) == nil
+    }
+
+    var valid: Bool {
+        Self.validPath(path) && size >= 0 &&
+        (sha256.map { $0.utf8.count == 64 && $0.allSatisfy { $0.isASCII && $0.isHexDigit } } ?? true)
+    }
+}
 
 /// Desktop transcript identity only. This is not the model/tool execution log.
 struct ChatMessage: Codable, Equatable, Identifiable {
@@ -7,13 +36,58 @@ struct ChatMessage: Codable, Equatable, Identifiable {
     let role: String
     var text: String
     var completion: Completion
+    var timestampMs: Int64?
     var canonicalAnchor: CanonicalAnchor? = nil
+    var operationID: String?
+    var canRevise: Bool?
+    var attachments: [AttachmentReference]?
+    var pendingSummaryID: String?
+    var summaryTurnID: String?
+    var handoff: Bool?
     private(set) var needsMigration = false
 
-    init(id: String = UUID().uuidString, role: String, text: String, completion: Completion = .complete) {
+    init(id: String = UUID().uuidString, role: String, text: String, completion: Completion = .complete, timestampMs: Int64? = nil) {
         self.id = id; self.role = role; self.text = text; self.completion = completion
+        self.timestampMs = timestampMs
     }
-    private enum CodingKeys: String, CodingKey { case id, role, text, completion, canonicalAnchor }
+
+    static func authoredUser(id: String = UUID().uuidString, text: String) -> Self {
+        Self(id: id, role: "user", text: text, timestampMs: currentTimestampMs())
+    }
+
+    private static func currentTimestampMs() -> Int64 {
+        Int64(Date().timeIntervalSince1970 * 1000)
+    }
+
+    @discardableResult mutating func receiveAssistantText(_ text: String, delta: Bool) -> Bool {
+        let updated = delta ? self.text + text : text
+        let firstVisible = timestampMs == nil && self.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            !updated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if firstVisible { timestampMs = Self.currentTimestampMs() }
+        self.text = updated
+        if !delta { completion = .complete }
+        return firstVisible
+    }
+
+    fileprivate func matchesTranscript(_ other: Self) -> Bool {
+        var comparable = self
+        comparable.timestampMs = other.timestampMs
+        return comparable == other
+    }
+
+    fileprivate static func fromHistory(_ row: [String: Any]) -> Self? {
+        guard let role = row["role"] as? String, role == "user" || role == "assistant",
+              let text = row["text"] as? String,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        var timestampMs: Int64?
+        if let seconds = row["timestamp"] as? NSNumber, CFGetTypeID(seconds) != CFBooleanGetTypeID(),
+           let milliseconds = Int64(exactly: (seconds.doubleValue * 1000).rounded(.down)), milliseconds > 0 {
+            timestampMs = milliseconds
+        }
+        return Self(role: role, text: text, timestampMs: timestampMs)
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, role, text, completion, timestampMs, canonicalAnchor, operationID, canRevise, attachments, pendingSummaryID, handoff, summaryTurnID }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let savedID = try c.decodeIfPresent(String.self, forKey: .id)
@@ -22,7 +96,14 @@ struct ChatMessage: Codable, Equatable, Identifiable {
         role = try c.decode(String.self, forKey: .role)
         text = try c.decode(String.self, forKey: .text)
         completion = savedCompletion ?? .complete
+        timestampMs = try c.decodeIfPresent(Int64.self, forKey: .timestampMs)
         canonicalAnchor = try c.decodeIfPresent(CanonicalAnchor.self, forKey: .canonicalAnchor)
+        operationID = try c.decodeIfPresent(String.self, forKey: .operationID)
+        canRevise = try c.decodeIfPresent(Bool.self, forKey: .canRevise)
+        attachments = try c.decodeIfPresent([AttachmentReference].self, forKey: .attachments)
+        summaryTurnID = try c.decodeIfPresent(String.self, forKey: .summaryTurnID)
+        handoff = try c.decodeIfPresent(Bool.self, forKey: .handoff)
+        pendingSummaryID = try c.decodeIfPresent(String.self, forKey: .pendingSummaryID)
         needsMigration = savedID == nil || savedCompletion == nil
         guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ConversationStoreError.invalidData }
     }
@@ -33,7 +114,30 @@ struct ConversationFork: Codable, Equatable {
     let parentMessageID: String
     let parentRevision: String
     /// Frozen display-only provenance. Never submit this as canonical model context.
-    let inheritedMessages: [ChatMessage]
+    fileprivate(set) var inheritedMessages: [ChatMessage]
+    var revisionMode: String? = nil
+    var revisionOperationID: String? = nil
+    var rewindDraft: String? = nil
+}
+
+struct ContextSelection: Codable, Equatable {
+    let memory: [String]
+    let skills: [String]
+    let summaries: [String]
+
+    var valid: Bool {
+        [memory, skills, summaries].allSatisfy { values in
+            values.count <= 200 && Set(values).count == values.count &&
+            values.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.utf8.count <= 128 }
+        }
+    }
+
+    static func parse(_ value: Any?) -> Self? {
+        guard let fields = value as? [String: [String]], fields.count == 3,
+              let memory = fields["memory"], let skills = fields["skills"], let summaries = fields["summaries"] else { return nil }
+        let selection = Self(memory: memory, skills: skills, summaries: summaries)
+        return selection.valid ? selection : nil
+    }
 }
 
 /// Local user input, outside the display transcript, model context and snapshots.
@@ -42,13 +146,16 @@ struct FollowUpQueue: Codable, Equatable {
     struct Item: Codable, Identifiable, Equatable {
         let id: String
         var text: String
+        var attachments: [AttachmentReference]? = nil
+        var contextSelection: ContextSelection? = nil
     }
     var after: String?
     var items: [Item]
 
     var valid: Bool {
         !items.isEmpty && items.count <= 8 && Set(items.map(\.id)).count == items.count &&
-        items.allSatisfy { UUID(uuidString: $0.id) != nil && $0.text.utf8.count <= 65_536 &&
+        items.allSatisfy { UUID(uuidString: $0.id) != nil && $0.contextSelection?.valid != false &&
+            $0.text.utf8.count <= 65_536 &&
             !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 }
@@ -56,10 +163,15 @@ struct FollowUpQueue: Codable, Equatable {
 struct Session: Codable, Identifiable {
     var id: String
     var title: String
+    var untitled: Bool? = nil
     var pinned: Bool
     var archived: Bool
     var messages: [ChatMessage] {
-        didSet { if messages != oldValue { transcriptRevision = UUID().uuidString } }
+        didSet {
+            if !messages.elementsEqual(oldValue, by: { $0.matchesTranscript($1) }) {
+                transcriptRevision = UUID().uuidString
+            }
+        }
     }
     var syncAccountID: String?
     var logicalSessionID: String?
@@ -71,11 +183,93 @@ struct Session: Codable, Identifiable {
     var followUps: FollowUpQueue? = nil
     /// Opaque revision, not an ordinal or a synchronized-runtime checkpoint.
     private(set) var transcriptRevision: String
-    let fork: ConversationFork?
+    private(set) var fork: ConversationFork?
     var canonicalBinding: CanonicalBinding? = nil
     /// May name a remote parent whose display prefix was not recovered locally.
     var canonicalParentID: String? = nil
     private(set) var needsMigration = false
+
+    private static let defaultTitles: Set<String> = ["", "untitled", "new session", "new conversation", "新建对话", "新对话"]
+    private static let titlePrefix = #"^(?:(?:#{1,6}|[-+*]|\d{1,9}[.)]|\[[xX ]\])(?:\s+|$)|>\s*)+"#
+    private static let titleEmphasis = #"^(\*\*|__|~~|\*|_|`{1,2})(.+)\1$"#
+    private static let localPath = [
+        #"\bfile://\S+"#,
+        #"(?:^|[\s<('"\[=`])(?:~?/{1,2}[^/\s]\S*|\.{1,2}[/\\]\S+|[a-z]:[/\\]\S+|\\\\[^\\\s]\S*)"#,
+        #"(?:^|[\s<('"\[=`])[a-z0-9_.-]+(?:[/\\][a-z0-9_.-]+)+\.[a-z0-9]{1,10}\b"#
+    ].joined(separator: "|")
+    private static let credential = [
+        #"\b(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-)[a-z0-9_-]{12,}\b"#,
+        #"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bBearer\s+\S{8,}|\beyJ[\w-]+\.[\w-]+\.[\w-]+\b"#,
+        #"(?:^|\s)(?:[a-z0-9]+[_-])*(?:api[_ -]?key|token|secret|password)\s*[:=]\s*\S+"#,
+        #"^[a-f0-9]{32,}$|^(?=[a-z0-9_+/=-]*[a-z])(?=[a-z0-9_+/=-]*[0-9])[a-z0-9_+/=-]{32,}$"#
+    ].joined(separator: "|")
+
+    @discardableResult mutating func fillDefaultTitle(excluding userMessageIDs: Set<String> = []) -> Bool {
+        let existing = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard untitled != false, fork == nil, canonicalParentID == nil, repairTicketID == nil,
+              Self.defaultTitles.contains(existing) ||
+                (syncAccountID != nil && ["account session", "recovered session"].contains(existing)) else { return false }
+        // Companion continuation remints copied history IDs. Its own prompts retain their receipt IDs.
+        let hasCompanionPrompts = textOnly == true && messages.contains { $0.role == "user" && $0.id.hasPrefix("companion-") }
+        for message in messages where message.role == "user" && message.completion == .complete &&
+            !userMessageIDs.contains(message.id) && (!hasCompanionPrompts || message.id.hasPrefix("companion-")) {
+            if let candidate = Self.promptTitle(message) {
+                title = candidate
+                untitled = false
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func promptTitle(_ message: ChatMessage) -> String? {
+        guard !message.text.localizedCaseInsensitiveContains("PRIVATE KEY-----") else { return nil }
+        let attachments = (message.attachments ?? []).filter(\.valid)
+        var text = message.text
+        for file in attachments.sorted(by: { $0.path.count > $1.path.count }) {
+            let path = NSRegularExpression.escapedPattern(for: file.path)
+            let reference = #"(^|[\s(\[<])(?:(`+|"|'|\*{1,3}|_{1,3}|~~)"# + path + #"\2|"# + path +
+                #")(?=$|[\s)\]>]|[.,;:!?](?=\s|$))"#
+            text = text.replacingOccurrences(of: reference, with: "$1", options: .regularExpression)
+        }
+        var attachmentOnly = true
+        for line in text.split(whereSeparator: \.isNewline) {
+            let content = strippingTitleMarkdown(String(line))
+            if content.isEmpty { continue }
+            attachmentOnly = false
+            if let title = cleanedTitle(content) { return title }
+        }
+        guard attachmentOnly else { return nil }
+        return attachments.lazy.compactMap { attachment -> String? in
+            let name = (attachment.path as NSString).lastPathComponent
+            let sensitive = #"^\.|credential|private[_-]?key|secret|token|password|\.pem$"#
+            guard name.range(of: sensitive, options: [.regularExpression, .caseInsensitive]) == nil else { return nil }
+            return cleanedTitle(name)
+        }.first
+    }
+
+    private static func strippingTitleMarkdown(_ line: String) -> String {
+        var text = line.trimmingCharacters(in: .whitespaces)
+            .replacingOccurrences(of: titlePrefix, with: "", options: .regularExpression)
+        if text.hasPrefix("```") || text.hasPrefix("~~~") { return "" }
+        // A pasted separator can contain thousands of repeated emphasis marks.
+        for _ in 0..<3 {
+            guard text.range(of: titleEmphasis, options: .regularExpression) != nil else { break }
+            text = text.replacingOccurrences(of: titleEmphasis, with: "$2", options: .regularExpression)
+                .trimmingCharacters(in: .whitespaces)
+        }
+        return text
+    }
+
+    private static func cleanedTitle(_ text: String) -> String? {
+        let title = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard title.range(of: #"[\x00-\x1f\x7f\x{202a}-\x{202e}\x{2066}-\x{2069}]"#, options: .regularExpression) == nil,
+              title.contains(where: { $0.isLetter || $0.isNumber || $0.unicodeScalars.contains { $0.properties.isEmojiPresentation } }),
+              !defaultTitles.contains(title.lowercased()),
+              title.range(of: localPath, options: [.regularExpression, .caseInsensitive]) == nil,
+              title.range(of: credential, options: [.regularExpression, .caseInsensitive]) == nil else { return nil }
+        return title.count <= 50 ? title : String(title.prefix(49)).trimmingCharacters(in: .whitespaces) + "…"
+    }
 
     var effectiveRuntimeOwner: String {
         runtimeOwner ?? syncAccountID.map { "https://agrippa.wh1spered.com|" + $0 } ?? "local"
@@ -94,6 +288,34 @@ struct Session: Codable, Identifiable {
 
     var displayMessages: [ChatMessage] { (fork?.inheritedMessages ?? []) + messages }
 
+    enum RecoveredHistory { case mismatch, unchanged, updated }
+
+    mutating func mergeRecoveredHistory(_ rows: [[String: Any]]) -> RecoveredHistory {
+        let restored = rows.compactMap(ChatMessage.fromHistory)
+        var prefix = displayMessages
+        guard restored.count >= prefix.count,
+              zip(prefix, restored).allSatisfy({ $0.role == $1.role && $0.text.utf8.elementsEqual($1.text.utf8) }) else {
+            return .mismatch
+        }
+        var addedTimestamps = false
+        for index in prefix.indices where prefix[index].timestampMs == nil {
+            if let timestamp = restored[index].timestampMs {
+                prefix[index].timestampMs = timestamp
+                addedTimestamps = true
+            }
+        }
+        let inheritedCount = fork?.inheritedMessages.count ?? 0
+        if addedTimestamps {
+            fork?.inheritedMessages = Array(prefix.prefix(inheritedCount))
+        }
+        let appendedMessages = restored.dropFirst(prefix.count)
+        if addedTimestamps || !appendedMessages.isEmpty {
+            messages = Array(prefix.dropFirst(inheritedCount)) + appendedMessages
+        }
+        let titled = fillDefaultTitle()
+        return addedTimestamps || !appendedMessages.isEmpty || titled ? .updated : .unchanged
+    }
+
     init(id: String, title: String, pinned: Bool, archived: Bool, messages: [ChatMessage],
          syncAccountID: String? = nil, logicalSessionID: String? = nil, workspacePath: String? = nil,
          workspaceID: String? = nil, repairTicketID: String? = nil, runtimeOwner: String? = nil,
@@ -104,12 +326,13 @@ struct Session: Codable, Identifiable {
         self.runtimeOwner = runtimeOwner; self.transcriptRevision = transcriptRevision; self.fork = fork; self.canonicalBinding = canonicalBinding; self.canonicalParentID = canonicalParentID
     }
     private enum CodingKeys: String, CodingKey {
-        case id, title, pinned, archived, messages, syncAccountID, logicalSessionID, workspacePath, workspaceID
+        case id, title, untitled, pinned, archived, messages, syncAccountID, logicalSessionID, workspacePath, workspaceID
         case repairTicketID, runtimeOwner, textOnly, followUps, transcriptRevision, fork, canonicalBinding, canonicalParentID
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id); title = try c.decode(String.self, forKey: .title)
+        untitled = try c.decodeIfPresent(Bool.self, forKey: .untitled)
         pinned = try c.decode(Bool.self, forKey: .pinned); archived = try c.decode(Bool.self, forKey: .archived)
         messages = try c.decode([ChatMessage].self, forKey: .messages)
         syncAccountID = try c.decodeIfPresent(String.self, forKey: .syncAccountID)
@@ -133,13 +356,14 @@ struct Session: Codable, Identifiable {
 /// Mutate the existing streaming message, not its identity. Completion is an
 /// explicit boundary; an interrupted reply can never become a fork anchor.
 enum DesktopTranscript {
-    static func receive(_ messages: inout [ChatMessage], text: String, delta: Bool) {
+    @discardableResult static func receive(_ messages: inout [ChatMessage], text: String, delta: Bool) -> Bool {
         if let index = messages.indices.last, messages[index].role == "assistant", messages[index].completion == .streaming {
-            messages[index].text = delta ? messages[index].text + text : text
-            if !delta { messages[index].completion = .complete }
-        } else {
-            messages.append(ChatMessage(role: "assistant", text: text, completion: delta ? .streaming : .complete))
+            return messages[index].receiveAssistantText(text, delta: delta)
         }
+        var reply = ChatMessage(role: "assistant", text: "", completion: .streaming)
+        let firstVisible = reply.receiveAssistantText(text, delta: delta)
+        messages.append(reply)
+        return firstVisible
     }
     static func interrupt(_ messages: inout [ChatMessage]) {
         for index in messages.indices where messages[index].completion == .streaming {
@@ -238,12 +462,23 @@ struct ConversationArchive: Codable {
             if let fork = session.fork {
                 guard let parent = byID[fork.parentSessionID], parent.id != session.id,
                       parent.effectiveRuntimeOwner == session.effectiveRuntimeOwner,
-                      nonempty(fork.parentRevision), fork.inheritedMessages.last?.id == fork.parentMessageID,
-                      fork.inheritedMessages.last?.role == "assistant",
-                      !fork.inheritedMessages.isEmpty,
-                      fork.inheritedMessages.allSatisfy({ $0.completion == .complete && !$0.needsMigration }),
-                      session.repairTicketID == nil,
+                      nonempty(fork.parentRevision), session.repairTicketID == nil,
                       (session.canonicalBinding != nil || (session.logicalSessionID == nil && session.syncAccountID == nil)) else { throw ConversationStoreError.invalidData }
+                if let mode = fork.revisionMode {
+                    guard ["edit", "regenerate", "rewind"].contains(mode), fork.revisionOperationID != nil,
+                          mode != "rewind" || fork.rewindDraft != nil, session.canonicalBinding != nil,
+                          let target = parent.displayMessages.firstIndex(where: { $0.id == fork.parentMessageID }),
+                          parent.displayMessages[target].role == "user", parent.displayMessages[target].canRevise == true,
+                          parent.displayMessages[..<target].elementsEqual(fork.inheritedMessages, by: { $0.matchesTranscript($1) }) else {
+                        throw ConversationStoreError.invalidData
+                    }
+                } else {
+                    guard fork.inheritedMessages.last?.id == fork.parentMessageID,
+                          fork.inheritedMessages.last?.role == "assistant", !fork.inheritedMessages.isEmpty,
+                          fork.inheritedMessages.allSatisfy({ $0.completion == .complete && !$0.needsMigration }) else {
+                        throw ConversationStoreError.invalidData
+                    }
+                }
             }
             var visited = Set([session.id]), cursor = session.fork?.parentSessionID
             while let id = cursor {
@@ -263,6 +498,7 @@ struct ConversationArchive: Codable {
                       child.effectiveRuntimeOwner == receipt.owner,
                       fork.parentSessionID == receipt.request.parentSessionID,
                       fork.parentMessageID == receipt.request.parentMessageID,
+                      fork.revisionOperationID == nil || fork.revisionOperationID == receipt.request.operationID,
                       fork.parentRevision == receipt.request.expectedRevision else { throw ConversationStoreError.invalidData }
             } else if byID[receipt.childSessionID] != nil { throw ConversationStoreError.invalidData }
         }

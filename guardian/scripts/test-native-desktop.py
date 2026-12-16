@@ -84,6 +84,10 @@ def check(args, work):
     node = dict(env, ELECTRON_RUN_AS_NODE='1')
     subprocess.run([desktop, tests / 'runtime-integration.cjs', *paths], env=node, check=True, timeout=1080)
     if args.central:
+        transfer = dict(node, AGRIPPA_TEST_MODEL_PYTHON=str(python), AGRIPPA_TEST_MODEL_LAUNCH=str(runtime / 'launch.py'),
+                        AGRIPPA_TEST_MODEL_DEVICE=str(helper), AGRIPPA_TEST_MODEL_HOST=str(resources / 'app/host'),
+                        AGRIPPA_TEST_MODEL_CENTRAL=str(args.central.resolve()))
+        subprocess.run([desktop, ROOT / 'scripts/test-agrippa-model-sync.cjs'], env=transfer, check=True, timeout=420)
         subprocess.run([desktop, tests / 'snapshot-integration.cjs', *paths, args.central.resolve()],
                        env=node, check=True, timeout=1080)
         if not windows:

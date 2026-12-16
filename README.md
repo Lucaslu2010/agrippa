@@ -6,7 +6,7 @@
 
 Agrippa runs an assistant on Windows, Linux and macOS. Use it to work in a project, investigate a question in a branch, or pick up the conversation from another screen. The name comes from **Marcus Vipsanius Agrippa**.
 
-Read the [desktop and CLI build guide](guardian/native/desktop/README.md) for source-build instructions and platform-specific limitations.
+Read the [desktop and CLI build guide](guardian/native/desktop/README.md) for source-build instructions and platform limitations.
 
 ## First conversation
 
@@ -17,14 +17,18 @@ Read the [desktop and CLI build guide](guardian/native/desktop/README.md) for so
 
 The desktop can run in **Local only** mode without an Agrippa account. Configured model services may still use the network. Local history and each connected account's history stay separate.
 
+In a desktop work chat, paste a photo, file or absolute path to preview it before sending. You can remove a card with **×** and keep typing. Pasting prepares the preview locally. Sending includes the file paths in your message, so check them before sending to your model provider. [Supported paths and screenshots](guardian/native/desktop/README.md#attach-files-and-photos)
+
 ## Continue on another screen
 
 1. [Create an account on the website](https://agrippa.wh1spered.com/#register). Open **Settings → Connection** on the desktop, select **Connected** and sign in.
-2. Choose **Pair a device**. Keep Agrippa running and the computer online.
-3. Sign in with the same account on the [website](https://agrippa.wh1spered.com/#chat), in the iOS app or in a terminal client. Select that computer and enter the code it shows.
+2. Keep Agrippa open and the computer online. Chat sharing starts automatically for your account.
+3. Sign in with the same account on the [website](https://agrippa.wh1spered.com/#chat), in the iOS app or in a terminal client. If one computer is available, its conversations open automatically. If several are online, choose one.
 4. Read a conversation or send a message. Sending from a work session opens a separate text chat using up to 20 recent complete exchanges. Long messages may be excerpted. The original session stays intact. Further replies continue in the new chat.
 
-Only the current profile's visible, unarchived conversations are eligible. The companion displays user and assistant text. Tools, file operations and approvals remain on the desktop. Your chosen model provider receives the relevant text. Stop sharing on the desktop when finished. A pairing lasts up to eight hours.
+Only the current profile's visible, unarchived conversations are eligible. The companion displays user and assistant text. Tools, file operations and approvals remain on the desktop. Your chosen model provider receives the relevant text. To revoke access, choose **Settings → Connection → Turn off chat sharing** on the desktop. This computer remembers the choice for your account, even after restarting or signing out. File recovery permissions remain separate.
+
+Agrippa encrypts snapshot blocks, manifests and cross-device chat with AES-256-GCM. When you approve file recovery on another device, X-Wing combines ML-KEM-768 and X25519 to protect the archive keys. Your working files and existing Git repositories remain in place. Back up your keys before upgrading.
 
 The [account service](guardian/crates/agrippa-central/README.md) supports device registration, online signalling, an encrypted companion channel and bounded synchronization. The [distributed architecture plan](guardian/GUARDIAN_DISTRIBUTED_ARCHITECTURE_PLAN.md) also covers future execution and file transfer across machines. Today a companion needs an online desktop.
 
@@ -72,15 +76,15 @@ The two transcripts stay separate. Tasks may still share the same workspace, so 
 
 ## Harness foundation
 
-Agrippa's agent harness is based on **[Hermes Agent by Nous Research](https://github.com/NousResearch/hermes-agent)**.
+Agrippa includes a modified [MIT-licensed runtime](guardian/agrippa-runtime/LICENSE) from **Nous Research**.
 
-The vendored, version-pinned source lives in `guardian/hermes-agent/`. Hermes provides the agent loop, tools, session mechanics, streaming, and approval protocol. Agrippa supplies its product UI, persisted desktop state, provider credentials, model ordering, and side-task lifecycle.
+The pinned source lives in `guardian/agrippa-runtime/`. The runtime provides the agent loop, tools, session mechanics, streaming, and approval protocol. Agrippa supplies its product UI, persisted desktop state, provider credentials, model ordering, and side-task lifecycle.
 
-Each desktop application bundles the same agent source and a platform-specific Python runtime. The host starts the runtime in a private profile and checks its protocol before enabling work. The product uses the Agrippa name while preserving historical profile locations, credential identifiers and wire formats for existing users. See the [harness notes](guardian/HERMES_HARNESS_NOTES.md).
+Each desktop application bundles the same agent source and a platform-specific Python runtime. The host starts the runtime in a private profile and checks its protocol before enabling work. The product uses the Agrippa name while preserving historical profile locations, credential identifiers and wire formats for existing users. See the [runtime integration notes](guardian/AGRIPPA_HARNESS_NOTES.md).
 
 ## Platform support
 
-The 0.3.0 source tree builds three desktop packages and two standalone CLI packages. This describes the source tree, not necessarily the currently published downloads. Before pairing, verify that the account service, desktop and companion clients use compatible protocol versions.
+The source tree supports three desktop packages and two standalone CLI packages; this does not imply those versions are published. Check the public release version before connecting clients, back up keys, and coordinate upgrades across the account service and clients.
 
 | Platform | Open the desktop application | Terminal chat from the desktop package |
 | --- | --- | --- |
@@ -88,7 +92,7 @@ The 0.3.0 source tree builds three desktop packages and two standalone CLI packa
 | Linux x64 | Extract the tarball and run `./agrippa` as a regular user in a graphical session. | `./agrippa-cli chat --en` |
 | macOS 14+ on Apple silicon | Move `Agrippa.app` to Applications. The development archive is ad hoc signed and has no Apple notarization. | See the bundled helper path in the [build guide](guardian/README.md#build-the-clients). |
 
-For a smaller download choose the Windows or Linux archive ending in `-cli`. In the extracted `Agrippa-CLI` folder run `.\Agrippa.exe chat --zh` on Windows or `./agrippa chat --zh` on Linux. Both support `--en` and `--zh`. Use `/list` to return to conversations, `/older` for earlier messages and `/quit` to exit. Text remains visible in terminal scrollback. Terminal chat requires an online paired desktop with a model. Any of the three desktop systems can host it.
+For a smaller download choose the Windows or Linux archive ending in `-cli`. In the extracted `Agrippa-CLI` folder run `.\Agrippa.exe chat --zh` on Windows or `./agrippa chat --zh` on Linux. Both support `--en` and `--zh`. Use `/list` to return to conversations, `/older` for earlier messages and `/quit` to exit. Text remains visible in terminal scrollback. Terminal chat requires an online desktop with a model and the same account. Any of the three desktop systems can host it.
 
 [iPhone and iPad](guardian/native/ios/README.md) have a native development build for iOS and iPadOS 17+. Android and other devices can use [web chat](https://agrippa.wh1spered.com/#chat). The web and mobile clients view conversations and send text.
 
@@ -128,7 +132,7 @@ See the [service reference](guardian/README.md) for provider configuration, work
 
 ## Development checks
 
-From `guardian/`, install stable Rust, Node.js 22 or newer and Python 3.13. Install Chrome and the locked Playwright dependency in `hermes-agent/` to run browser tests.
+From `guardian/`, install stable Rust, Node.js 22 or newer and Python 3.13. Install Chrome and the locked Playwright dependency in `agrippa-runtime/` to run browser tests.
 
 ```sh
 npm ci --ignore-scripts --prefix native/desktop
@@ -157,9 +161,9 @@ its exceptions and limitations, governs.
 Third-party code, assets, and dependencies retain their own licenses. This notice
 does not replace those licenses or restrict rights they independently grant.
 
-The modified Hermes Agent snapshot in `guardian/hermes-agent/` is excluded from
+The modified runtime snapshot in `guardian/agrippa-runtime/` is excluded from
 the root CC BY-NC grant and retains its existing licenses, including the
-[Hermes MIT license](guardian/hermes-agent/LICENSE). The downloads include `ThirdPartyNotices.txt` for the device client.
+[upstream MIT license](guardian/agrippa-runtime/LICENSE). The downloads include `ThirdPartyNotices.txt` for the device client.
 
 ## Acknowledgments
 

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>校摄影社</title>
+<style>
+  * { box-sizing:border-box; }
+  body { margin:0; background:#fbfaf6; color:#222e2c; font:15px/1.6 system-ui; }
+  nav { padding:20px 7%; display:flex; justify-content:space-between; align-items:center; }
+  a { color:#325c4e; text-underline-offset:4px; }
+  article { padding:24px 7% 14px; }
+  h1 { margin:6px 0 12px; font-size:clamp(30px,7vw,44px); font-weight:620; line-height:1.3; }
+  small { text-transform:uppercase; letter-spacing:2px; font-weight:600; color:#406151; font-size:11px; }
+  p { color:#4c5f59; }
+  .landscape { position:relative; width:86%; height:176px; margin:0 auto; background:linear-gradient(179deg,#d5dfe0,#ffdfa6); border-radius:4px; overflow:hidden; }
+  .landscape:after,.landscape:before { content:""; position:absolute; bottom:-2px; left:0; right:0; height:80%; background:#90a7a0; clip-path:polygon(0 40%,15% 32%,32% 50%,65% 12%,78% 23%,96% 8%,100% 13%,100% 100%,0 100%); }
+  .landscape:after { height:55%; background:#365b52; transform:scaleX(-1); }
+  .landscape i { display:block; margin:20px 0 0 37%; border-radius:50%; width:62px; height:62px; background:#fff2c6; }
+  button { font:inherit; padding:10px 38px; border:0; color:white; background:#305b4a; border-radius:6px; cursor:pointer; margin-top:6px; }
+  @media(max-width:410px) { .landscape { height:140px; } button { width:100%; } }
+</style></head>
+<body><nav><strong>◎　校摄影社</strong><a href="/schedule" id="schedule">活动日历</a></nav>
+<div class="landscape"><i></i></div>
+<article><small>Autumn · Photo Club</small><h1>把校园拍进秋天</h1>
+<p>周五放学后，在图书馆前集合。带上手机或相机，一起找一找藏在校园里的光。</p>
+<button id="join" onclick="this.textContent='已报名'">立即报名</button></article>
+</body></html>

@@ -12,6 +12,12 @@ for resource in GuardianUI.html; do
   test -f "$APP/Contents/Resources/$resource"
 done
 python3 -I "$ROOT/scripts/check-ui-resources.py" "$APP/Contents/Resources"
+if [ -f "$APP/Contents/Resources/GuardianUI/terminal.js" ]; then
+  HELPER=Contents/Resources/AgrippaRuntime/project-terminal.py
+  test -s "$APP/$HELPER" && test ! -L "$APP/$HELPER" || exit 1
+  test -x "$APP/Contents/Resources/AgrippaRuntime/python-runtime/bin/python3"
+  unzip -p "$ARCHIVE" "$(basename "$APP")/$HELPER" | cmp "$APP/$HELPER" -
+fi
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 file "$APP/Contents/MacOS/Agrippa" | grep -q 'Mach-O'
 unzip -t "$ARCHIVE" >/dev/null

@@ -127,10 +127,10 @@ impl Helper {
 /// Exercise the real archive AEAD implementation without changing Python or
 /// passing archive keys to a helper. Every key/payload here is synthetic.
 async fn archive_fixture(directory: &Path, account: &str, value: Option<&Value>) -> Result<Value> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../hermes-agent");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agrippa-runtime");
     let python = std::env::var_os("AGRIPPA_TEST_PYTHON")
         .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("../.venvs/hermes-harness/bin/python"));
+        .unwrap_or_else(|| root.join("../.venvs/agrippa-harness/bin/python"));
     let script = r#"
 import sys,json,base64
 from pathlib import Path
@@ -230,7 +230,7 @@ async fn real_process_p2p_relay_reconnect_isolation_logout() -> Result<()> {
     assert_eq!(b.call(json!({"command":"login","server":server,"username":"first","password":password,"device_name":"B"})).await?["ok"],true);
     b.online().await?;
     // Exercise private-stdin forwarding through the real authenticated helper.
-    let created = a.call(json!({"command":"sync","operation":"session.create","payload":{"session_id":"synthetic-sync","workspace_id":"workspace","executor":"hermes","runtime_version":"test"}})).await?;
+    let created = a.call(json!({"command":"sync","operation":"session.create","payload":{"session_id":"synthetic-sync","workspace_id":"workspace","executor":"agrippa","runtime_version":"test"}})).await?;
     assert_eq!(created["ok"], true);
     assert_eq!(created["result"]["session_id"], "synthetic-sync");
     let listed = b
@@ -245,6 +245,15 @@ async fn real_process_p2p_relay_reconnect_isolation_logout() -> Result<()> {
         .call(json!({"command":"sync","operation":"execute","payload":{}}))
         .await?;
     assert_eq!(rejected["ok"], false);
+    let bad_registration = a
+        .call(json!({
+            "command": "sync", "operation": "key.register",
+            "payload": {"public_key": "fixture-sentinel"}
+        }))
+        .await?;
+    let error = bad_registration["error"].as_str().unwrap();
+    assert!(error.contains("key.register") && error.contains("HTTP 400"));
+    assert!(!error.contains("fixture-sentinel"));
     let aid = a.device_id();
     let bid = b.device_id();
     assert_eq!(

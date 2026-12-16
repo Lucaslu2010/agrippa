@@ -57,7 +57,7 @@ final class CredentialVault: @unchecked Sendable {
     private static let maximumPlaintextBytes = 1_048_576
     private static let maximumEnvelopeBytes = maximumPlaintextBytes + header.count + 28
     private static let maximumProviderCount = 256
-    private static let maximumSecretBytes = 65_536
+    private static let maximumSecretBytes = 131_072
     private static let maximumAgrippaBytes = 262_144
 
     /// Internal, narrow seams: tests must inject BOTH key operations, never use Keychain.
@@ -191,6 +191,32 @@ final class CredentialVault: @unchecked Sendable {
         }
     }
 
+    /// Add all imported credentials in one authenticated atomic replacement.
+    /// The caller allocates fresh IDs and commits metadata only after this returns.
+    func insertProviders(_ imported: [String: String]) throws {
+        guard !imported.isEmpty else { return }
+        try perform {
+            try update { contents in
+                for (id, secret) in imported {
+                    guard UUID(uuidString: id) != nil, contents.providers[id] == nil,
+                          !secret.isEmpty else { throw VaultError.invalidInput }
+                    contents.providers[id] = secret
+                }
+            }
+        }
+    }
+
+    func rollbackProviders(_ imported: [String: String]) throws {
+        guard !imported.isEmpty else { return }
+        try perform {
+            try update { contents in
+                for (id, secret) in imported where contents.providers[id] == secret {
+                    contents.providers[id] = nil
+                }
+            }
+        }
+    }
+
     func deleteProvider(_ id: String) throws {
         try perform {
             try validateID(id)
@@ -259,13 +285,13 @@ final class CredentialVault: @unchecked Sendable {
         }
     }
 
-    private func update(_ mutation: (inout Contents) -> Void) throws {
+    private func update(_ mutation: (inout Contents) throws -> Void) throws {
         try withDirectory(create: true) { fd in
             guard let fd else { throw VaultError.storageUnavailable }
             let file = try readFile(fd)
             let key = try existingKey(fileExists: file != nil)
             var contents = try file.map { try decrypt($0.data, key: key) } ?? Contents()
-            mutation(&contents)
+            try mutation(&contents)
             try validate(contents)
             let plaintext: Data
             do {

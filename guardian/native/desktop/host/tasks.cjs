@@ -3,7 +3,7 @@
 const {join} = require('node:path');
 const {randomUUID} = require('node:crypto');
 const {demand,fault,privateDir} = require('./storage.cjs');
-const {complete,userText,revision} = require('./conversations.cjs');
+const {complete,setReplyText,userText,revision} = require('./conversations.cjs');
 const {routes} = require('./providers.cjs');
 const {history} = require('./companion.cjs');
 const {select} = require('./library.cjs');
@@ -65,6 +65,7 @@ class Tasks {
       '请为原对话写一段简短的交接摘要，包含结论、相关证据和待办事项。'),true);
   }
   repair(row,text) {
+    demand(!this.app.ui.agrippa.upgrade_required,'upgrade');
     demand(this.app.account && !this.app.turns.busy(row.id),'busy');
     this.run(row,userText(text));
   }
@@ -74,7 +75,7 @@ class Tasks {
     demand(!this.active.has(item.id),'busy');
     if (!item.repairTicketID) item.state = summary ? 'summarizing':'running';
     const reply = {...complete('assistant',''),completion:'streaming'};
-    item.messages.push(complete(summary ? 'system':'user',text),reply);
+    item.messages.push(summary ? complete('system',text) : complete('user',text,Date.now()),reply);
     const job = {item,reply,summary};
     this.active.set(item.id,job);
     app.progress(item.id,'thinking');
@@ -106,7 +107,7 @@ class Tasks {
         item.seed = [];
       }
       sid = opened.session_id;
-      app.turns.bind(item.id,sid);
+      app.turns.bind(item.id,sid,opened);
       app.commit();
     }
     await runtime.call('prompt.submit',{session_id:sid,text});
@@ -117,11 +118,12 @@ class Tasks {
     const job = this.active.get(id);
     if (!job) return false;
     if (type === 'message.delta' && typeof payload.text === 'string') {
-      job.reply.text += payload.text;
+      const firstText = setReplyText(job.reply,job.reply.text + payload.text);
       app.progress(id,'writing');
-    } else if (type === 'tool.start') app.progress(id,'tool',String(payload.name || '').slice(0,160));
+      if (firstText) app.commit();
+    } else if (type === 'tool.start') app.toolProgress(id,payload);
     else if (type === 'message.complete' || type === 'error') {
-      if (type === 'message.complete' && typeof payload.text === 'string') job.reply.text = payload.text;
+      if (type === 'message.complete' && typeof payload.text === 'string') setReplyText(job.reply,payload.text);
       this.finish(job,type === 'message.complete' && payload.status === 'complete' && !!job.reply.text.trim());
     }
     return true;

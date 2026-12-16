@@ -15,9 +15,31 @@ Use a normal desktop user. Keep `resources` next to the executable. On Linux the
 1. Open **Settings → Model providers**. Connect a subscription or add a model endpoint. For example, an OpenAI-compatible server listening locally could use `http://127.0.0.1:1234/v1`. The package includes the agent and Python runtime. You supply the model.
 2. Choose a model in **Model routing**. Search by name. Use a single model or arrange fallbacks in priority order. An approval reviewer is configured separately.
 3. Return to the conversation. If you want to work on a project, choose its folder before the first message. Git is required for project snapshots. A model endpoint can use the network even in **Local only** mode.
-4. Register through the website to use multiple devices. Sign in on the desktop under **Connection** and choose **Pair a device**. Keep that desktop running. Use the same account on the companion. After a protocol upgrade, update both ends and start sharing again.
+4. Register through the website to use multiple devices. In **Settings → Connection**, choose **Connected** and sign in. While this desktop is online, you can open its encrypted text chat from the web, mobile or terminal with the same account. Choose **Turn off chat sharing** to disable access for this desktop and account.
 
 On Windows and Linux, credentials use the OS key store when available. If a fresh installation cannot use a secure keyring, a notice explains that sign-in and keys will last only until exit. A locked existing store stays intact. Re-enter a temporary key in the provider settings after restarting. Conversation data lives under the desktop application's user data directory, separate from the extracted package. Protect that directory with your operating system account.
+
+## Copy model access to another computer
+
+Sign in to the same Agrippa account on both desktop apps. In **Settings → Connection → Your devices**, click **Sync models** on the destination row. Check the computer name and device ID, choose providers and confirm your Agrippa account password here. The recipient saves new providers automatically and keeps its own routing and defaults. The result appears on the device row after the recipient confirms storage.
+
+Both computers must be online and running compatible versions. Use a secure system keyring on the receiving computer. Repeating the same transfer skips identical credentials. Changes after the transfer stay local. Removing a device does not revoke credentials already copied to it. A local endpoint will point to the receiving computer. A provider that rotates refresh tokens can require a new sign-in on one computer. See the [transfer guide](../../docs/model-sync.md) for details.
+
+## Conversation names, reasoning and message times
+
+- **Name a conversation.** The first suitable line you send becomes the title, up to 50 characters. Agrippa does this locally and skips common file paths and credential patterns. Select the pencil on the active tab or **… → Rename** in the sidebar to change it, even while a reply is arriving. A name you choose stays in place. For synced conversations, the next encrypted snapshot carries the name. A device that has yet to recover the conversation sees a generic name.
+- **Adjust reasoning.** In single-model mode, choose **Effort** next to the model in the composer, or **Reasoning effort** in model settings. Choices depend on the model. Agrippa remembers each provider and model separately. **Default** clears that override. The hierarchy and approval reviewer keep their own settings. Finish the current turn before changing effort.
+- **Check a message time.** Each message shows one local time alongside its author. Hover for the date and seconds. Queued messages get a time when sent. Replies keep the time of their first visible text. Older messages without a saved time stay undated. The clock follows the system's 12- or 24-hour setting independently of the interface language.
+
+## Attach files and photos
+
+Drag files from Finder or your file manager onto the conversation, including the message history or input box. You can also copy the files, click the input box and paste. To attach files to a side task or a message you are editing, drop them directly on that pane or editor.
+
+Review up to eight files per message. Each card shows the name, type and size. Photos show a thumbnail when available. Files without a preview, including unfamiliar formats and files without an extension, still have an icon. Select **×** to remove a card. If your selection includes a folder, open it and select the files inside.
+
+You can also paste absolute paths, one per line. Quoted paths, local `file:///` URLs, `~/` and Windows drive letters are supported on the corresponding operating systems. Ordinary prose and unresolved paths stay as text.
+
+Adding a file keeps it in the draft. On **Send** or **Queue**, the local paths become part of the message and can go to your chosen provider even when the conversation displays only file cards. File access still depends on the desktop's tools and permissions. A screenshot with no existing path gets a temporary PNG file. Agrippa removes it on normal exit. Save a permanent copy first if you need it in a later session. Text-only companion chats keep their existing text input.
 
 ## CLI only
 
@@ -28,11 +50,11 @@ Download the archive with `-cli` in its name. Open a terminal inside the extract
 | Windows | `.\Agrippa.exe chat --zh` | `.\Agrippa.exe chat --en` |
 | Linux | `./agrippa chat --zh` | `./agrippa chat --en` |
 
-Sign in, select a sharing desktop and enter the pairing code privately. Enter refreshes the view. Use `/older`, `/list` or `/quit`. The terminal client only reads and sends text. Writing from a work conversation creates a separate text thread with up to 20 recent complete exchanges. The selected model sees that text. Project tools and approvals stay on the paired desktop. A Windows, Linux or macOS desktop can host this chat.
+Sign in and open an online desktop that shares chat. Enter refreshes the view. Use `/older`, `/list` or `/quit`. The terminal client only reads and sends text. Writing from a work conversation creates a separate text thread with up to 20 recent complete exchanges. The selected model sees that text. Project tools and approvals stay on the desktop. A Windows, Linux or macOS desktop can host this chat.
 
 ## Build from source
 
-Run commands from the Cargo workspace root, two directories above this one. Use stable Rust, Python 3.13 with pip, curl, Node.js 22 or newer and the vendored `hermes-agent` source. Install the locked JavaScript dependencies with `npm ci --ignore-scripts --prefix native/desktop`. Choose fresh output directories. CI uses the same packaging commands as a local build.
+Run commands from the Cargo workspace root, two directories above this one. Use stable Rust, Python 3.13 with pip, curl, Node.js 22 or newer and the vendored `agrippa-runtime` source. Install the locked JavaScript dependencies with `npm ci --ignore-scripts --prefix native/desktop`. Choose fresh output directories. CI uses the same packaging commands as a local build.
 
 ### Windows x64
 
@@ -80,7 +102,7 @@ xvfb-run -a -s "-screen 0 1366x910x24" python3 -B scripts/test-native-desktop.py
   --archives build/linux --central target/x86_64-unknown-linux-musl/release/agrippa-central
 ```
 
-The script checks both CLI copies, loads the packaged Python, exercises the host through a loopback model, and opens the production window using a separate matching Electron SDK. Screenshots go to `build/desktop-qa/`. Native CI keeps the images in `agrippa-ui-windows` and `agrippa-ui-linux` for seven days, separate from the download packages. With `--central` it also creates two isolated profiles and checks enrollment, snapshot changes, preview cancellation, takeover, displayed history and the next model request. On Linux the same check exercises the standalone CLI in a pseudo-terminal in Chinese and English. It signs in, pairs, reads history, refreshes, sends two messages and exits. The account service and model run locally. Temporary profiles and project files are removed when the test exits.
+The script checks both CLI copies, loads the packaged Python, exercises the host through a loopback model, and opens the production window using a separate matching Electron SDK. Screenshots go to `build/desktop-qa/`. Native CI keeps the images in `agrippa-ui-windows` and `agrippa-ui-linux` for seven days, separate from the download packages. With `--central` it also checks enrollment, snapshot changes, preview cancellation, takeover, displayed history and the next model request. The [model transfer test](../../scripts/test-agrippa-model-sync.cjs) starts separate disposable profiles. The recipient reopens its encrypted vault, selects the transferred accounts, and makes authenticated Chat Completions and Messages requests to a loopback fixture. A second key on the same URL cannot satisfy the test. Only synthetic tokens and a test keyring are used. On Linux the same check exercises the standalone CLI in a pseudo-terminal in Chinese and English. It signs in, opens a desktop, reads history, refreshes, sends two messages and exits. The account service and model run locally. Temporary profiles and project files are removed when the test exits.
 
 To check another terminal client against a Linux desktop, supply both executable paths from the workspace root. The terminal argument must run from a POSIX pseudo-terminal. When testing Windows under Wine it can be a launcher that forwards the arguments to the extracted Windows client. This test uses the Linux bridge for the desktop and a separate account database on loopback. Run with both `--zh` and `--en` to check the prompts and console encoding.
 
@@ -88,4 +110,4 @@ To check another terminal client against a Linux desktop, supply both executable
 node scripts/test-agrippa-mobile.cjs --terminal "$TERMINAL_CLIENT" "$LOCAL_ACCOUNT_SERVER" --desktop "$LINUX_DEVICE_HELPER" --zh
 ```
 
-Snapshot recovery checks the runtime build, model route, extensions, enrollment and ownership. Two machines running different runtime builds may show a preview without allowing takeover. Pairing for text chat has no such runtime fingerprint requirement. Verify client and service compatibility before changing a deployed system.
+Snapshot recovery checks the runtime build, model route, extensions, enrollment and ownership. Two machines running different runtime builds may show a preview without allowing takeover. Cross-device text chat uses a temporary encryption key for each online desktop connection.

@@ -53,12 +53,17 @@ function uiButton(label, name, args = [], className = 'secondary', extra = '') {
   return `<button type="button" class="${esc(className)}" ${callAttrs(name, args)} ${extra}>${label}</button>`;
 }
 
+function centralUpgradeReason() {
+  return isConnectedMode() && connection.agrippa?.upgrade_required ?
+    tr("You're signed in. Update Central and reconnect to use encrypted sync and chat sharing. Other conversations still work on this computer.") : '';
+}
 function connectionStatus() {
   if (!isConnectedMode()) return { label: tr("Local only"), detail: tr("Agrippa device transport and cross-device sync are off. The assistant remains available locally."), tone: 'neutral' };
   const status = connection.agrippa?.status;
+  if (status === 'online' && centralUpgradeReason()) return { label: tr("Server update needed"), detail: centralUpgradeReason(), tone: 'warning' };
   if (status === 'signed_out') return { label: tr("Signed out"), detail: tr("Connected mode is selected. Sign in to use your device network."), tone: 'neutral' };
   if (status === 'connecting') return { label: tr("Connecting"), detail: tr("Waiting for Agrippa. Your runtime profile has not been changed by a network retry."), tone: 'pending' };
-  if (status === 'online' && connection.agrippa?.account?.id) return { label: tr("Online"), detail: tr("Your account device network is available. Conversations are not enrolled automatically."), tone: 'success' };
+  if (status === 'online' && connection.agrippa?.account?.id) return { label: tr("Online"), detail: tr("Connected to your account. File recovery requires separate authorization."), tone: 'success' };
   if (status === 'offline' || status === 'error' || status === 'disconnected') return { label: tr("Offline"), detail: tr("The account connection is unavailable. Your account runtime remains separate from local history."), tone: 'warning' };
   return { label: tr("Connection unknown"), detail: tr("Waiting for confirmed account and transport status. No connection success has been reported."), tone: 'neutral' };
 }
@@ -72,6 +77,7 @@ function workBusyReason() {
   if (transitionPending()) return tr("Wait for the current mode transition.");
   if (nativeBusyReason()) return nativeBusyReason();
   if (Object.values(state.runtimeStatuses || {}).some(status => status?.active)) return tr("Wait for all running work to finish.");
+  if (list(state.pendingQuestions).length) return localText('Answer or cancel the open question first.','请先回答问题或取消本轮。');
   if (list(state.pendingApprovals).length) return tr("Resolve the pending command approvals first.");
   if (state.sideTasks.some(item => ['running', 'intervened', 'ending', 'summarizing'].includes(item.state))) return tr("Wait for side tasks to finish or use End & merge.");
   return '';
@@ -85,7 +91,7 @@ function takeoverReason(metadata) {
   const unavailable = transportReason() || workBusyReason();
   if (unavailable) return unavailable;
   if (!metadata?.logical_session_id) return tr("Refresh sync to load this session identifier.");
-  if (metadata.executor !== 'hermes' || metadata.runtime_version !== 'guardian-hermes-snapshot-1') return tr("Automatic resume unsupported for this executor or runtime version.");
+  if (metadata.executor !== 'agrippa' || metadata.runtime_version !== 'agrippa-snapshot-2') return tr("Automatic resume unsupported for this executor or runtime version.");
   if (metadata.revision == null || metadata.revision === '' || metadata.revision === 0 || metadata.revision === '0') return tr("No committed snapshot is available to restore.");
   return '';
 }
@@ -96,7 +102,7 @@ function repairReason(issue) {
 function enableSyncReason() {
   const session = active();
   if (session?.textOnly) return tr("No tools or workspace in this chat.");
-  return transportReason() || workBusyReason() || (!session ? tr("Select a conversation first.") : '') ||
+  return transportReason() || centralUpgradeReason() || workBusyReason() || (!session ? tr("Select a conversation first.") : '') ||
     (session?.canonicalBinding && !session.workspacePath ? tr("This conversation began without a selected project workspace. Choose a workspace before the first turn of a new conversation; home-directory sync is blocked.") : '') ||
     (session?.fork && !session?.canonicalBinding ? tr("Legacy display-only hatch cannot be synchronized.") : '') ||
     (session?.repairTicketID ? tr("Isolated repair sessions cannot be synchronized.") : '') ||
@@ -137,6 +143,8 @@ function actionBlockReason(action, payload) {
     if (!provider || provider.paused) return tr("Add or resume this provider to refresh its models.");
     if (connection.modelRefresh?.[provider.id]?.status === 'pending') return tr("Refreshing models for this provider.");
   }
+  if (action === 'companion.setEnabled') return transportReason(false) ||
+    (!connection.agrippa?.account?.id ? tr("Sign in to Agrippa") : '');
   if (action === 'connection.setMode') return '';
   if (action.startsWith('agrippa.')) {
     const reason = transportReason(!['agrippa.login', 'agrippa.logout', 'agrippa.restore'].includes(action));
@@ -144,7 +152,7 @@ function actionBlockReason(action, payload) {
     if (['agrippa.login', 'agrippa.logout', 'agrippa.restore'].includes(action)) return workBusyReason();
   }
   if (action.startsWith('guardian.')) {
-    const reason = transportReason();
+    const reason = transportReason() || centralUpgradeReason();
     if (reason) return reason;
     if (action === 'guardian.enableSync') return enableSyncReason();
     if (action === 'guardian.takeover') return takeoverReason(list(connection.guardian?.sessions).find(item => item.logical_session_id === payload.logical_session_id));
@@ -158,7 +166,7 @@ function actionBlockReason(action, payload) {
       if (!parent || parent.transcriptRevision !== payload.expectedRevision || conversationBusy(parent)) return tr("Refresh the completed parent reply before hatching.");
     }
   }
-  if (['message.send', 'message.queue', 'queue.resume', 'task.start', 'task.message'].includes(action)) return executionBlockReason();
+  if (['message.send', 'message.queue', 'message.steer', 'queue.resume', 'task.start', 'task.message'].includes(action)) return executionBlockReason();
   if (transitionPending() && action === 'session.new') return tr("Wait for the current mode transition.");
   return '';
 }
@@ -167,6 +175,7 @@ function actionBlockReason(action, payload) {
 // unrelated periodic receive. Store a nonsecret observation, not its payload.
 function operationObservation(action) {
   if (action.startsWith('provider.')) return JSON.stringify(state.providers.map(provider => ({ id: provider.id, title: provider.title, paused: provider.paused, models: provider.models, lastRefresh: provider.lastRefresh, authCode: !!provider.authCode })));
+  if (action === 'agrippa.syncModels') return JSON.stringify(connection.modelSync || {});
   if (action === 'guardian.takeover' || action === 'guardian.repair' || action === 'guardian.enableSync') return JSON.stringify([connection.recoveryPhase, state.selectedSessionID, state.sessions.map(session => [session.id, session.logicalSessionID, session.repairTicketID, session.workspaceID, session.workspacePath])]);
   if (action.startsWith('guardian.')) return JSON.stringify(connection.guardian || {});
   if (action.startsWith('agrippa.')) {
@@ -180,6 +189,8 @@ function send(action, payload = {}) {
   // payload in pending state, DOM attributes, drafts, or authorization state.
   if (action === 'credentialVault.authorize') payload = {};
   if (action === 'provider.credentials') payload = { id: payload.id, apiKey: payload.apiKey };
+  if (action === 'agrippa.syncModels') payload = {device_id:payload.device_id,account_id:payload.account_id,
+    provider_ids:payload.provider_ids,password:payload.password,operation_id:payload.operation_id};
   const reason = actionBlockReason(action, payload);
   if (reason) { showActionError({ action, message: reason }); return false; }
   const native = window.agrippaDesktop || window.webkit?.messageHandlers?.guardian;
@@ -199,6 +210,10 @@ function send(action, payload = {}) {
     pendingTimer = setTimeout(() => {
       if (pendingOperation?.action !== action) return;
       pendingOperation = null;
+      if (action === 'agrippa.syncModels' && modelSyncDialog) {
+        modelSyncDialog.request=null;
+        modelSyncDialog.error=modelSyncFailure('model_timeout');
+      }
       actionNotice = { tone: 'warning', text: tr("No confirmation received yet. Check the current status before retrying; the native operation may still be running.") };
       render();
     }, 20000);
@@ -231,6 +246,12 @@ function requestMode(mode) {
 }
 function showActionError(error) {
   const action = String(error?.action || tr("Action"));
+  if (action === 'agrippa.syncModels' && modelSyncDialog) {
+    modelSyncDialog.request=null;
+    modelSyncDialog.error=modelSyncFailure('model_network');
+  }
+  questionFailure(action);
+  revisionFailure(action, String(tr(error?.message) || tr('Action failed. Try again.')));
   if (action === 'credentialVault.authorize' || action === 'credentialVault') credentialVaultInFlight = false;
   if (action === 'codex.version.refresh') codexVersionInFlight = false;
   // message.send errors are native pre-admission rejections. Preserve the DOM
@@ -259,9 +280,15 @@ function receive(next, incoming) {
   }
   if (priorOwner !== undefined && priorOwner !== connection.runtimeOwner) resetPrivateSurface();
   if (priorSession !== state.selectedSessionID) {
+    quick=null;
     sideTaskDraftOpen = false;
     hierarchyPopoverOpen = false;
   }
+  reconcileModelSync();
+  reconcileQuestions();
+  reconcileRevisions();
+  reconcileSources();
+  reconcileBench();
   acknowledgeMainSend();
   acknowledgeSideWork();
   if (credentialVaultInFlight && credentialVaultStatus() && credentialVaultObservation() !== credentialVaultRequestState) credentialVaultInFlight = false;

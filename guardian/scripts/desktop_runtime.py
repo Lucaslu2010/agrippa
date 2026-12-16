@@ -68,18 +68,20 @@ def wheels(cache, platform, output, offline):
             shutil.rmtree(path)
     for path in output.rglob("direct_url.json"):
         path.unlink()
-    for rel in ("certifi/cacert.pem", "openai/__init__.py", "starlette/applications.py"):
+    for rel in ("certifi/cacert.pem", "openai/__init__.py", "anthropic/__init__.py",
+                "docstring_parser/__init__.py", "starlette/applications.py"):
         if not (output / rel).is_file():
             raise ValueError(f"Missing dependency {rel}")
 
 
 def source(output):
     subprocess.run([sys.executable, "-I", ROOT / "scripts/bundle-harness-source.py",
-                    "copy", ROOT / "hermes-agent", output], check=True)
+                    "copy", ROOT / "agrippa-runtime", output], check=True)
     for path in output.rglob('*'):
         if path.is_symlink() or (not path.is_file() and not path.is_dir()):
             raise ValueError("Runtime sources must be portable regular files: " + str(path))
-    shutil.copyfile(DESKTOP / "launch.py", output.parent / "launch.py")
+    for script in ("launch.py", "project-terminal.py"):
+        shutil.copyfile(DESKTOP / script, output.parent / script)
 
 
 def build(output, platform, cache, offline=False):

@@ -7,7 +7,7 @@ const {randomBytes} = require('node:crypto');
 const {join} = require('node:path');
 const {spawn} = require('node:child_process');
 const {once} = require('node:events');
-const {chromium} = require('../hermes-agent/node_modules/playwright-core');
+const {chromium} = require('../agrippa-runtime/node_modules/playwright-core');
 const {deployedPeer} = require('./portal-fixture.cjs');
 
 async function main() {
@@ -78,20 +78,18 @@ async function main() {
     await node('logout').waitFor();
     assert.equal(await page.evaluate(()=>document.cookie.includes('agrippa_session')),false);
     console.log('PASS web signup, cookie-only response and account center');
-    step='desktop pairing';
-    const code=await service.pairHost(username,password);
+    step='desktop sign-in';
+    await service.startHost(username,password);
     await page.locator('#top a[href="#devices"]').click();
-    await page.locator('[data-pair]').first().click();
-    await node('code').fill(code);
-    await page.locator('#pair-device [type=submit]').click();
+    await page.locator('[data-open-chat]').first().click();
     await page.locator('.thread').first().click();
     await page.getByText('周五只有 15 分钟，演示怎么安排？',{exact:true}).waitFor();
     assert.doesNotMatch(await node('transcript').innerText(),/NOT_FOR_COMPANION/);
-    console.log('PASS website reads paired desktop over HTTPS');
+    console.log('PASS website reads online desktop over HTTPS');
     step='iPad';
     const test=spawn('python3', ['-I','scripts/test-agrippa-live-ipad.py',device,
       join(base,'ios/Build/Products'),join(output,'ipad.xcresult')],{stdio:['pipe','inherit','inherit']});
-    test.stdin.end(JSON.stringify({username,password,code}));
+    test.stdin.end(JSON.stringify({username,password}));
     if ((await once(test,'exit'))[0] !== 0) throw new Error('XCTest failure');
     step='website sees tablet reply';
     await node('reload').click();
@@ -101,7 +99,7 @@ async function main() {
     await node('send').click();
     await page.getByText('Agrippa received · 网页继续',{exact:true}).waitFor();
     await node('disconnect').click();
-    await node('code').waitFor();
+    await page.locator('[data-computer]').first().waitFor();
     console.log('PASS website continues the iPad thread');
     step='account controls';
     await page.locator('#top a[href="#devices"]').click();

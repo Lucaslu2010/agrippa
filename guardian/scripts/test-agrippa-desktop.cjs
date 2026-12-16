@@ -2,11 +2,11 @@
 // A real Chromium page running the production UI against the offline test bridge.
 // The browser receives synthetic conversation data only. No production site.
 const assert = require('node:assert/strict');
-const {mkdirSync} = require('node:fs');
+const {mkdirSync,readFileSync} = require('node:fs');
 const {join, resolve} = require('node:path');
 const {pathToFileURL} = require('node:url');
-const {chromium} = require('../hermes-agent/node_modules/playwright-core');
-const output = 'build/agrippa-v3/qa/desktop';
+const {chromium} = require('../agrippa-runtime/node_modules/playwright-core');
+const output = process.env.AGRIPPA_TEST_DESKTOP_OUTPUT || 'build/agrippa-v3/qa/desktop';
 mkdirSync(output, {recursive:true});
 const input = pathToFileURL(resolve('native/desktop/tests/ui/index.html')).href;
 
@@ -40,14 +40,44 @@ async function exercise(browser, width, height) {
     const {state} = window.GuardianFixture.snapshot();
     state.preferences.language = 'Chinese';
     state.sessions[0].title = '周五的产品演示';
+    state.sessions[0].messages[0].timestampMs = Date.UTC(2026,11,13,16,4);
+    state.sessions[0].messages[1].timestampMs = Date.UTC(2026,11,13,16,5);
     state.sessions[0].messages[0].text = '周五只有 15 分钟，怎么安排？';
     state.sessions[0].messages[1].text = '先让大家看到成品。\n\n- 2 分钟讲清楚要解决的问题\n- 8 分钟演示一次完整操作\n- 5 分钟留给提问\n\n```python\nminutes = [2, 8, 5]\n```';
     state.sessions[1].title = '之前的笔记';
     state.sideTasks[0].title = '对比演示方案';
     state.providers[0].title = '工作账户';
     state.providers[1].title = '本机服务';
-    window.GuardianFixture.push({state});
+    window.GuardianFixture.push({state,connection:{systemClock:{locale:'en-US',timeZone:'Asia/Singapore',hour12:false}}});
   });
+  assert.deepEqual(await at('.thread .message-role time').allTextContents(),['00:04','00:05']);
+  for (const role of ['user','assistant']) {
+    assert(await at('.thread .message.'+role+' .message-role').evaluate(author=>{
+      const rect=author.getBoundingClientRect(), time=author.querySelector('time').getBoundingClientRect();
+      return rect.width >= time.width && rect.height >= time.height && time.width > 0 && getComputedStyle(author).clipPath === 'none';
+    }),role+' timestamp must be visible');
+  }
+  const previews = [
+    {path:'/tmp/海边 合照.png',name:'海边 合照.png',size:10412,
+      thumbnail:'data:image/png;base64,' + readFileSync('crates/agrippa-central/web/portrait.png').toString('base64')},
+    {path:'/tmp/项目计划.pdf',name:'项目计划.pdf',size:253800},
+  ];
+  await at('#prompt').fill('请结合这两个文件给出建议。');
+  await page.evaluate(files=>{
+    const data = new DataTransfer();
+    data.setData('text/plain',files.map(file=>file.path).join('\n'));
+    window.webkit.messageHandlers.pastedFiles = {postMessage:async text=>text === data.getData('text/plain') ? files:[]};
+    document.querySelector('#prompt').dispatchEvent(new ClipboardEvent('paste',{bubbles:true,cancelable:true,clipboardData:data}));
+  },previews);
+  await at('.composer-file img').evaluate(image=>image.decode());
+  assert.equal(await at('.composer-file').count(),2);
+  assert.equal(await at('#prompt').inputValue(),'请结合这两个文件给出建议。');
+  assert.equal(await at('#prompt').evaluate(field=>field === document.activeElement),true);
+  await shot('files');
+  await call('removePastedFile').first().click();
+  await call('removePastedFile').first().click();
+  assert.equal(await at('.composer-file').count(),0);
+  await at('#prompt').fill('');
   // Use the keyboard shortcut to find and focus an exact message, including
   // when the sidebar starts collapsed.
   await page.keyboard.press('Control+f');
@@ -79,6 +109,13 @@ async function exercise(browser, width, height) {
   await shot('model-single');
   await at('.catalog-results [data-action="model.select"]').click();
   await page.waitForFunction(() => window.GuardianFixture.snapshot().state.preferences.singleModel === 'fixture-api/model-reviewer');
+  await at('#model-effort').selectOption('high');
+  await page.waitForFunction(() => document.getElementById('composer-effort')?.value==='high');
+  await at('.hierarchy-popover [data-call="toggleHierarchyPreview"]').click();
+  await shot('effort');
+  assert(await at('.composer-actions').evaluate(actions=>actions.scrollWidth <= actions.clientWidth+1));
+  await at('#composer-effort').selectOption('default');
+  await page.waitForFunction(() => document.getElementById('composer-effort')?.dataset.current==='default');
   if (!await at('.hierarchy-popover').isVisible()) await at('.model-toggle').click();
   await modes.filter({hasText:'优先级列表'}).click();
   await at('.hierarchy-popover .mode-choice.selected').filter({hasText:'优先级列表'}).waitFor();

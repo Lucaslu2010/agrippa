@@ -1,0 +1,13 @@
+.quick-toggle { padding:6px; min-height:30px; display:inline-flex; align-items:center; color:var(--secondary); }
+.quick-toggle .icon { width:18px; height:18px; }
+.confirm-card.quick-card { width:min(490px,100%); padding:0; gap:0; box-shadow:0 10px 55px #00130d1a; }
+.quick-card > div:first-child { display:flex; align-items:center; padding:8px 15px; border-bottom:1px solid var(--line); color:var(--secondary); }
+.quick-card #quick-search { flex:1; border:none; background:none; padding:10px; box-shadow:none; outline:0; font-size:15px; }
+.quick-card > div:first-child button { font-size:11px; color:var(--secondary); min-height:24px; padding:4px 7px; }
+#quick-list { display:flex; flex-direction:column; gap:2px; overflow:auto; overscroll-behavior:contain; padding:8px; max-height:52vh; }
+.quick-item { display:flex; align-items:center; gap:12px; font-size:14px; padding:10px 12px; background:none; font-weight:400; }
+.quick-item .icon, .quick-item kbd { color:var(--secondary); }
+.quick-item kbd { font-size:12px; margin-left:auto; }
+.quick-item[aria-selected="true"] { color:var(--accent); background:var(--accent-soft); }
+.quick-item[aria-selected="true"] .icon { color:var(--accent); }
+@media(max-width:610px) { .workspace-header .quick-toggle { display:none; } }

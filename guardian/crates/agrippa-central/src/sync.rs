@@ -1,11 +1,12 @@
 //! Durable, account-scoped encrypted sync directory. The server authenticates
 //! key-envelope metadata. Clients decrypt the opaque payloads and verify their
 //! content hashes before accepting them.
+mod model_grants;
 use crate::{ApiError, ApiResult, App, auth, now_ms, store};
 use agrippa_protocol::{SyncRequest, sync_signing_bytes, verify};
 use axum::{
     Json,
-    extract::{State, rejection::JsonRejection},
+    extract::{ConnectInfo, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -36,6 +37,7 @@ const GRANTS_PER_PAGE: usize = 20;
 const MAX_NONCES_PER_DEVICE: i64 = 32768;
 
 pub(crate) fn migrate(c: &Connection) -> rusqlite::Result<()> {
+    model_grants::migrate(c)?;
     c.execute_batch("CREATE TABLE IF NOT EXISTS sync_nonces (account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, device_id TEXT NOT NULL, nonce TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(account_id,device_id,nonce));
     CREATE INDEX IF NOT EXISTS sync_nonces_expiry ON sync_nonces(expires);
     CREATE TABLE IF NOT EXISTS sync_sessions (account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, session_id TEXT NOT NULL, workspace_id TEXT NOT NULL, executor TEXT NOT NULL, runtime_version TEXT NOT NULL, owner_device TEXT, epoch INTEGER NOT NULL DEFAULT 0, lease_expires_at_ms INTEGER NOT NULL DEFAULT 0, revision TEXT, PRIMARY KEY(account_id,session_id));
@@ -527,6 +529,7 @@ fn get_manifest(
 
 pub(crate) async fn handle(
     State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     body: Result<Json<SyncRequest>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
@@ -546,6 +549,30 @@ pub(crate) async fn handle(
     {
         return Err(ApiError::bad("Invalid sync request"));
     }
+    // A session alone must not grant access to a password oracle. Check the
+    // sender before running Argon2 without a database lock, then recheck the
+    // signing key and the current session in the grant transaction below.
+    let password_check = if request.operation == "model.authorize" {
+        let owner = s.account.id.clone();
+        let sender = request.device_id.clone();
+        let device = app
+            .db(move |db| store::device(db, &owner, &sender).map_err(|_| forbidden()))
+            .await?;
+        verify(
+            &device.public_key,
+            &sync_signing_bytes(&request),
+            &request.proof,
+        )
+        .map_err(|_| forbidden())?;
+        let password = request
+            .payload
+            .get("password")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::bad("Missing current password"))?;
+        Some(auth::verify_model_password(&app, peer, &headers, &s, password.to_owned()).await?)
+    } else {
+        None
+    };
     let result=app.db(move |conn| {
         let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let current=store::session(&tx,&s.digest)?;
@@ -566,7 +593,9 @@ pub(crate) async fn handle(
         tx.execute("INSERT INTO sync_nonces(account_id,device_id,nonce,expires) VALUES(?1,?2,?3,?4)",params![account,request.device_id,request.nonce,request.timestamp_ms.saturating_add(WINDOW_MS)])?;
         // Roll back operation changes on error while still consuming the signed nonce.
         tx.execute_batch("SAVEPOINT sync_operation")?;
-        let result=dispatch(&tx,account,&request.device_id,&request.operation,request.payload,now);
+        let result=if let Some(verified_hash)=password_check {
+            model_grants::authorize(&tx,&current,&request.device_id,request.payload,&verified_hash,now)
+        } else {dispatch(&tx,account,&request.device_id,&request.operation,request.payload,now)};
         if result.is_ok() {tx.execute_batch("RELEASE sync_operation")?;} else {tx.execute_batch("ROLLBACK TO sync_operation; RELEASE sync_operation")?;}
         tx.commit()?;
         result
@@ -583,6 +612,7 @@ fn dispatch(
     now: u64,
 ) -> ApiResult<Value> {
     match op {
+        "model.consume" => model_grants::consume(tx, a, d, p, now),
         "session.create" => {
             let x: Create = parse(p)?;
             identifier(&x.session_id)?;

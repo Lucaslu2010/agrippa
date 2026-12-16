@@ -1190,16 +1190,16 @@ function parentWatchdogEnv(pid, startMarker, nonce) {
   if (!Number.isInteger(pid) || pid <= 0) {
     throw new Error("Parent watchdog requires a positive process ID.");
   }
-  const env2 = { HERMES_PARENT_PID: String(pid) };
-  env2.HERMES_SPAWN = spawnTag(pid, startMarker);
+  const env2 = { AGRIPPA_PARENT_PID: String(pid) };
+  env2.AGRIPPA_SPAWN = spawnTag(pid, startMarker);
   if (startMarker === null) {
     return env2;
   }
   if (!startMarker || !nonce) {
     throw new Error("Parent watchdog marker and nonce must be non-empty.");
   }
-  env2.HERMES_PARENT_START_MARKER = startMarker;
-  env2.HERMES_PARENT_NONCE = nonce;
+  env2.AGRIPPA_PARENT_START_MARKER = startMarker;
+  env2.AGRIPPA_PARENT_NONCE = nonce;
   return env2;
 }
 function spawnTag(pid, startMarker) {
@@ -1217,8 +1217,8 @@ function spawnTag(pid, startMarker) {
 import fs2 from "fs";
 import path2 from "path";
 var UPDATE_MARKER_MAX_AGE_MS = 20 * 60 * 1e3;
-function markerPath(hermesHome) {
-  return path2.join(hermesHome, ".hermes-update-in-progress");
+function markerPath(agrippaHome) {
+  return path2.join(agrippaHome, ".agrippa-update-in-progress");
 }
 function isPidAlive(pid, kill = process.kill.bind(process)) {
   if (!Number.isInteger(pid) || pid <= 0) {
@@ -1231,12 +1231,12 @@ function isPidAlive(pid, kill = process.kill.bind(process)) {
     return Boolean(err && err.code === "EPERM");
   }
 }
-function readLiveUpdateMarker(hermesHome, {
+function readLiveUpdateMarker(agrippaHome, {
   kill,
   now = Date.now,
   maxAgeMs = UPDATE_MARKER_MAX_AGE_MS
 } = {}) {
-  const file = markerPath(hermesHome);
+  const file = markerPath(agrippaHome);
   let raw;
   try {
     raw = fs2.readFileSync(file, "utf8");
@@ -1257,15 +1257,15 @@ function readLiveUpdateMarker(hermesHome, {
   }
   return { pid, ageMs };
 }
-function writeUpdateMarker(hermesHome, pid, {
+function writeUpdateMarker(agrippaHome, pid, {
   kill,
   now = Date.now,
   maxAgeMs = UPDATE_MARKER_MAX_AGE_MS,
   startedAt
 } = {}) {
-  const file = markerPath(hermesHome);
+  const file = markerPath(agrippaHome);
   const nowMs = now();
-  const owner = readLiveUpdateMarker(hermesHome, { kill, maxAgeMs, now: () => nowMs });
+  const owner = readLiveUpdateMarker(agrippaHome, { kill, maxAgeMs, now: () => nowMs });
   const acquiredAt = typeof startedAt === "number" && Number.isInteger(startedAt) ? startedAt : owner ? Math.floor((nowMs - owner.ageMs) / 1e3) : Math.floor(nowMs / 1e3);
   try {
     fs2.writeFileSync(file, `${pid}
@@ -1274,8 +1274,8 @@ ${acquiredAt}
   } catch {
   }
 }
-function updateHandoffConflict(hermesHome, opts = {}) {
-  const owner = readLiveUpdateMarker(hermesHome, opts);
+function updateHandoffConflict(agrippaHome, opts = {}) {
+  const owner = readLiveUpdateMarker(agrippaHome, opts);
   if (!owner) {
     return null;
   }
@@ -1542,32 +1542,32 @@ function appendUniquePathEntries(entries, { delimiter = path3.delimiter } = {}) 
   }
   return ordered.join(delimiter);
 }
-function hermesManagedNodePathEntries(hermesHome, { platform = process.platform, pathModule = pathModuleForPlatform(platform) } = {}) {
-  if (!hermesHome) {
+function agrippaManagedNodePathEntries(agrippaHome, { platform = process.platform, pathModule = pathModuleForPlatform(platform) } = {}) {
+  if (!agrippaHome) {
     return [];
   }
-  const root = pathModule.join(hermesHome, "node");
+  const root = pathModule.join(agrippaHome, "node");
   const bin = pathModule.join(root, "bin");
   return platform === "win32" ? [root, bin] : [bin, root];
 }
 function buildDesktopBackendPath({
-  hermesHome,
+  agrippaHome,
   venvRoot,
   currentPath = "",
   platform = process.platform,
   pathModule = pathModuleForPlatform(platform)
 } = {}) {
   const delimiter = delimiterForPlatform(platform);
-  const hermesNodeDirs = hermesManagedNodePathEntries(hermesHome, { platform, pathModule });
+  const agrippaNodeDirs = agrippaManagedNodePathEntries(agrippaHome, { platform, pathModule });
   const venvBin = venvRoot ? pathModule.join(venvRoot, platform === "win32" ? "Scripts" : "bin") : null;
   const saneEntries = platform === "win32" ? [] : POSIX_SANE_PATH_ENTRIES;
-  return appendUniquePathEntries([hermesNodeDirs, venvBin, currentPath, saneEntries], { delimiter });
+  return appendUniquePathEntries([agrippaNodeDirs, venvBin, currentPath, saneEntries], { delimiter });
 }
-function normalizeHermesHomeRoot(hermesHome, { pathModule = pathModuleForPlatform(process.platform) } = {}) {
-  if (!hermesHome) {
-    return hermesHome;
+function normalizeAgrippaHomeRoot(agrippaHome, { pathModule = pathModuleForPlatform(process.platform) } = {}) {
+  if (!agrippaHome) {
+    return agrippaHome;
   }
-  const resolved = pathModule.resolve(String(hermesHome));
+  const resolved = pathModule.resolve(String(agrippaHome));
   const parent = pathModule.dirname(resolved);
   if (pathModule.basename(parent).toLowerCase() === "profiles") {
     return pathModule.dirname(parent);
@@ -1575,7 +1575,7 @@ function normalizeHermesHomeRoot(hermesHome, { pathModule = pathModuleForPlatfor
   return resolved;
 }
 function buildDesktopBackendEnv({
-  hermesHome,
+  agrippaHome,
   pythonPathEntries = [],
   venvRoot,
   currentEnv = process.env,
@@ -1589,13 +1589,13 @@ function buildDesktopBackendEnv({
     PYTHONPATH: appendUniquePathEntries([...pythonPathEntries, currentPythonPath], { delimiter }),
     // Force PEP 540 UTF-8 mode in the spawned Python backend so its stdio and
     // subprocess defaults are UTF-8 even on non-UTF-8 Windows locales (GBK,
-    // cp1252, ...). hermes_bootstrap sets this inside the child too, but only
+    // cp1252, ...). agrippa_bootstrap sets this inside the child too, but only
     // after import — anything emitted earlier (interpreter startup errors,
     // pre-bootstrap tracebacks) still decodes with the locale default without
     // this. User's explicit setting wins. Re-port of PR #56499 (echoriver89).
     PYTHONUTF8: currentEnv?.PYTHONUTF8 ?? "1",
     [key]: buildDesktopBackendPath({
-      hermesHome,
+      agrippaHome,
       venvRoot,
       currentPath: currentPathValue(currentEnv, platform),
       platform,
@@ -1609,7 +1609,7 @@ var DEFAULT_BACKEND_READY_TIMEOUT_MS = 45e3;
 var DEFAULT_BACKEND_READY_POLL_MS = 500;
 var DEFAULT_HEALTH_PROBE_TIMEOUT_MS = 5e3;
 var REMOTE_SESSION_EXPIRED_MESSAGE = 'Your remote gateway session has expired. Open Settings \u2192 Gateway and click "Sign in" again.';
-var REMOTE_UNSIGNED_OAUTH_MESSAGE = 'Remote Hermes gateway uses OAuth, but you are not signed in. Open Settings \u2192 Gateway and click "Sign in", or switch back to Local.';
+var REMOTE_UNSIGNED_OAUTH_MESSAGE = 'Remote Agrippa gateway uses OAuth, but you are not signed in. Open Settings \u2192 Gateway and click "Sign in", or switch back to Local.';
 function isServerSideHttpError(error) {
   if (!(error instanceof Error)) {
     return null;
@@ -1698,7 +1698,7 @@ function supersededError() {
   error.kind = "superseded";
   return error;
 }
-async function waitForHermesReady(baseUrl, options) {
+async function waitForAgrippaReady(baseUrl, options) {
   const timeoutMs = options.timeoutMs ?? DEFAULT_BACKEND_READY_TIMEOUT_MS;
   const pollMs = options.pollMs ?? DEFAULT_BACKEND_READY_POLL_MS;
   const healthProbeTimeoutMs = options.healthProbeTimeoutMs ?? DEFAULT_HEALTH_PROBE_TIMEOUT_MS;
@@ -1749,7 +1749,7 @@ async function waitForHermesReady(baseUrl, options) {
   if (cloudError !== null) {
     throw cloudError;
   }
-  throw new Error(`Hermes backend did not become ready: ${detail}`);
+  throw new Error(`Agrippa backend did not become ready: ${detail}`);
 }
 
 // electron/backend-ownership.ts
@@ -1908,7 +1908,7 @@ function createBackendOwnership(deps) {
   };
 }
 function backendCommandMatches(command) {
-  return /(?:^|[\s/\\"])(?:hermes(?:\.exe)?|hermes_cli\.main|hermes_cli[/\\]main\.py)"?(?:\s+(?:--profile|-p)\s+\S+)?\s+(?:serve|dashboard)(?:\s|$)/i.test(
+  return /(?:^|[\s/\\"])(?:agrippa(?:\.exe)?|agrippa_cli\.main|agrippa_cli[/\\]main\.py)"?(?:\s+(?:--profile|-p)\s+\S+)?\s+(?:serve|dashboard)(?:\s|$)/i.test(
     String(command ?? "")
   );
 }
@@ -1931,7 +1931,7 @@ function createBackendShutdownCoordinator(teardown) {
 import { execFileSync } from "node:child_process";
 var DEFAULT_PROBE_TIMEOUT_MS = 15e3;
 function resolveProbeTimeoutMs(env2 = process.env) {
-  const raw = env2.HERMES_PROBE_TIMEOUT_MS;
+  const raw = env2.AGRIPPA_PROBE_TIMEOUT_MS;
   if (raw == null || raw === "") {
     return DEFAULT_PROBE_TIMEOUT_MS;
   }
@@ -1968,15 +1968,15 @@ function execProbeSync(command, args, options) {
     execFileSync(command, args, options);
   }
 }
-function hermesRuntimeImportProbe() {
-  return "import yaml; import dotenv; import hermes_cli.config";
+function agrippaRuntimeImportProbe() {
+  return "import yaml; import dotenv; import agrippa_cli.config";
 }
-function canImportHermesCli(pythonPath, opts = {}) {
+function canImportAgrippaCli(pythonPath, opts = {}) {
   if (!pythonPath) {
     return false;
   }
   try {
-    execProbeSync(pythonPath, ["-c", hermesRuntimeImportProbe()], {
+    execProbeSync(pythonPath, ["-c", agrippaRuntimeImportProbe()], {
       env: { ...process.env, ...opts.env || {} },
       stdio: "ignore",
       timeout: PROBE_TIMEOUT_MS,
@@ -1987,15 +1987,15 @@ function canImportHermesCli(pythonPath, opts = {}) {
     return false;
   }
 }
-function shouldTrustHermesOverride(hermesOverride) {
-  return typeof hermesOverride === "string" && hermesOverride.trim().length > 0;
+function shouldTrustAgrippaOverride(agrippaOverride) {
+  return typeof agrippaOverride === "string" && agrippaOverride.trim().length > 0;
 }
-function verifyHermesCli(hermesCommand, opts) {
-  if (!hermesCommand) {
+function verifyAgrippaCli(agrippaCommand, opts) {
+  if (!agrippaCommand) {
     return false;
   }
   try {
-    execProbeSync(hermesCommand, ["--version"], {
+    execProbeSync(agrippaCommand, ["--version"], {
       stdio: "ignore",
       timeout: PROBE_TIMEOUT_MS,
       shell: Boolean(opts?.shell),
@@ -2009,11 +2009,11 @@ function verifyHermesCli(hermesCommand, opts) {
 
 // electron/backend-ready.ts
 import fs4 from "node:fs";
-var _READY_RE = /^HERMES_(?:BACKEND|DASHBOARD)_READY port=(\d+)/m;
+var _READY_RE = /^AGRIPPA_(?:BACKEND|DASHBOARD)_READY port=(\d+)/m;
 var DEFAULT_PORT_ANNOUNCE_TIMEOUT_MS = 9e4;
 var MIN_PORT_ANNOUNCE_TIMEOUT_MS = 45e3;
 function resolvePortAnnounceTimeoutMs(env2 = process.env) {
-  const parsed = Number(env2.HERMES_DESKTOP_PORT_ANNOUNCE_TIMEOUT_MS);
+  const parsed = Number(env2.AGRIPPA_DESKTOP_PORT_ANNOUNCE_TIMEOUT_MS);
   if (Number.isFinite(parsed) && parsed > 0) {
     return Math.max(MIN_PORT_ANNOUNCE_TIMEOUT_MS, Math.round(parsed));
   }
@@ -2049,7 +2049,7 @@ function waitForDashboardPort(child, timeoutMs = resolvePortAnnounceTimeoutMs(),
     }
     function onExit(code, signal) {
       cleanup();
-      reject(new Error(`Hermes backend: exited before port announcement (${signal || code})${describeOutputTail()}`));
+      reject(new Error(`Agrippa backend: exited before port announcement (${signal || code})${describeOutputTail()}`));
     }
     function onError2(err) {
       cleanup();
@@ -2057,7 +2057,7 @@ function waitForDashboardPort(child, timeoutMs = resolvePortAnnounceTimeoutMs(),
     }
     const timer = setTimeout(() => {
       cleanup();
-      reject(new Error(`Timed out waiting for Hermes backend port announcement (${timeoutMs}ms)`));
+      reject(new Error(`Timed out waiting for Agrippa backend port announcement (${timeoutMs}ms)`));
     }, timeoutMs);
     child.stdout.on("data", onData);
     child.on("exit", onExit);
@@ -2109,7 +2109,7 @@ function waitForDashboardReadyFile(readyFile, child, timeoutMs = resolvePortAnno
     }
     function onExit(code, signal) {
       cleanup();
-      reject(new Error(`Hermes backend: exited before port announcement (${signal || code})${describeOutputTail()}`));
+      reject(new Error(`Agrippa backend: exited before port announcement (${signal || code})${describeOutputTail()}`));
     }
     function onError2(err) {
       cleanup();
@@ -2117,7 +2117,7 @@ function waitForDashboardReadyFile(readyFile, child, timeoutMs = resolvePortAnno
     }
     const timer = setTimeout(() => {
       cleanup();
-      reject(new Error(`Timed out waiting for Hermes backend port announcement (${timeoutMs}ms)`));
+      reject(new Error(`Timed out waiting for Agrippa backend port announcement (${timeoutMs}ms)`));
     }, timeoutMs);
     child.on("exit", onExit);
     child.on("error", onError2);
@@ -2246,9 +2246,9 @@ var GPU_OVERRIDE_OFF = /* @__PURE__ */ new Set(["0", "false", "no", "off"]);
 function detectRemoteDisplay(options = {}) {
   const env2 = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
-  const override = String(env2.HERMES_DESKTOP_DISABLE_GPU || "").trim().toLowerCase();
+  const override = String(env2.AGRIPPA_DESKTOP_DISABLE_GPU || "").trim().toLowerCase();
   if (GPU_OVERRIDE_ON.has(override)) {
-    return "override (HERMES_DESKTOP_DISABLE_GPU)";
+    return "override (AGRIPPA_DESKTOP_DISABLE_GPU)";
   }
   if (GPU_OVERRIDE_OFF.has(override)) {
     return null;
@@ -2274,12 +2274,12 @@ var LINUX_PASSWORD_STORES = /* @__PURE__ */ new Set(["gnome-libsecret", "kwallet
 function resolveLinuxPasswordStore(options = {}) {
   const env2 = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
-  const requested = String(env2.HERMES_DESKTOP_PASSWORD_STORE || "").trim();
+  const requested = String(env2.AGRIPPA_DESKTOP_PASSWORD_STORE || "").trim();
   if (platform !== "linux" || !requested) {
     return { store: null, warning: null };
   }
   if (!LINUX_PASSWORD_STORES.has(requested)) {
-    return { store: null, warning: `ignoring unknown HERMES_DESKTOP_PASSWORD_STORE value: ${requested}` };
+    return { store: null, warning: `ignoring unknown AGRIPPA_DESKTOP_PASSWORD_STORE value: ${requested}` };
   }
   return { store: requested, warning: null };
 }
@@ -2339,7 +2339,7 @@ function readExistingPinnedCommit(activeRoot) {
     return null;
   }
   try {
-    const raw = fs6.readFileSync(path4.join(activeRoot, ".hermes-bootstrap-complete"), "utf8");
+    const raw = fs6.readFileSync(path4.join(activeRoot, ".agrippa-bootstrap-complete"), "utf8");
     const parsed = JSON.parse(raw);
     return parsed && isPinnedCommit(parsed.pinnedCommit) ? parsed.pinnedCommit : null;
   } catch {
@@ -2393,14 +2393,14 @@ function resolveLocalInstallScript(sourceRepoRoot) {
     return null;
   }
 }
-function bootstrapCacheDir(hermesHome) {
-  return path4.join(hermesHome, "bootstrap-cache");
+function bootstrapCacheDir(agrippaHome) {
+  return path4.join(agrippaHome, "bootstrap-cache");
 }
-function installedAgentInstallScript(hermesHome) {
-  if (!hermesHome) {
+function installedAgentInstallScript(agrippaHome) {
+  if (!agrippaHome) {
     return null;
   }
-  const candidate = path4.join(hermesHome, "hermes-agent", "scripts", installScriptName());
+  const candidate = path4.join(agrippaHome, "agrippa-runtime", "scripts", installScriptName());
   try {
     fs6.accessSync(candidate, fs6.constants.R_OK);
     return candidate;
@@ -2418,12 +2418,12 @@ function hasExistingGitCheckout(activeRoot) {
     return false;
   }
 }
-function cachedScriptPath(hermesHome, commit) {
-  return path4.join(bootstrapCacheDir(hermesHome), `install-${commit}.${process.platform === "win32" ? "ps1" : "sh"}`);
+function cachedScriptPath(agrippaHome, commit) {
+  return path4.join(bootstrapCacheDir(agrippaHome), `install-${commit}.${process.platform === "win32" ? "ps1" : "sh"}`);
 }
 function downloadInstallScript(ref, destPath) {
   const scriptName = installScriptName();
-  const url = `https://raw.githubusercontent.com/NousResearch/hermes-agent/${ref}/scripts/${scriptName}`;
+  const url = `https://raw.githubusercontent.com/NousResearch/agrippa-runtime/${ref}/scripts/${scriptName}`;
   return new Promise((resolve, reject) => {
     fs6.mkdirSync(path4.dirname(destPath), { recursive: true });
     const tmpPath = destPath + ".tmp";
@@ -2486,7 +2486,7 @@ function downloadInstallScript(ref, destPath) {
 async function resolveInstallScript({
   installStamp,
   sourceRepoRoot,
-  hermesHome,
+  agrippaHome,
   emit,
   _download = downloadInstallScript
 }) {
@@ -2501,7 +2501,7 @@ async function resolveInstallScript({
       `Cannot resolve ${installScriptName()}: no SOURCE_REPO_ROOT and no install stamp. This packaged build was produced without a valid build-time stamp.`
     );
   }
-  const cached = cachedScriptPath(hermesHome, installRef.cacheKey);
+  const cached = cachedScriptPath(agrippaHome, installRef.cacheKey);
   const resolvedCommit = installRef.pinned ? installRef.ref : null;
   try {
     await fsp.access(cached, fs6.constants.R_OK);
@@ -2521,7 +2521,7 @@ async function resolveInstallScript({
     emit({ type: "log", line: `[bootstrap] saved to ${cached}` });
     return { path: cached, source: "download", commit: resolvedCommit, kind: installScriptKind() };
   } catch (err) {
-    const installed = installedAgentInstallScript(hermesHome);
+    const installed = installedAgentInstallScript(agrippaHome);
     if (installed) {
       emit({
         type: "log",
@@ -2568,7 +2568,7 @@ function resolveWindowsPowerShell() {
   }
   return "powershell.exe";
 }
-function spawnPowerShell(scriptPath, args, { emit, stageName, abortSignal, hermesHome } = {}) {
+function spawnPowerShell(scriptPath, args, { emit, stageName, abortSignal, agrippaHome } = {}) {
   return new Promise((resolve, reject) => {
     const ps = process.platform === "win32" ? resolveWindowsPowerShell() : "pwsh";
     const fullArgs = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", scriptPath, ...args];
@@ -2579,9 +2579,9 @@ function spawnPowerShell(scriptPath, args, { emit, stageName, abortSignal, herme
         stdio: ["ignore", "pipe", "pipe"],
         env: {
           ...process.env,
-          // Pass HERMES_HOME through so install.ps1 respects the caller's
+          // Pass AGRIPPA_HOME through so install.ps1 respects the caller's
           // choice rather than re-computing the default.
-          HERMES_HOME: hermesHome || process.env.HERMES_HOME || ""
+          AGRIPPA_HOME: agrippaHome || process.env.AGRIPPA_HOME || ""
         }
       })
     );
@@ -2650,13 +2650,13 @@ function spawnPowerShell(scriptPath, args, { emit, stageName, abortSignal, herme
     });
   });
 }
-function spawnBash(scriptPath, args, { emit, stageName, abortSignal, hermesHome } = {}) {
+function spawnBash(scriptPath, args, { emit, stageName, abortSignal, agrippaHome } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn("bash", [scriptPath, ...args], {
       stdio: ["ignore", "pipe", "pipe"],
       env: {
         ...process.env,
-        HERMES_HOME: hermesHome || process.env.HERMES_HOME || ""
+        AGRIPPA_HOME: agrippaHome || process.env.AGRIPPA_HOME || ""
       }
     });
     let stdout = "";
@@ -2734,8 +2734,8 @@ function buildPinArgs(installStamp, { pinCommit = true } = {}) {
   }
   return args;
 }
-function buildPosixPinArgs({ installStamp, activeRoot, hermesHome, pinCommit = true }) {
-  const args = ["--dir", activeRoot, "--hermes-home", hermesHome];
+function buildPosixPinArgs({ installStamp, activeRoot, agrippaHome, pinCommit = true }) {
+  const args = ["--dir", activeRoot, "--agrippa-home", agrippaHome];
   if (installStamp && installStamp.branch) {
     args.push("--branch", installStamp.branch);
   }
@@ -2744,13 +2744,13 @@ function buildPosixPinArgs({ installStamp, activeRoot, hermesHome, pinCommit = t
   }
   return args;
 }
-async function fetchManifest({ scriptPath, installerKind, emit, hermesHome, activeRoot, installStamp, pinCommit }) {
+async function fetchManifest({ scriptPath, installerKind, emit, agrippaHome, activeRoot, installStamp, pinCommit }) {
   const isPosix = installerKind === "posix";
-  const args = isPosix ? ["--manifest", ...buildPosixPinArgs({ installStamp, activeRoot, hermesHome, pinCommit })] : ["-Manifest", ...buildPinArgs(installStamp, { pinCommit })];
+  const args = isPosix ? ["--manifest", ...buildPosixPinArgs({ installStamp, activeRoot, agrippaHome, pinCommit })] : ["-Manifest", ...buildPinArgs(installStamp, { pinCommit })];
   const result = await (isPosix ? spawnBash : spawnPowerShell)(scriptPath, args, {
     emit,
     stageName: "__manifest__",
-    hermesHome
+    agrippaHome
   });
   if (result.code !== 0) {
     throw new Error(
@@ -2791,7 +2791,7 @@ async function runStage({
   installerKind,
   stage,
   emit,
-  hermesHome,
+  agrippaHome,
   activeRoot,
   abortSignal,
   installStamp,
@@ -2805,13 +2805,13 @@ async function runStage({
     stage.name,
     "--non-interactive",
     "--json",
-    ...buildPosixPinArgs({ installStamp, activeRoot, hermesHome, pinCommit })
+    ...buildPosixPinArgs({ installStamp, activeRoot, agrippaHome, pinCommit })
   ] : ["-Stage", stage.name, "-NonInteractive", "-Json", ...buildPinArgs(installStamp, { pinCommit })];
   const result = await (isPosix ? spawnBash : spawnPowerShell)(scriptPath, args, {
     emit,
     stageName: stage.name,
     abortSignal,
-    hermesHome
+    agrippaHome
   });
   const durationMs = Date.now() - startedAt;
   if (result.killed) {
@@ -2865,7 +2865,7 @@ async function runBootstrap(opts) {
     installStamp,
     activeRoot,
     sourceRepoRoot,
-    hermesHome,
+    agrippaHome,
     logRoot,
     onEvent,
     abortSignal,
@@ -2881,7 +2881,7 @@ async function runBootstrap(opts) {
     }
     return { ok: false, cancelled: true };
   }
-  const runLog = openRunLog(logRoot || path4.join(hermesHome, "logs"));
+  const runLog = openRunLog(logRoot || path4.join(agrippaHome, "logs"));
   const emit = (ev) => {
     try {
       runLog.stream.write(JSON.stringify(ev) + "\n");
@@ -2909,13 +2909,13 @@ async function runBootstrap(opts) {
         line: `[bootstrap] existing checkout detected at ${activeRoot}; not pinning to packaged install stamp ${installStamp.commit.slice(0, 12)}`
       });
     }
-    const scriptInfo = await resolveInstallScript({ installStamp, sourceRepoRoot, hermesHome, emit });
+    const scriptInfo = await resolveInstallScript({ installStamp, sourceRepoRoot, agrippaHome, emit });
     const installerKind = scriptInfo.kind || "powershell";
     const manifest = await fetchManifest({
       scriptPath: scriptInfo.path,
       installerKind,
       emit,
-      hermesHome,
+      agrippaHome,
       activeRoot,
       installStamp,
       pinCommit
@@ -2935,7 +2935,7 @@ async function runBootstrap(opts) {
         installerKind,
         stage,
         emit,
-        hermesHome,
+        agrippaHome,
         activeRoot,
         abortSignal,
         installStamp,
@@ -3116,8 +3116,8 @@ async function teardownSshState(state, { cleanupRemote }) {
 }
 
 // electron/connection-config.ts
-var AT_COOKIE_VARIANTS = ["__Host-hermes_session_at", "__Secure-hermes_session_at", "hermes_session_at"];
-var RT_COOKIE_VARIANTS = ["__Host-hermes_session_rt", "__Secure-hermes_session_rt", "hermes_session_rt"];
+var AT_COOKIE_VARIANTS = ["__Host-agrippa_session_at", "__Secure-agrippa_session_at", "agrippa_session_at"];
+var RT_COOKIE_VARIANTS = ["__Host-agrippa_session_rt", "__Secure-agrippa_session_rt", "agrippa_session_rt"];
 var PRIVY_SESSION_COOKIE_VARIANTS = [
   "__Host-privy-token",
   "__Secure-privy-token",
@@ -3126,7 +3126,7 @@ var PRIVY_SESSION_COOKIE_VARIANTS = [
   "privy-refresh-token"
 ];
 var PRIVY_ACCESS_COOKIE_VARIANTS = ["__Host-privy-token", "__Secure-privy-token", "privy-token"];
-var RESERVED_REMOTE_PROFILES = /* @__PURE__ */ new Set(["hermes", "test", "tmp", "root", "sudo"]);
+var RESERVED_REMOTE_PROFILES = /* @__PURE__ */ new Set(["agrippa", "test", "tmp", "root", "sudo"]);
 function normalizeRemoteBaseUrl(rawUrl) {
   let value = String(rawUrl || "").trim();
   if (!value) {
@@ -3269,7 +3269,7 @@ var FORBIDDEN_REMOTE_HEADER_NAMES = /* @__PURE__ */ new Set([
   "trailer",
   "transfer-encoding",
   "upgrade",
-  "x-hermes-session-token"
+  "x-agrippa-session-token"
 ]);
 function normalizeRemoteHeaders(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -3364,9 +3364,9 @@ function normalizeSshConfig(entry) {
   if (keyPath) {
     out.keyPath = keyPath;
   }
-  const remoteHermesPath = String(entry.remoteHermesPath || "").trim();
-  if (remoteHermesPath) {
-    out.remoteHermesPath = remoteHermesPath;
+  const remoteAgrippaPath = String(entry.remoteAgrippaPath || "").trim();
+  if (remoteAgrippaPath) {
+    out.remoteAgrippaPath = remoteAgrippaPath;
   }
   const remoteProfile = String(entry.remoteProfile || "").trim();
   if (/^[a-z0-9][a-z0-9_-]{0,63}$/.test(remoteProfile) && !RESERVED_REMOTE_PROFILES.has(remoteProfile)) {
@@ -3541,7 +3541,7 @@ function translateSelfProfileQuery(path30, profile, backendProfile) {
   }
   let parsed;
   try {
-    parsed = new URL(rawPath, "http://hermes.local");
+    parsed = new URL(rawPath, "http://agrippa.local");
   } catch {
     return path30;
   }
@@ -3570,7 +3570,7 @@ function pathWithProfileScope(path30, profile) {
   }
   let parsed;
   try {
-    parsed = new URL(rawPath, "http://hermes.local");
+    parsed = new URL(rawPath, "http://agrippa.local");
   } catch {
     return path30;
   }
@@ -3700,7 +3700,7 @@ function routeIdentity(route) {
       keyPath: ssh.keyPath || "",
       kind: "ssh",
       port: ssh.port || 22,
-      remoteHermesPath: ssh.remoteHermesPath || "",
+      remoteAgrippaPath: ssh.remoteAgrippaPath || "",
       remoteProfile: ssh.remoteProfile || "",
       user: (ssh.user || "").trim().toLowerCase()
     });
@@ -3888,7 +3888,7 @@ async function reuseMatchingPrimarySshBackend({
   const descriptor = await ensurePrimary();
   const activeSsh = descriptor.mode === "remote" && descriptor.remoteKind === "ssh" ? descriptor.ssh : null;
   const rootProfile = (value) => String(value || "").trim() || "default";
-  if (!sourceFingerprint || !activeSsh || sourceFingerprint !== String(activeSsh.effectiveConfigFingerprint || "").trim() || String(source.remoteHermesPath || "").trim() !== String(activeSsh.remoteHermesPath || "").trim() || rootProfile(source.remoteProfile) !== rootProfile(activeSsh.remoteProfile)) {
+  if (!sourceFingerprint || !activeSsh || sourceFingerprint !== String(activeSsh.effectiveConfigFingerprint || "").trim() || String(source.remoteAgrippaPath || "").trim() !== String(activeSsh.remoteAgrippaPath || "").trim() || rootProfile(source.remoteProfile) !== rootProfile(activeSsh.remoteProfile)) {
     return null;
   }
   return descriptor;
@@ -4070,7 +4070,7 @@ function normalizeConnectionInput(input, registry) {
       user: input.user,
       port: input.port,
       keyPath: input.keyPath,
-      remoteHermesPath: input.remoteHermesPath,
+      remoteAgrippaPath: input.remoteAgrippaPath,
       remoteProfile: input.remoteProfile
     });
     if (!ssh) {
@@ -4128,7 +4128,7 @@ function mergeConnectionInput(input, existing) {
   inherit("org");
   inherit("host");
   inherit("keyPath");
-  inherit("remoteHermesPath");
+  inherit("remoteAgrippaPath");
   inherit("remoteProfile");
   inherit("headers");
   if (input.host === void 0 || !String(input.host).trim()) {
@@ -4149,7 +4149,7 @@ function connectionDialFieldsChanged(before, after) {
     "user",
     "port",
     "keyPath",
-    "remoteHermesPath",
+    "remoteAgrippaPath",
     "remoteProfile"
   ];
   for (const field of fields) {
@@ -4290,7 +4290,7 @@ function migrateV1ToRegistry(v1) {
       return existing;
     }
     const label = uniqueLabel(
-      hostLabelFromBaseUrl(url) || (kind === "cloud" ? "Hermes Cloud" : "Remote gateway"),
+      hostLabelFromBaseUrl(url) || (kind === "cloud" ? "Agrippa Cloud" : "Remote gateway"),
       connections.map((c3) => c3.label)
     );
     const entry = {
@@ -4428,7 +4428,7 @@ function reconcileAppliedGlobalConnection(registry, config) {
   });
   const kind = mode === "cloud" ? "cloud" : "remote";
   const label = existing?.label || uniqueLabel(
-    hostLabelFromBaseUrl(url) || (kind === "cloud" ? "Hermes Cloud" : "Remote gateway"),
+    hostLabelFromBaseUrl(url) || (kind === "cloud" ? "Agrippa Cloud" : "Remote gateway"),
     registry.connections.map((connection) => connection.label)
   );
   const entry = normalizeConnectionInput(
@@ -4553,12 +4553,12 @@ var DEFAULT_TOKEN_FETCH_TIMEOUT_MS = 3e3;
 async function fetchPublicText(url, options = {}) {
   const { protocol: protocol2 } = new URL(url);
   if (protocol2 !== "http:" && protocol2 !== "https:") {
-    throw new Error(`Unsupported Hermes backend URL protocol: ${protocol2}`);
+    throw new Error(`Unsupported Agrippa backend URL protocol: ${protocol2}`);
   }
   const timeoutMs = options.timeoutMs ?? DEFAULT_TOKEN_FETCH_TIMEOUT_MS;
   const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) }).catch((error) => {
     if (error.name === "TimeoutError") {
-      throw new Error(`Timed out connecting to Hermes backend after ${timeoutMs}ms`);
+      throw new Error(`Timed out connecting to Agrippa backend after ${timeoutMs}ms`);
     }
     throw error;
   });
@@ -4569,7 +4569,7 @@ async function fetchPublicText(url, options = {}) {
   return text;
 }
 function extractInjectedDashboardToken(html) {
-  const match = /window\.__HERMES_SESSION_TOKEN__\s*=\s*("(?:\\.|[^"\\])*")/.exec(String(html || ""));
+  const match = /window\.__AGRIPPA_SESSION_TOKEN__\s*=\s*("(?:\\.|[^"\\])*")/.exec(String(html || ""));
   if (!match) {
     return null;
   }
@@ -4596,7 +4596,7 @@ async function resolveServedDashboardToken(baseUrl, fallbackToken, options = {})
 function isForeignBackendToken({ servedToken, spawnToken, childAlive }) {
   return Boolean(servedToken) && servedToken !== spawnToken && !childAlive;
 }
-async function adoptServedDashboardToken(baseUrl, spawnToken, { childAlive, label = "Hermes backend", ...options }) {
+async function adoptServedDashboardToken(baseUrl, spawnToken, { childAlive, label = "Agrippa backend", ...options }) {
   const servedToken = await resolveServedDashboardToken(baseUrl, spawnToken, options).catch((error) => {
     options.rememberLog?.(`[boot] could not read served dashboard token (${label}): ${error.message}`);
     return spawnToken;
@@ -4711,7 +4711,7 @@ function sshOwnershipId(installationId, scope) {
 
 // electron/desktop-log-line.ts
 function formatDesktopLogLine(text, stamp = (/* @__PURE__ */ new Date()).toISOString()) {
-  return `[${stamp}] [hermes] ${text}`;
+  return `[${stamp}] [agrippa] ${text}`;
 }
 
 // electron/desktop-remote-route.ts
@@ -4762,7 +4762,7 @@ function resolveDesktopRemoteRoute({
     const envToken = String(env2.token || "").trim();
     if (!envToken) {
       throw new Error(
-        "HERMES_DESKTOP_REMOTE_URL is set but HERMES_DESKTOP_REMOTE_TOKEN is not. Both must be provided to connect to a remote Hermes backend."
+        "AGRIPPA_DESKTOP_REMOTE_URL is set but AGRIPPA_DESKTOP_REMOTE_TOKEN is not. Both must be provided to connect to a remote Agrippa backend."
       );
     }
     return { authMode: "token", kind: "remote", source: "env", token: envToken, url: envUrl };
@@ -4839,7 +4839,7 @@ function uninstallArgsForMode(mode) {
   if (!UNINSTALL_MODES.includes(mode)) {
     throw new Error(`Unknown uninstall mode: ${mode}`);
   }
-  return ["-m", "hermes_cli.uninstall", "--mode", mode];
+  return ["-m", "agrippa_cli.uninstall", "--mode", mode];
 }
 function modeRemovesAgent(mode) {
   return mode === "lite" || mode === "full";
@@ -4864,7 +4864,7 @@ function resolveRemovableAppPath(execPath, platform, env2 = {}) {
   }
   if (platform === "win32") {
     const dir2 = p2.dirname(exe);
-    if (/[\\/]Hermes$/i.test(dir2) || /[\\/]hermes-desktop$/i.test(dir2)) {
+    if (/[\\/]Agrippa$/i.test(dir2) || /[\\/]agrippa-desktop$/i.test(dir2)) {
       return dir2;
     }
     return null;
@@ -4881,7 +4881,7 @@ function resolveRemovableAppPath(execPath, platform, env2 = {}) {
 function shouldRemoveAppBundle(isPackaged, appPath) {
   return Boolean(isPackaged) && Boolean(appPath);
 }
-function buildPosixCleanupScript({ desktopPid, pythonExe, pythonPath, agentRoot, uninstallArgs, appPath, hermesHome }) {
+function buildPosixCleanupScript({ desktopPid, pythonExe, pythonPath, agentRoot, uninstallArgs, appPath, agrippaHome }) {
   const q2 = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
   const lines = [
     "#!/bin/bash",
@@ -4895,7 +4895,7 @@ function buildPosixCleanupScript({ desktopPid, pythonExe, pythonPath, agentRoot,
     "    sleep 0.5",
     "  done",
     "fi",
-    `export HERMES_HOME=${q2(hermesHome)}`
+    `export AGRIPPA_HOME=${q2(agrippaHome)}`
   ];
   if (pythonPath) {
     lines.push(`export PYTHONPATH=${q2(pythonPath)}\${PYTHONPATH:+:$PYTHONPATH}`);
@@ -4915,14 +4915,14 @@ function buildWindowsCleanupScript({
   agentRoot,
   uninstallArgs,
   appPath,
-  hermesHome
+  agrippaHome
 }) {
   const pid = Number(desktopPid) || 0;
   const q2 = (s) => `"${String(s).replace(/"/g, "")}"`;
   const lines = [
     "@echo off",
     "setlocal enableextensions",
-    `set "HERMES_HOME=${String(hermesHome).replace(/"/g, "")}"`,
+    `set "AGRIPPA_HOME=${String(agrippaHome).replace(/"/g, "")}"`,
     `set "PID=${pid}"`
   ];
   if (pythonPath) {
@@ -4976,7 +4976,7 @@ function resolveDevCdpPort({ env: env2, isPackaged, devServer }) {
   if (!devServer) {
     return { port: null, reason: "no-dev-server" };
   }
-  const requested = (env2.HERMES_DESKTOP_CDP_PORT ?? "").trim();
+  const requested = (env2.AGRIPPA_DESKTOP_CDP_PORT ?? "").trim();
   if (!requested) {
     return { port: DEFAULT_PORT, reason: null };
   }
@@ -4994,9 +4994,9 @@ function describeDevCdpDecision(decision) {
     case null:
       return null;
     case "invalid-port":
-      return `HERMES_DESKTOP_CDP_PORT is not a valid port (expected an integer ${MIN_PORT}-${MAX_PORT}, or "off"); renderer debugging is disabled.`;
+      return `AGRIPPA_DESKTOP_CDP_PORT is not a valid port (expected an integer ${MIN_PORT}-${MAX_PORT}, or "off"); renderer debugging is disabled.`;
     case "opted-out":
-      return "renderer debugging disabled by HERMES_DESKTOP_CDP_PORT.";
+      return "renderer debugging disabled by AGRIPPA_DESKTOP_CDP_PORT.";
     // Packaged and dist-run builds are closed by design — the common case, not
     // worth a line of startup noise.
     case "packaged":
@@ -5007,7 +5007,7 @@ function describeDevCdpDecision(decision) {
 
 // electron/embed-referer.ts
 import { session } from "electron";
-var EMBED_SESSION_PARTITION = "persist:hermes-embed";
+var EMBED_SESSION_PARTITION = "persist:agrippa-embed";
 var EMBED_REFERER = "https://www.youtube.com/";
 var YOUTUBE_REFERER_HOST_RE = /(^|\.)(youtube\.com|youtube-nocookie\.com|googlevideo\.com|ytimg\.com|youtubei\.googleapis\.com)$/i;
 function installEmbedRefererForSession(embedSession) {
@@ -5068,7 +5068,7 @@ function posixQuote(value) {
 function windowsQuote(value) {
   return `"${String(value ?? "").replaceAll('"', '""')}"`;
 }
-function terminalScriptEnv(backendEnv = {}, hermesHome) {
+function terminalScriptEnv(backendEnv = {}, agrippaHome) {
   const out = {};
   for (const [key, value] of Object.entries(backendEnv)) {
     if (key.toUpperCase() === "PATH" || value === void 0 || value === "") {
@@ -5076,8 +5076,8 @@ function terminalScriptEnv(backendEnv = {}, hermesHome) {
     }
     out[key] = value;
   }
-  if (hermesHome) {
-    out.HERMES_HOME = hermesHome;
+  if (agrippaHome) {
+    out.AGRIPPA_HOME = agrippaHome;
   }
   return out;
 }
@@ -5330,7 +5330,7 @@ function findGitBash(opts) {
   if (!isWindows) {
     return findOnPath2 ? findOnPath2("bash") : null;
   }
-  const gitBashPath = env2.HERMES_GIT_BASH_PATH;
+  const gitBashPath = env2.AGRIPPA_GIT_BASH_PATH;
   if (gitBashPath && fileExists2(gitBashPath)) {
     return gitBashPath;
   }
@@ -5338,8 +5338,8 @@ function findGitBash(opts) {
   const candidates = [];
   const joinWin = path7.win32.join;
   if (localAppData) {
-    candidates.push(joinWin(localAppData, "hermes", "git", "bin", "bash.exe"));
-    candidates.push(joinWin(localAppData, "hermes", "git", "usr", "bin", "bash.exe"));
+    candidates.push(joinWin(localAppData, "agrippa", "git", "bin", "bash.exe"));
+    candidates.push(joinWin(localAppData, "agrippa", "git", "usr", "bin", "bash.exe"));
   }
   candidates.push(joinWin(env2["ProgramFiles"] || "C:\\Program Files", "Git", "bin", "bash.exe"));
   candidates.push(joinWin(env2["ProgramFiles(x86)"] || "C:\\Program Files (x86)", "Git", "bin", "bash.exe"));
@@ -5407,7 +5407,7 @@ function installFoundInPageForwarder(webContents) {
     if (webContents.isDestroyed()) {
       return;
     }
-    webContents.send("hermes:found-in-page", formatFoundInPage(result));
+    webContents.send("agrippa:found-in-page", formatFoundInPage(result));
   };
   webContents.on("found-in-page", handler);
   return () => {
@@ -5434,7 +5434,7 @@ function installFindShortcut(window2, isMac = IS_MAC) {
     if (typeof event.preventDefault === "function") {
       event.preventDefault();
     }
-    webContents.send("hermes:open-find-bar");
+    webContents.send("agrippa:open-find-bar");
   };
   webContents.on("before-input-event", handler);
   return () => {
@@ -5731,7 +5731,7 @@ function runGit(gitBin, args, cwd) {
   });
 }
 async function cloneToTemp(gitBin, gitUrl) {
-  const tmpRoot = await fsp2.mkdtemp(path8.join(os.tmpdir(), "hermes-plugin-"));
+  const tmpRoot = await fsp2.mkdtemp(path8.join(os.tmpdir(), "agrippa-plugin-"));
   try {
     const { code, stderr } = await runGit(gitBin, ["clone", "--depth", "1", gitUrl, tmpRoot]);
     if (code !== 0) {
@@ -5934,7 +5934,7 @@ function encryptDesktopSecret(value, safeStorageApi, options = {}) {
       return { encoding: "plain", value: raw };
     }
     throw new Error(
-      "Secure token storage is unavailable (no OS keyring service was found), so Hermes Desktop cannot save remote gateway tokens. Either enable an OS keyring (e.g. GNOME Keyring or KWallet providing org.freedesktop.secrets) and try again, confirm the plain-text storage option when prompted in Settings \u2192 Gateway, or set HERMES_DESKTOP_REMOTE_URL and HERMES_DESKTOP_REMOTE_TOKEN in your environment."
+      "Secure token storage is unavailable (no OS keyring service was found), so Agrippa Desktop cannot save remote gateway tokens. Either enable an OS keyring (e.g. GNOME Keyring or KWallet providing org.freedesktop.secrets) and try again, confirm the plain-text storage option when prompted in Settings \u2192 Gateway, or set AGRIPPA_DESKTOP_REMOTE_URL and AGRIPPA_DESKTOP_REMOTE_TOKEN in your environment."
     );
   }
   try {
@@ -5945,7 +5945,7 @@ function encryptDesktopSecret(value, safeStorageApi, options = {}) {
   } catch (error) {
     const detail = error instanceof Error && error.message ? ` (${error.message})` : "";
     throw new Error(
-      `Failed to encrypt the remote gateway token for secure storage${detail}. Set HERMES_DESKTOP_REMOTE_URL and HERMES_DESKTOP_REMOTE_TOKEN in your environment as a fallback.`
+      `Failed to encrypt the remote gateway token for secure storage${detail}. Set AGRIPPA_DESKTOP_REMOTE_URL and AGRIPPA_DESKTOP_REMOTE_TOKEN in your environment as a fallback.`
     );
   }
 }
@@ -6370,16 +6370,16 @@ async function gitRootForIpc(startPath, options = {}) {
 
 // electron/fs-ipc.ts
 function registerFsIpc({
-  hermesHome,
+  agrippaHome,
   readActiveDesktopProfile: readActiveDesktopProfile2,
   expandUserPath: expandUserPath2,
   resolveRequestedPathForIpc: resolveRequestedPathForIpc2,
   directoryExists: directoryExists2,
   resolveGitBinary: resolveGitBinary2
 }) {
-  ipcMain.handle("hermes:fs:readDir", async (_event, dirPath) => readDirForIpc(dirPath));
-  ipcMain.handle("hermes:fs:gitRoot", async (_event, startPath) => gitRootForIpc(startPath));
-  ipcMain.handle("hermes:fs:reveal", async (_event, targetPath) => {
+  ipcMain.handle("agrippa:fs:readDir", async (_event, dirPath) => readDirForIpc(dirPath));
+  ipcMain.handle("agrippa:fs:gitRoot", async (_event, startPath) => gitRootForIpc(startPath));
+  ipcMain.handle("agrippa:fs:reveal", async (_event, targetPath) => {
     const target2 = String(targetPath || "").trim();
     if (!target2) {
       return false;
@@ -6391,7 +6391,7 @@ function registerFsIpc({
       return false;
     }
   });
-  ipcMain.handle("hermes:fs:openDir", async (_event, dirPath) => {
+  ipcMain.handle("agrippa:fs:openDir", async (_event, dirPath) => {
     const dir = String(dirPath || "").trim();
     if (!dir) {
       return { ok: false, error: "no path" };
@@ -6406,7 +6406,7 @@ function registerFsIpc({
   });
   async function localPluginsRoot(dirName) {
     const profile = readActiveDesktopProfile2();
-    const base = profile && profile !== "default" ? path12.join(hermesHome, "profiles", profile) : hermesHome;
+    const base = profile && profile !== "default" ? path12.join(agrippaHome, "profiles", profile) : agrippaHome;
     const dir = path12.join(base, dirName);
     try {
       await fs13.promises.mkdir(dir, { recursive: true });
@@ -6414,17 +6414,17 @@ function registerFsIpc({
     }
     return dir;
   }
-  ipcMain.handle("hermes:fs:desktopPluginsRoot", async () => localPluginsRoot("desktop-plugins"));
-  ipcMain.handle("hermes:fs:logsRoot", async () => localPluginsRoot("logs"));
-  ipcMain.handle("hermes:fs:agentPluginsRoot", async () => localPluginsRoot("plugins"));
-  ipcMain.handle("hermes:plugin:probe", async (_event, payload) => {
+  ipcMain.handle("agrippa:fs:desktopPluginsRoot", async () => localPluginsRoot("desktop-plugins"));
+  ipcMain.handle("agrippa:fs:logsRoot", async () => localPluginsRoot("logs"));
+  ipcMain.handle("agrippa:fs:agentPluginsRoot", async () => localPluginsRoot("plugins"));
+  ipcMain.handle("agrippa:plugin:probe", async (_event, payload) => {
     const identifier = String(payload?.identifier || payload?.repo || "").trim();
     if (!identifier) {
       return { ok: false, error: "identifier is required", agent: false, desktop: false, warnings: [] };
     }
     return probePluginRepo(resolveGitBinary2(), identifier);
   });
-  ipcMain.handle("hermes:plugin:installDesktop", async (_event, payload) => {
+  ipcMain.handle("agrippa:plugin:installDesktop", async (_event, payload) => {
     const identifier = String(payload?.identifier || payload?.repo || "").trim();
     if (!identifier) {
       return { ok: false, error: "identifier is required" };
@@ -6432,7 +6432,7 @@ function registerFsIpc({
     const desktopPluginsRoot = await localPluginsRoot("desktop-plugins");
     return installDesktopPluginFromGit(resolveGitBinary2(), identifier, desktopPluginsRoot, Boolean(payload?.force));
   });
-  ipcMain.handle("hermes:fs:rename", async (_event, targetPath, newName) => {
+  ipcMain.handle("agrippa:fs:rename", async (_event, targetPath, newName) => {
     const src = String(targetPath || "").trim();
     const name = String(newName || "").trim();
     if (!src || !name || name === "." || name === ".." || name.includes("/") || name.includes("\\")) {
@@ -6448,7 +6448,7 @@ function registerFsIpc({
     await fs13.promises.rename(src, dst);
     return { path: dst };
   });
-  ipcMain.handle("hermes:fs:writeText", async (_event, filePath, content) => {
+  ipcMain.handle("agrippa:fs:writeText", async (_event, filePath, content) => {
     const raw = String(filePath || "").trim();
     if (!raw) {
       throw new Error("Invalid path");
@@ -6464,7 +6464,7 @@ function registerFsIpc({
     await fs13.promises.writeFile(resolved, text, "utf8");
     return { path: resolved };
   });
-  ipcMain.handle("hermes:fs:trash", async (_event, targetPath) => {
+  ipcMain.handle("agrippa:fs:trash", async (_event, targetPath) => {
     const target2 = String(targetPath || "").trim();
     if (!target2) {
       throw new Error("Invalid delete");
@@ -6510,7 +6510,7 @@ async function resolveGatewayFileBackend(payload, deps) {
   return { connection, connectionId, profile };
 }
 function downloadTempPath(destPath) {
-  return path13.join(path13.dirname(destPath), `.hermes-download-${crypto2.randomBytes(4).toString("hex")}.part`);
+  return path13.join(path13.dirname(destPath), `.agrippa-download-${crypto2.randomBytes(4).toString("hex")}.part`);
 }
 function pumpStreamToFile(res, destPath, deps) {
   return new Promise((resolve, reject) => {
@@ -6655,13 +6655,13 @@ function isNotFoundError(error) {
 import { execFileSync as execFileSync4 } from "node:child_process";
 import fs15 from "node:fs";
 var GATEWAY_STOP_TIMEOUT_MS = 2e4;
-function stopGatewayBeforeUpdate(hermesCliPath, hermesHome, deps = {}) {
-  return runGatewayLifecycleCommand(hermesCliPath, ["gateway", "stop", "--all"], deps);
+function stopGatewayBeforeUpdate(agrippaCliPath, agrippaHome, deps = {}) {
+  return runGatewayLifecycleCommand(agrippaCliPath, ["gateway", "stop", "--all"], deps);
 }
-function startGatewaysAfterUpdateAbort(hermesCliPath, deps = {}) {
-  return runGatewayLifecycleCommand(hermesCliPath, ["gateway", "start", "--all"], deps);
+function startGatewaysAfterUpdateAbort(agrippaCliPath, deps = {}) {
+  return runGatewayLifecycleCommand(agrippaCliPath, ["gateway", "start", "--all"], deps);
 }
-function runGatewayLifecycleCommand(hermesCliPath, args, deps) {
+function runGatewayLifecycleCommand(agrippaCliPath, args, deps) {
   const isWindows = deps.isWindows ?? process.platform === "win32";
   if (!isWindows) {
     return false;
@@ -6669,13 +6669,13 @@ function runGatewayLifecycleCommand(hermesCliPath, args, deps) {
   const existsSync = deps.existsSync ?? fs15.existsSync;
   const exec = deps.execFileSync ?? execFileSync4;
   if (deps.spy) {
-    deps.spy(hermesCliPath, args);
+    deps.spy(agrippaCliPath, args);
   }
-  if (!existsSync(hermesCliPath)) {
+  if (!existsSync(agrippaCliPath)) {
     return false;
   }
   try {
-    exec(hermesCliPath, args, {
+    exec(agrippaCliPath, args, {
       timeout: GATEWAY_STOP_TIMEOUT_MS,
       windowsHide: true,
       stdio: "ignore",
@@ -12634,9 +12634,9 @@ async function ensureGitRepo(gitBin, dir) {
       gitBin,
       [
         "-c",
-        "user.email=hermes@localhost",
+        "user.email=agrippa@localhost",
         "-c",
-        "user.name=Hermes",
+        "user.name=Agrippa",
         "commit",
         "--allow-empty",
         "-m",
@@ -12692,7 +12692,7 @@ async function addWorktree(repoPath, options, gitBin) {
     return addExistingBranchWorktree(gitBin, root, opts.existingBranch);
   }
   const slug = slugify(opts.name || `work-${Date.now().toString(36)}`);
-  const branch = sanitizeBranch(opts.branch) || `hermes/${slug}`;
+  const branch = sanitizeBranch(opts.branch) || `agrippa/${slug}`;
   const dir = uniqueDir(path16.join(root, ".worktrees", slug));
   const args = ["worktree", "add", "-b", branch, dir];
   if (opts.base) {
@@ -12838,76 +12838,76 @@ async function listBaseBranches(repoPath, gitBin) {
 
 // electron/git-ipc.ts
 function registerGitIpc({ resolveGitBinary: resolveGitBinary2, resolveGhBinary: resolveGhBinary2 }) {
-  ipcMain2.handle("hermes:git:worktreeList", async (_event, repoPath) => listWorktrees(repoPath, resolveGitBinary2()));
+  ipcMain2.handle("agrippa:git:worktreeList", async (_event, repoPath) => listWorktrees(repoPath, resolveGitBinary2()));
   ipcMain2.handle(
-    "hermes:git:worktreeAdd",
+    "agrippa:git:worktreeAdd",
     async (_event, repoPath, options) => addWorktree(repoPath, options || {}, resolveGitBinary2())
   );
   ipcMain2.handle(
-    "hermes:git:worktreeRemove",
+    "agrippa:git:worktreeRemove",
     async (_event, repoPath, worktreePath, options) => removeWorktree(repoPath, worktreePath, options || {}, resolveGitBinary2())
   );
   ipcMain2.handle(
-    "hermes:git:branchSwitch",
+    "agrippa:git:branchSwitch",
     async (_event, repoPath, branch) => switchBranch(repoPath, branch, resolveGitBinary2())
   );
-  ipcMain2.handle("hermes:git:branchList", async (_event, repoPath) => listBranches(repoPath, resolveGitBinary2()));
+  ipcMain2.handle("agrippa:git:branchList", async (_event, repoPath) => listBranches(repoPath, resolveGitBinary2()));
   ipcMain2.handle(
-    "hermes:git:baseBranchList",
+    "agrippa:git:baseBranchList",
     async (_event, repoPath) => listBaseBranches(repoPath, resolveGitBinary2())
   );
-  ipcMain2.handle("hermes:git:repoStatus", async (_event, repoPath) => repoStatus(repoPath, resolveGitBinary2()));
+  ipcMain2.handle("agrippa:git:repoStatus", async (_event, repoPath) => repoStatus(repoPath, resolveGitBinary2()));
   ipcMain2.handle(
-    "hermes:git:review:list",
+    "agrippa:git:review:list",
     async (_event, repoPath, scope, baseRef) => reviewList(repoPath, scope, baseRef, resolveGitBinary2())
   );
   ipcMain2.handle(
-    "hermes:git:review:diff",
+    "agrippa:git:review:diff",
     async (_event, repoPath, filePath, scope, baseRef, staged) => reviewDiff(repoPath, filePath, scope, baseRef, staged, resolveGitBinary2())
   );
   ipcMain2.handle(
-    "hermes:git:fileDiff",
+    "agrippa:git:fileDiff",
     async (_event, repoPath, filePath) => fileDiffVsHead(repoPath, filePath, resolveGitBinary2())
   );
   ipcMain2.handle(
-    "hermes:git:review:stage",
+    "agrippa:git:review:stage",
     async (_event, repoPath, filePath) => reviewStage(repoPath, filePath ?? null, resolveGitBinary2())
   );
   ipcMain2.handle(
-    "hermes:git:review:unstage",
+    "agrippa:git:review:unstage",
     async (_event, repoPath, filePath) => reviewUnstage(repoPath, filePath ?? null, resolveGitBinary2())
   );
   ipcMain2.handle(
-    "hermes:git:review:revert",
+    "agrippa:git:review:revert",
     async (_event, repoPath, filePath) => reviewRevert(repoPath, filePath ?? null, resolveGitBinary2())
   );
   ipcMain2.handle(
-    "hermes:git:review:revParse",
+    "agrippa:git:review:revParse",
     async (_event, repoPath, ref) => reviewRevParse(repoPath, ref, resolveGitBinary2())
   );
   ipcMain2.handle(
-    "hermes:git:review:commit",
+    "agrippa:git:review:commit",
     async (_event, repoPath, message, push) => reviewCommit(repoPath, message, Boolean(push), resolveGitBinary2())
   );
   ipcMain2.handle(
-    "hermes:git:review:commitContext",
+    "agrippa:git:review:commitContext",
     async (_event, repoPath) => reviewCommitContext(repoPath, resolveGitBinary2())
   );
-  ipcMain2.handle("hermes:git:review:push", async (_event, repoPath) => reviewPush(repoPath, resolveGitBinary2()));
-  ipcMain2.handle("hermes:git:review:shipInfo", async (_event, repoPath) => reviewShipInfo(repoPath, resolveGhBinary2()));
+  ipcMain2.handle("agrippa:git:review:push", async (_event, repoPath) => reviewPush(repoPath, resolveGitBinary2()));
+  ipcMain2.handle("agrippa:git:review:shipInfo", async (_event, repoPath) => reviewShipInfo(repoPath, resolveGhBinary2()));
   ipcMain2.handle(
-    "hermes:git:review:prList",
+    "agrippa:git:review:prList",
     async (_event, repoPath, branches, numbers) => reviewPrList(repoPath, resolveGhBinary2(), branches, numbers)
   );
   ipcMain2.handle(
-    "hermes:git:review:fetchPrComment",
+    "agrippa:git:review:fetchPrComment",
     async (_event, repoPath, url) => reviewFetchPrComment(repoPath, resolveGhBinary2(), url)
   );
   ipcMain2.handle(
-    "hermes:git:review:createPr",
+    "agrippa:git:review:createPr",
     async (_event, repoPath) => reviewCreatePr(repoPath, resolveGitBinary2(), resolveGhBinary2())
   );
-  ipcMain2.handle("hermes:git:scanRepos", async (_event, roots, options) => {
+  ipcMain2.handle("agrippa:git:scanRepos", async (_event, roots, options) => {
     try {
       return await scanGitRepos(roots || [], options || {});
     } catch {
@@ -12973,11 +12973,11 @@ async function clearStaleGitLocks(repoRoot, {
 import fs20 from "fs";
 import path18 from "path";
 var HANDOFF_RESULT_MAX_AGE_MS = 30 * 60 * 1e3;
-function handoffResultPath(hermesHome) {
-  return path18.join(hermesHome, ".hermes-update-result.json");
+function handoffResultPath(agrippaHome) {
+  return path18.join(agrippaHome, ".agrippa-update-result.json");
 }
-function readAndConsumeHandoffResult(hermesHome, { now = Date.now, maxAgeMs = HANDOFF_RESULT_MAX_AGE_MS } = {}) {
-  const file = handoffResultPath(hermesHome);
+function readAndConsumeHandoffResult(agrippaHome, { now = Date.now, maxAgeMs = HANDOFF_RESULT_MAX_AGE_MS } = {}) {
+  const file = handoffResultPath(agrippaHome);
   let raw;
   try {
     raw = fs20.readFileSync(file, "utf8");
@@ -13407,13 +13407,13 @@ function registerHudIpc({
   setHudSessionId
 }) {
   const hudDrag = createHudDragSession();
-  ipcMain3.on("hermes:hud:native-drag", (event) => {
+  ipcMain3.on("agrippa:hud:native-drag", (event) => {
     event.returnValue = hudWindowing().move === "native-drag";
   });
-  ipcMain3.on("hermes:hud:windowing", (event) => {
+  ipcMain3.on("agrippa:hud:windowing", (event) => {
     event.returnValue = hudWindowingView(hudWindowing());
   });
-  ipcMain3.on("hermes:hud:workspace-transfer", (event, transferring) => {
+  ipcMain3.on("agrippa:hud:workspace-transfer", (event, transferring) => {
     const hudWindow2 = getHudWindow();
     if (!hudWindow2 || hudWindow2.isDestroyed() || event.sender !== hudWindow2.webContents || !hudWindowing().workspaceTransfer) {
       return;
@@ -13444,19 +13444,19 @@ function registerHudIpc({
       hudWindow2.setVibrancy(frost.vibrancy);
     }
   };
-  ipcMain3.handle("hermes:hud:open", async (_event, request2) => {
+  ipcMain3.handle("agrippa:hud:open", async (_event, request2) => {
     openHudWindow2(
       typeof request2?.sessionId === "string" ? request2.sessionId : null,
       typeof request2?.profile === "string" ? request2.profile : null
     );
     return { ok: true };
   });
-  ipcMain3.handle("hermes:hud:frost", (_event, showing) => {
+  ipcMain3.handle("agrippa:hud:frost", (_event, showing) => {
     bandShowing = Boolean(showing);
     applyHudFrost();
     return { ok: true };
   });
-  ipcMain3.on("hermes:hud:ignore-mouse", (_event, ignore) => {
+  ipcMain3.on("agrippa:hud:ignore-mouse", (_event, ignore) => {
     const hudWindow2 = getHudWindow();
     if (!hudWindow2 || hudWindow2.isDestroyed()) {
       return;
@@ -13466,7 +13466,7 @@ function registerHudIpc({
     }
     hudWindow2.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
   });
-  ipcMain3.on("hermes:hud:begin-move", (event) => {
+  ipcMain3.on("agrippa:hud:begin-move", (event) => {
     const hudWindow2 = getHudWindow();
     if (!hudWindow2 || hudWindow2.isDestroyed() || event.sender !== hudWindow2.webContents || !hudWindowing().clientPlacement) {
       return;
@@ -13474,14 +13474,14 @@ function registerHudIpc({
     const [x2, y2] = hudWindow2.getPosition();
     hudDrag.begin(screen.getCursorScreenPoint(), { x: x2, y: y2 });
   });
-  ipcMain3.on("hermes:hud:end-move", (event) => {
+  ipcMain3.on("agrippa:hud:end-move", (event) => {
     const hudWindow2 = getHudWindow();
     if (hudWindow2 && !hudWindow2.isDestroyed() && event.sender !== hudWindow2.webContents) {
       return;
     }
     hudDrag.end();
   });
-  ipcMain3.on("hermes:hud:move-by", (event, delta) => {
+  ipcMain3.on("agrippa:hud:move-by", (event, delta) => {
     const hudWindow2 = getHudWindow();
     if (!hudWindow2 || hudWindow2.isDestroyed() || event.sender !== hudWindow2.webContents) {
       return;
@@ -13502,7 +13502,7 @@ function registerHudIpc({
       height: Math.round(height)
     });
   });
-  ipcMain3.on("hermes:hud:set-bounds", (event, bounds) => {
+  ipcMain3.on("agrippa:hud:set-bounds", (event, bounds) => {
     const hudWindow2 = getHudWindow();
     if (!hudWindow2 || hudWindow2.isDestroyed() || event.sender !== hudWindow2.webContents || !bounds) {
       return;
@@ -13528,20 +13528,20 @@ function registerHudIpc({
       }
     }
   });
-  ipcMain3.handle("hermes:hud:reset-layout", (event) => {
+  ipcMain3.handle("agrippa:hud:reset-layout", (event) => {
     const hudWindow2 = getHudWindow();
     if (!hudWindow2 || hudWindow2.isDestroyed() || event.sender !== hudWindow2.webContents) {
       return { ok: false };
     }
     return { ok: resetHudLayout() };
   });
-  ipcMain3.on("hermes:hud:session", (event, sessionId2) => {
+  ipcMain3.on("agrippa:hud:session", (event, sessionId2) => {
     const hudWindow2 = getHudWindow();
     if (hudWindow2 && !hudWindow2.isDestroyed() && event.sender === hudWindow2.webContents) {
       setHudSessionId(typeof sessionId2 === "string" && sessionId2 ? sessionId2 : null);
     }
   });
-  ipcMain3.handle("hermes:hud:close", async () => {
+  ipcMain3.handle("agrippa:hud:close", async () => {
     closeHudWindow2();
     return { ok: true };
   });
@@ -13968,8 +13968,8 @@ function validateKeyPath(keyPath) {
   }
 }
 var _REDACTIONS = [
-  [/(HERMES_DASHBOARD_SESSION_TOKEN=)(\S+)/g, "$1<redacted>"],
-  [/(X-Hermes-Session-Token["']?\s*[:=]\s*["']?)([^\s"'&]+)/gi, "$1<redacted>"],
+  [/(AGRIPPA_DASHBOARD_SESSION_TOKEN=)(\S+)/g, "$1<redacted>"],
+  [/(X-Agrippa-Session-Token["']?\s*[:=]\s*["']?)([^\s"'&]+)/gi, "$1<redacted>"],
   [/(Authorization["']?\s*:\s*Bearer\s+)(\S+)/gi, "$1<redacted>"],
   [/([?&](?:token|ticket)=)([^\s&"']+)/gi, "$1<redacted>"],
   // SSH target with a non-numeric segment where a port belongs
@@ -14001,9 +14001,9 @@ function controlSocketPath(user, host, port, baseDir, identity = {}) {
 }
 function defaultControlDir() {
   if (process.platform === "win32") {
-    return path19.join(os5.tmpdir(), "hermes-desktop-ssh");
+    return path19.join(os5.tmpdir(), "agrippa-desktop-ssh");
   }
-  return path19.join(os5.homedir(), ".hermes", "desktop-ssh");
+  return path19.join(os5.homedir(), ".agrippa", "desktop-ssh");
 }
 function baseSshOptions(controlPath, connectTimeoutMs) {
   const connectSecs = Math.max(1, Math.round((connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS2) / 1e3));
@@ -14701,8 +14701,8 @@ function assertBootstrapNotSuperseded(signal) {
 // electron/remote-lifecycle.ts
 var LOCKFILE_SCHEMA_VERSION = 2;
 var PROTOCOL_VERSION = 1;
-var READY_RE = /^HERMES_(?:BACKEND|DASHBOARD)_READY port=(\d+)/m;
-var REMOTE_LOCK_DIR = "~/.hermes/desktop-ssh";
+var READY_RE = /^AGRIPPA_(?:BACKEND|DASHBOARD)_READY port=(\d+)/m;
+var REMOTE_LOCK_DIR = "~/.agrippa/desktop-ssh";
 var SUPPORTED_REMOTE_OS = /* @__PURE__ */ new Set(["Linux", "Darwin"]);
 var DEFAULT_READY_TIMEOUT_MS = 45e3;
 var READY_POLL_INTERVAL_MS = 750;
@@ -14777,7 +14777,7 @@ function expandRemotePath(p2) {
   }
   return shq(p2);
 }
-async function locateHermes(ssh, remoteHermesPath) {
+async function locateAgrippa(ssh, remoteAgrippaPath) {
   const resolveLauncher = async (candidate) => {
     return candidate;
   };
@@ -14790,27 +14790,27 @@ async function locateHermes(ssh, remoteHermesPath) {
       return false;
     }
   };
-  if (remoteHermesPath) {
-    if (await isExecutable(remoteHermesPath)) {
-      return resolveLauncher(remoteHermesPath);
+  if (remoteAgrippaPath) {
+    if (await isExecutable(remoteAgrippaPath)) {
+      return resolveLauncher(remoteAgrippaPath);
     }
     const err2 = new Error(
-      `The Hermes path you set is not an executable on the remote host: "${remoteHermesPath}". Check the path (it must be the full path to the \`hermes\` binary on the remote, e.g. ~/hermes-agent/.venv/bin/hermes), or clear it to auto-detect.`
+      `The Agrippa path you set is not an executable on the remote host: "${remoteAgrippaPath}". Check the path (it must be the full path to the \`agrippa\` binary on the remote, e.g. ~/agrippa-runtime/.venv/bin/agrippa), or clear it to auto-detect.`
     );
-    err2.kind = "hermes-not-found";
+    err2.kind = "agrippa-not-found";
     throw err2;
   }
   const candidates = [];
   try {
-    const found = (await ssh.exec(`bash -lc ${shq("command -v hermes")}`)).trim();
+    const found = (await ssh.exec(`bash -lc ${shq("command -v agrippa")}`)).trim();
     if (found) {
       candidates.push(found.split("\n").pop().trim());
     }
   } catch {
   }
-  candidates.push("~/.local/bin/hermes");
-  candidates.push("/usr/local/bin/hermes");
-  candidates.push("~/.hermes/hermes-agent/venv/bin/hermes");
+  candidates.push("~/.local/bin/agrippa");
+  candidates.push("/usr/local/bin/agrippa");
+  candidates.push("~/.agrippa/agrippa-runtime/venv/bin/agrippa");
   for (const candidate of candidates) {
     if (!candidate) {
       continue;
@@ -14820,14 +14820,14 @@ async function locateHermes(ssh, remoteHermesPath) {
     }
   }
   const err = new Error(
-    "Hermes is not installed on the remote host (could not find a `hermes` executable). Install it on the remote with:  curl -fsSL https://hermes-agent.nousresearch.com/install.sh | sh  \u2014 or set the Hermes path explicitly in the SSH connection settings."
+    "Agrippa is not installed on the remote host (could not find a `agrippa` executable). Install it on the remote with:  curl -fsSL https://agrippa-runtime.nousresearch.com/install.sh | sh  \u2014 or set the Agrippa path explicitly in the SSH connection settings."
   );
-  err.kind = "hermes-not-found";
+  err.kind = "agrippa-not-found";
   throw err;
 }
-async function probeHermesVersion(ssh, hermesPath) {
+async function probeAgrippaVersion(ssh, agrippaPath) {
   try {
-    const out = (await ssh.exec(`${expandRemotePath(hermesPath)} --version 2>&1`)).trim();
+    const out = (await ssh.exec(`${expandRemotePath(agrippaPath)} --version 2>&1`)).trim();
     return (out.split("\n")[0] || "").trim();
   } catch {
     return "";
@@ -14839,19 +14839,19 @@ async function probeRemotePlatform(ssh) {
   const arch = (out[1] || "").trim();
   if (!SUPPORTED_REMOTE_OS.has(osName)) {
     const err = new Error(
-      `Unsupported remote platform "${osName || "unknown"}". Hermes Desktop SSH mode supports Linux, macOS, and Windows remote hosts.`
+      `Unsupported remote platform "${osName || "unknown"}". Agrippa Desktop SSH mode supports Linux, macOS, and Windows remote hosts.`
     );
     err.kind = "unsupported-platform";
     throw err;
   }
   return { os: osName, arch };
 }
-async function probeRemoteHermesHome(ssh) {
+async function probeRemoteAgrippaHome(ssh) {
   try {
-    const out = (await ssh.exec('echo "${HERMES_HOME:-$HOME/.hermes}"')).trim().split("\n").pop();
-    return out || "~/.hermes";
+    const out = (await ssh.exec('echo "${AGRIPPA_HOME:-$HOME/.agrippa}"')).trim().split("\n").pop();
+    return out || "~/.agrippa";
   } catch (cause) {
-    const error = new Error("Could not resolve the remote Hermes home.");
+    const error = new Error("Could not resolve the remote Agrippa home.");
     error.kind = "transient-transport-error";
     error.cause = cause;
     throw error;
@@ -14863,7 +14863,7 @@ from pathlib import Path
 
 home=Path(os.path.expanduser(sys.argv[1]))
 if home.parent.name=='profiles':home=home.parent.parent
-marker=home/'.hermes-update-in-progress'
+marker=home/'.agrippa-update-in-progress'
 try:
     with marker.open('rb') as stream:raw=stream.read(257)
 except FileNotFoundError:
@@ -14893,13 +14893,13 @@ except OSError as error:
 else:
     print('LIVE:'+str(owner))
 `;
-async function assertRemoteInstallUpdateClear(ssh, hermesHome) {
-  const home = assertSafeRemoteHome(hermesHome);
+async function assertRemoteInstallUpdateClear(ssh, agrippaHome) {
+  const home = assertSafeRemoteHome(agrippaHome);
   let observation = "";
   try {
     observation = String(await ssh.exec(`python3 -c ${shq(REMOTE_UPDATE_MARKER_PROBE)} ${expandRemotePath(home)}`)).trim().split(/\r?\n/).pop() || "";
   } catch (cause) {
-    const error2 = new Error("Could not prove that the remote Hermes install is clear for SSH startup.");
+    const error2 = new Error("Could not prove that the remote Agrippa install is clear for SSH startup.");
     error2.kind = "update-in-progress";
     error2.cause = cause;
     throw error2;
@@ -14909,19 +14909,19 @@ async function assertRemoteInstallUpdateClear(ssh, hermesHome) {
   }
   const live = /^LIVE:([1-9][0-9]*)$/.exec(observation);
   const error = new Error(
-    live ? `Remote Hermes update process ${live[1]} is still running; SSH startup is paused.` : "The remote Hermes update marker is unreadable or malformed; refusing SSH startup."
+    live ? `Remote Agrippa update process ${live[1]} is still running; SSH startup is paused.` : "The remote Agrippa update marker is unreadable or malformed; refusing SSH startup."
   );
   error.kind = "update-in-progress";
   throw error;
 }
-async function listRemoteHermesProfiles(ssh) {
-  const home = assertSafeRemoteHome(await probeRemoteHermesHome(ssh));
+async function listRemoteAgrippaProfiles(ssh) {
+  const home = assertSafeRemoteHome(await probeRemoteAgrippaHome(ssh));
   const dir = expandRemotePath(`${home}/profiles`);
   let listing = "";
   try {
     listing = await ssh.exec(`if [ -d ${dir} ]; then ls -1 ${dir}; fi`);
   } catch (cause) {
-    const error = new Error("Could not list remote Hermes profiles.");
+    const error = new Error("Could not list remote Agrippa profiles.");
     error.kind = "transient-transport-error";
     error.cause = cause;
     throw error;
@@ -14931,7 +14931,7 @@ async function listRemoteHermesProfiles(ssh) {
 function assertSafeRemoteHome(home) {
   const value = String(home || "").trim();
   if (!/^(\/|~\/)[A-Za-z0-9._/+-]+$/.test(value) || value.includes("..")) {
-    const error = new Error("Unsafe remote Hermes home.");
+    const error = new Error("Unsafe remote Agrippa home.");
     error.kind = "unsafe-path";
     throw error;
   }
@@ -14989,7 +14989,7 @@ async function readLockfile(ssh, ownershipId) {
   if (parsed.logPath !== spawnLogPath(ownershipId, parsed.spawnNonce)) {
     return lockfileSkew("log-path-mismatch");
   }
-  for (const field of ["profile", "hermesPath", "hermesHome", "logPath", "startedAt"]) {
+  for (const field of ["profile", "agrippaPath", "agrippaHome", "logPath", "startedAt"]) {
     if (typeof parsed[field] !== "string" || parsed[field].length > 1024) {
       return lockfileSkew(`malformed-field ${field}`);
     }
@@ -15055,18 +15055,18 @@ print(value)`;
     return "";
   }
 }
-async function pidIsOurDashboard(ssh, pid, spawnNonce, hermesPath = "", hermesHome = "", ownershipId = "", profile = "") {
-  if (!pid || !/^[0-9a-f]{16}$/.test(String(spawnNonce || "")) || !hermesPath) {
+async function pidIsOurDashboard(ssh, pid, spawnNonce, agrippaPath = "", agrippaHome = "", ownershipId = "", profile = "") {
+  if (!pid || !/^[0-9a-f]{16}$/.test(String(spawnNonce || "")) || !agrippaPath) {
     return false;
   }
   try {
     const script = `import os,shlex,subprocess,sys
 pid=${Number(pid)}
-expected=os.path.expanduser(${shq(hermesPath)})
-hermes_home=os.path.expanduser(${shq(hermesHome)}) if ${shq(hermesHome)} else ""
+expected=os.path.expanduser(${shq(agrippaPath)})
+agrippa_home=os.path.expanduser(${shq(agrippaHome)}) if ${shq(agrippaHome)} else ""
 expected_entries={expected}
-if hermes_home:
- expected_entries.add(os.path.join(hermes_home,"hermes-agent","venv","bin","hermes"))
+if agrippa_home:
+ expected_entries.add(os.path.join(agrippa_home,"agrippa-runtime","venv","bin","agrippa"))
 expected_token=os.path.expanduser(${shq(ownershipId ? spawnTokenPath(ownershipId, spawnNonce) : "")})
 expected_profile=${shq(profile)}
 nonce=${shq(spawnNonce)}
@@ -15118,8 +15118,8 @@ async function cleanupStale(ssh, ownershipId, lock, pidAlive = true) {
     ssh,
     lock.pid,
     lock.spawnNonce,
-    lock.hermesPath,
-    lock.hermesHome,
+    lock.agrippaPath,
+    lock.agrippaHome,
     ownershipId,
     lock.profile
   )) {
@@ -15163,7 +15163,7 @@ async function disconnect(ssh, ownershipId) {
 }
 function lockMatchesManagedUpdateScope(lock, expected) {
   return Boolean(
-    lock && expected && lock.ownershipId === expected.ownershipId && lock.pid === expected.pid && lock.spawnNonce === expected.spawnNonce && lock.startedAt === expected.startedAt && lock.creationTime === expected.creationTime && lock.profile === expected.profile && lock.hermesPath === expected.hermesPath && lock.hermesHome === expected.hermesHome
+    lock && expected && lock.ownershipId === expected.ownershipId && lock.pid === expected.pid && lock.spawnNonce === expected.spawnNonce && lock.startedAt === expected.startedAt && lock.creationTime === expected.creationTime && lock.profile === expected.profile && lock.agrippaPath === expected.agrippaPath && lock.agrippaHome === expected.agrippaHome
   );
 }
 function buildOwnedTerminationCommand(lock, ownershipId) {
@@ -15174,9 +15174,9 @@ function buildOwnedTerminationCommand(lock, ownershipId) {
 import os,select,shlex,signal,subprocess,sys,time
 pid=${pid}
 expected_creation=${py(lock.creationTime)}
-expected_path=os.path.expanduser(${py(lock.hermesPath)})
-hermes_home=os.path.expanduser(${py(lock.hermesHome)})
-expected_entries={expected_path,os.path.join(hermes_home,"hermes-agent","venv","bin","hermes")}
+expected_path=os.path.expanduser(${py(lock.agrippaPath)})
+agrippa_home=os.path.expanduser(${py(lock.agrippaHome)})
+expected_entries={expected_path,os.path.join(agrippa_home,"agrippa-runtime","venv","bin","agrippa")}
 expected_token=os.path.expanduser(${py(expectedToken)})
 expected_profile=${py(lock.profile)}
 nonce=${py(lock.spawnNonce)}
@@ -15281,7 +15281,7 @@ fd=os.open(mutex_path,os.O_RDWR|os.O_CREAT|os.O_CLOEXEC,0o600)
 fcntl.flock(fd,fcntl.LOCK_EX)
 result=None
 try:
- result=subprocess.run(["sh","-c",payload,"hermes-update-mutex",str(fd)],pass_fds=(fd,),check=False)
+ result=subprocess.run(["sh","-c",payload,"agrippa-update-mutex",str(fd)],pass_fds=(fd,),check=False)
 finally:
  os.close(fd)
 sys.exit(result.returncode if result is not None else 1)
@@ -15313,8 +15313,8 @@ async function terminateOwnedDashboardForUpdate(ssh, expected) {
     ssh,
     lock.pid,
     lock.spawnNonce,
-    lock.hermesPath,
-    lock.hermesHome,
+    lock.agrippaPath,
+    lock.agrippaHome,
     ownershipId,
     lock.profile
   )) {
@@ -15332,8 +15332,8 @@ async function terminateOwnedDashboardForUpdate(ssh, expected) {
     ssh,
     lock.pid,
     lock.spawnNonce,
-    lock.hermesPath,
-    lock.hermesHome,
+    lock.agrippaPath,
+    lock.agrippaHome,
     ownershipId,
     lock.profile
   )) {
@@ -15364,22 +15364,22 @@ async function terminateOwnedDashboardForUpdate(ssh, expected) {
   }
   return { pid: lock.pid, terminated: true, alreadyStopped: false };
 }
-function buildSpawnCommand(hermesPath, profile, opts = {}) {
-  const hermes = expandRemotePath(hermesPath);
+function buildSpawnCommand(agrippaPath, profile, opts = {}) {
+  const agrippa = expandRemotePath(agrippaPath);
   const profileArgs = profile ? `--profile ${shq(profile)} ` : "";
   const logPath = expandRemotePath(opts.logPath);
   const tokenFilePath = opts.tokenFilePath;
   const tokenArg = tokenFilePath ? ` --ssh-session-token-file ${expandRemotePath(tokenFilePath)}` : "";
   const ownerArg = opts.spawnNonce ? ` --ssh-owner-nonce ${validateSpawnNonce(opts.spawnNonce)}` : "";
   const subCmd = `serve --isolated --host 127.0.0.1 --port 0${tokenArg}${ownerArg}`;
-  const marker = expandRemotePath(`${remoteInstallRoot(opts.hermesHome || "~/.hermes")}/.hermes-update-in-progress`);
+  const marker = expandRemotePath(`${remoteInstallRoot(opts.agrippaHome || "~/.agrippa")}/.agrippa-update-in-progress`);
   const updateMutex = expandRemotePath(
-    `${remoteInstallRoot(opts.hermesHome || "~/.hermes")}/.hermes-update-in-progress.mutex`
+    `${remoteInstallRoot(opts.agrippaHome || "~/.agrippa")}/.agrippa-update-in-progress.mutex`
   );
   const markerClear = `marker_clear() { if [ ! -e ${marker} ]; then return 0; fi; if [ ! -r ${marker} ]; then return 1; fi; owner=$(IFS= read -r owner < ${marker} && printf '%s' "$owner"); case "$owner" in ''|*[!0-9]*) return 1;; esac; if kill -0 "$owner" 2>/dev/null; then return 1; fi; return 0; }`;
-  const dashCmd = `ulimit -n ${REMOTE_NOFILE_SOFT_LIMIT} 2>/dev/null || true; exec env HERMES_DESKTOP=1 ${hermes} ${profileArgs}${subCmd}`;
+  const dashCmd = `ulimit -n ${REMOTE_NOFILE_SOFT_LIMIT} 2>/dev/null || true; exec env AGRIPPA_DESKTOP=1 ${agrippa} ${profileArgs}${subCmd}`;
   const detachedShell = `eval "exec $1>&-"; ${dashCmd} </dev/null >> ${logPath} 2>&1 & echo $!`;
-  const detachedSpawn = `child=$("$(command -v setsid || echo nohup)" sh -c ${shq(detachedShell)} hermes-update-child "$1" & echo $!)`;
+  const detachedSpawn = `child=$("$(command -v setsid || echo nohup)" sh -c ${shq(detachedShell)} agrippa-update-child "$1" & echo $!)`;
   if (!opts.ownershipId || !opts.lockMetadata) {
     return withRemoteUpdateMutex(
       `${markerClear}; marker_clear || exit 75; mkdir -p "$(dirname ${logPath})" && ${detachedSpawn}; marker_clear || { kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; exit 75; }; echo "$child"`,
@@ -15397,10 +15397,10 @@ function buildSpawnCommand(hermesPath, profile, opts = {}) {
     updateMutex
   );
 }
-async function remoteSupportsSshOwnership(ssh, hermesPath) {
-  const hermes = expandRemotePath(hermesPath);
+async function remoteSupportsSshOwnership(ssh, agrippaPath) {
+  const agrippa = expandRemotePath(agrippaPath);
   const out = await ssh.exec(
-    `help="$(${hermes} serve --help 2>&1)"; printf '%s' "$help" | grep -q ssh-session-token-file && printf '%s' "$help" | grep -q ssh-owner-nonce && echo YES || echo NO`
+    `help="$(${agrippa} serve --help 2>&1)"; printf '%s' "$help" | grep -q ssh-session-token-file && printf '%s' "$help" | grep -q ssh-owner-nonce && echo YES || echo NO`
   );
   return String(out || "").trim().endsWith("YES");
 }
@@ -15430,11 +15430,11 @@ async function scrapeReadyPort(ssh, logPath, { timeoutMs = DEFAULT_READY_TIMEOUT
   err.kind = "ready-timeout";
   throw err;
 }
-async function spawnRemoteDashboard(ssh, { hermesPath, profile, token, ownershipId, hermesHome = "~/.hermes", assertInstallClear = async () => {
+async function spawnRemoteDashboard(ssh, { agrippaPath, profile, token, ownershipId, agrippaHome = "~/.agrippa", assertInstallClear = async () => {
 } }) {
-  if (!await remoteSupportsSshOwnership(ssh, hermesPath)) {
+  if (!await remoteSupportsSshOwnership(ssh, agrippaPath)) {
     const err = new Error(
-      "The remote Hermes install does not support --ssh-session-token-file and --ssh-owner-nonce. Update Hermes on the remote host to continue using Desktop SSH mode."
+      "The remote Agrippa install does not support --ssh-session-token-file and --ssh-owner-nonce. Update Agrippa on the remote host to continue using Desktop SSH mode."
     );
     err.kind = "update-required";
     throw err;
@@ -15483,11 +15483,11 @@ finally:os.close(dd)`;
   try {
     await assertInstallClear();
     out = await ssh.exec(
-      buildSpawnCommand(hermesPath, profile, {
+      buildSpawnCommand(agrippaPath, profile, {
         spawnNonce,
         tokenFilePath,
         logPath,
-        hermesHome,
+        agrippaHome,
         ownershipId,
         reservationNonce: spawnNonce,
         lockMetadata: {
@@ -15495,8 +15495,8 @@ finally:os.close(dd)`;
           spawnNonce,
           port: 0,
           profile,
-          hermesPath,
-          hermesHome,
+          agrippaPath,
+          agrippaHome,
           logPath,
           tokenFingerprint: fingerprintToken(token),
           protocolVersion: PROTOCOL_VERSION,
@@ -15587,11 +15587,11 @@ async function connect(deps) {
   const {
     ssh,
     profile = "",
-    remoteHermesPath = "",
+    remoteAgrippaPath = "",
     ownershipId,
     forward,
     pickLocalPort: pickLocalPort2,
-    waitForHermes: waitForHermes2,
+    waitForAgrippa: waitForAgrippa2,
     probeReuseProof,
     adoptServedToken,
     rememberLog: rememberLog2 = () => {
@@ -15603,13 +15603,13 @@ async function connect(deps) {
   assertBootstrapNotSuperseded(signal);
   const platform = await probeRemotePlatform(ssh);
   log(`remote platform ${platform.os}/${platform.arch}`);
-  const hermesHome = await probeRemoteHermesHome(ssh);
-  await assertRemoteInstallUpdateClear(ssh, hermesHome);
-  const hermesPath = await locateHermes(ssh, remoteHermesPath);
-  log(`located hermes at ${hermesPath}`);
-  const hermesVersion = await probeHermesVersion(ssh, hermesPath);
-  if (hermesVersion) {
-    log(`remote hermes version: ${hermesVersion}`);
+  const agrippaHome = await probeRemoteAgrippaHome(ssh);
+  await assertRemoteInstallUpdateClear(ssh, agrippaHome);
+  const agrippaPath = await locateAgrippa(ssh, remoteAgrippaPath);
+  log(`located agrippa at ${agrippaPath}`);
+  const agrippaVersion = await probeAgrippaVersion(ssh, agrippaPath);
+  if (agrippaVersion) {
+    log(`remote agrippa version: ${agrippaVersion}`);
   }
   const reuseToken = deps.reuseToken || "";
   const lock = await readLockfile(ssh, ownershipId);
@@ -15619,7 +15619,7 @@ async function connect(deps) {
       `lockfile schema/ownership skew (${lock.reason}) at ${lpath} \u2014 failing closed: skipping reap, leaving remote state untouched`
     );
     const error = new Error(
-      `The remote ownership record ${lpath} does not match this Hermes Desktop build (${lock.reason}). It was probably written by a different or modified desktop build sharing this remote, or the file is corrupt. Refusing to reap or overwrite it \u2014 that could kill a live SSH backend owned by another build. If nothing else uses this remote, delete that file on the remote host and reconnect.`
+      `The remote ownership record ${lpath} does not match this Agrippa Desktop build (${lock.reason}). It was probably written by a different or modified desktop build sharing this remote, or the file is corrupt. Refusing to reap or overwrite it \u2014 that could kill a live SSH backend owned by another build. If nothing else uses this remote, delete that file on the remote host and reconnect.`
     );
     error.kind = "remote-lockfile-skew";
     throw error;
@@ -15630,12 +15630,12 @@ async function connect(deps) {
       ssh,
       lock.pid,
       lock.spawnNonce,
-      lock.hermesPath,
-      lock.hermesHome,
+      lock.agrippaPath,
+      lock.agrippaHome,
       ownershipId,
       lock.profile
     );
-    const reusable = pidAlive && owned && lock.port > 0 && lock.profile === profile && Boolean(reuseToken) && lock.tokenFingerprint === fingerprintToken(reuseToken) && lock.hermesPath === hermesPath && lock.hermesHome === hermesHome;
+    const reusable = pidAlive && owned && lock.port > 0 && lock.profile === profile && Boolean(reuseToken) && lock.tokenFingerprint === fingerprintToken(reuseToken) && lock.agrippaPath === agrippaPath && lock.agrippaHome === agrippaHome;
     if (reusable) {
       const creationTime2 = lock.creationTime || await remoteProcessCreationTime(ssh, lock.pid);
       if (creationTime2 && !lock.creationTime) {
@@ -15643,7 +15643,7 @@ async function connect(deps) {
         lock.creationTime = creationTime2;
       }
       assertBootstrapNotSuperseded(signal);
-      await assertRemoteInstallUpdateClear(ssh, hermesHome);
+      await assertRemoteInstallUpdateClear(ssh, agrippaHome);
       const localPort2 = await openForward(deps, lock.port);
       try {
         const baseUrl = `http://127.0.0.1:${localPort2}`;
@@ -15659,7 +15659,7 @@ async function connect(deps) {
         if (reuseClassification === "authenticated-stale") {
           assertBootstrapNotSuperseded(signal);
           await cancelForwardSafe(deps, localPort2, lock.port);
-          await assertRemoteInstallUpdateClear(ssh, hermesHome);
+          await assertRemoteInstallUpdateClear(ssh, agrippaHome);
           await cleanupStale(ssh, ownershipId, lock);
         } else if (reuseClassification === "authenticated-ok") {
           const token = await adoptOwnedServedToken(
@@ -15681,12 +15681,12 @@ async function connect(deps) {
             pid: lock.pid,
             reused: true,
             platform,
-            hermesPath,
-            hermesVersion,
+            agrippaPath,
+            agrippaVersion,
             ownershipId,
             spawnNonce: lock.spawnNonce,
             logPath: lock.logPath,
-            hermesHome,
+            agrippaHome,
             startedAt: lock.startedAt,
             creationTime: lock.creationTime || ""
           };
@@ -15701,20 +15701,20 @@ async function connect(deps) {
       }
     } else {
       assertBootstrapNotSuperseded(signal);
-      await assertRemoteInstallUpdateClear(ssh, hermesHome);
+      await assertRemoteInstallUpdateClear(ssh, agrippaHome);
       await cleanupStale(ssh, ownershipId, lock, pidAlive);
     }
   }
   assertBootstrapNotSuperseded(signal);
-  await assertRemoteInstallUpdateClear(ssh, hermesHome);
+  await assertRemoteInstallUpdateClear(ssh, agrippaHome);
   const spawnToken = mintToken();
   const spawned = await spawnRemoteDashboard(ssh, {
-    hermesPath,
+    agrippaPath,
     profile,
     token: spawnToken,
     ownershipId,
-    hermesHome,
-    assertInstallClear: () => assertRemoteInstallUpdateClear(ssh, hermesHome)
+    agrippaHome,
+    assertInstallClear: () => assertRemoteInstallUpdateClear(ssh, agrippaHome)
   });
   if (spawned.existing) {
     if (!reuseToken) {
@@ -15739,8 +15739,8 @@ async function connect(deps) {
     pid,
     port: 0,
     profile,
-    hermesPath,
-    hermesHome,
+    agrippaPath,
+    agrippaHome,
     logPath,
     tokenFingerprint: fingerprintToken(spawnToken),
     protocolVersion: PROTOCOL_VERSION,
@@ -15761,7 +15761,7 @@ async function connect(deps) {
     localPort = await openForward(deps, remotePort);
     assertBootstrapNotSuperseded(signal);
     const baseUrl = `http://127.0.0.1:${localPort}`;
-    await waitForHermes2(baseUrl, spawnToken);
+    await waitForAgrippa2(baseUrl, spawnToken);
     assertBootstrapNotSuperseded(signal);
     const token = await adoptOwnedServedToken(adoptServedToken, baseUrl, spawnToken, ssh, pid, "remote dashboard");
     assertBootstrapNotSuperseded(signal);
@@ -15777,12 +15777,12 @@ async function connect(deps) {
       pid,
       reused: false,
       platform,
-      hermesPath,
-      hermesVersion,
+      agrippaPath,
+      agrippaVersion,
       ownershipId,
       spawnNonce,
       logPath,
-      hermesHome,
+      agrippaHome,
       startedAt: ownedSpawn.startedAt,
       creationTime: ownedSpawn.creationTime || ""
     };
@@ -15803,7 +15803,7 @@ async function connect(deps) {
 import crypto5 from "node:crypto";
 var LOCKFILE_SCHEMA_VERSION2 = 2;
 var PROTOCOL_VERSION2 = 1;
-var READY_RE2 = /^HERMES_(?:BACKEND|DASHBOARD)_READY port=(\d+)/gm;
+var READY_RE2 = /^AGRIPPA_(?:BACKEND|DASHBOARD)_READY port=(\d+)/gm;
 var READY_POLL_INTERVAL_MS2 = 750;
 function psLiteral(value) {
   return `'${String(value).replace(/'/g, "''")}'`;
@@ -15814,8 +15814,8 @@ function encodedPowerShell(script) {
 function powerShellCommand(script) {
   return `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${encodedPowerShell(script)}`;
 }
-async function probeWindowsRemote(ssh, explicitHermesPath = "") {
-  const explicit = psLiteral(explicitHermesPath);
+async function probeWindowsRemote(ssh, explicitAgrippaPath = "") {
+  const explicit = psLiteral(explicitAgrippaPath);
   const script = [
     '$ErrorActionPreference="Stop"',
     "function Assert-NoReparse([string]$candidate,[bool]$allowMissing=$false){",
@@ -15830,37 +15830,37 @@ async function probeWindowsRemote(ssh, explicitHermesPath = "") {
     "}",
     `$explicit=${explicit}`,
     'if($explicit){Assert-NoReparse $explicit $false;$explicitPython=[IO.Path]::Combine([IO.Path]::GetDirectoryName($explicit), "python.exe");Assert-NoReparse $explicitPython $false}',
-    "$hermesHome=$env:HERMES_HOME",
-    'if(-not $hermesHome){$hermesHome=Join-Path $env:LOCALAPPDATA "hermes"}',
-    "Assert-NoReparse $hermesHome $true",
-    '$candidate=[IO.Path]::Combine($hermesHome, "hermes-agent\\venv\\Scripts\\hermes.exe")',
+    "$agrippaHome=$env:AGRIPPA_HOME",
+    'if(-not $agrippaHome){$agrippaHome=Join-Path $env:LOCALAPPDATA "agrippa"}',
+    "Assert-NoReparse $agrippaHome $true",
+    '$candidate=[IO.Path]::Combine($agrippaHome, "agrippa-runtime\\venv\\Scripts\\agrippa.exe")',
     '$candidatePython=[IO.Path]::Combine([IO.Path]::GetDirectoryName($candidate), "python.exe")',
     "Assert-NoReparse $candidate $true",
     "Assert-NoReparse $candidatePython $true",
-    '$profileCandidate=[IO.Path]::Combine($HOME, "hermes-agent\\.venv\\Scripts\\hermes.exe")',
+    '$profileCandidate=[IO.Path]::Combine($HOME, "agrippa-runtime\\.venv\\Scripts\\agrippa.exe")',
     '$profileCandidatePython=[IO.Path]::Combine([IO.Path]::GetDirectoryName($profileCandidate), "python.exe")',
     "Assert-NoReparse $profileCandidate $true",
     "Assert-NoReparse $profileCandidatePython $true",
-    '$fallbackHomeCandidate=Join-Path $hermesHome "hermes-agent\\venv\\Scripts\\hermes.exe"',
-    '$fallbackProfileCandidate=Join-Path $HOME "hermes-agent\\.venv\\Scripts\\hermes.exe"',
+    '$fallbackHomeCandidate=Join-Path $agrippaHome "agrippa-runtime\\venv\\Scripts\\agrippa.exe"',
+    '$fallbackProfileCandidate=Join-Path $HOME "agrippa-runtime\\.venv\\Scripts\\agrippa.exe"',
     "$candidates=@()",
     "if($explicit){$candidates+=$explicit}",
-    "$cmd=Get-Command hermes.exe -ErrorAction SilentlyContinue",
+    "$cmd=Get-Command agrippa.exe -ErrorAction SilentlyContinue",
     'if($cmd){Assert-NoReparse $cmd.Source $true;$cmdPython=[IO.Path]::Combine([IO.Path]::GetDirectoryName($cmd.Source), "python.exe");Assert-NoReparse $cmdPython $true;$candidates+=$cmd.Source}',
     "$candidates+=$fallbackHomeCandidate",
     "$candidates+=$fallbackProfileCandidate",
-    "$hermes=$null",
-    'foreach($candidate in $candidates){Assert-NoReparse $candidate $true;$candidatePython=[IO.Path]::Combine([IO.Path]::GetDirectoryName($candidate), "python.exe");Assert-NoReparse $candidatePython $true;try{$item=Get-Item -LiteralPath $candidate -Force -ErrorAction Stop;if(($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0 -and -not $item.PSIsContainer){$hermes=$item.FullName;break}}catch [Management.Automation.ItemNotFoundException]{continue}}',
-    'if(-not $hermes){throw "Hermes is not installed on the remote Windows host."}',
-    "Assert-NoReparse $hermes $false",
-    'if($explicit -and $hermes -ne $explicit){throw "The configured Hermes path is not an executable file."}',
-    '$python=[IO.Path]::Combine([IO.Path]::GetDirectoryName($hermes), "python.exe")',
+    "$agrippa=$null",
+    'foreach($candidate in $candidates){Assert-NoReparse $candidate $true;$candidatePython=[IO.Path]::Combine([IO.Path]::GetDirectoryName($candidate), "python.exe");Assert-NoReparse $candidatePython $true;try{$item=Get-Item -LiteralPath $candidate -Force -ErrorAction Stop;if(($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0 -and -not $item.PSIsContainer){$agrippa=$item.FullName;break}}catch [Management.Automation.ItemNotFoundException]{continue}}',
+    'if(-not $agrippa){throw "Agrippa is not installed on the remote Windows host."}',
+    "Assert-NoReparse $agrippa $false",
+    'if($explicit -and $agrippa -ne $explicit){throw "The configured Agrippa path is not an executable file."}',
+    '$python=[IO.Path]::Combine([IO.Path]::GetDirectoryName($agrippa), "python.exe")',
     "Assert-NoReparse $python $false",
-    '[ordered]@{os="Windows";arch=$env:PROCESSOR_ARCHITECTURE;hermesHome=$hermesHome;hermesPath=$hermes;python=$python}|ConvertTo-Json -Compress'
+    '[ordered]@{os="Windows";arch=$env:PROCESSOR_ARCHITECTURE;agrippaHome=$agrippaHome;agrippaPath=$agrippa;python=$python}|ConvertTo-Json -Compress'
   ].join(";");
   return JSON.parse((await ssh.exec(powerShellCommand(script))).trim());
 }
-function windowsUpdateMarkerProbeCommand(hermesHome) {
+function windowsUpdateMarkerProbeCommand(agrippaHome) {
   const script = [
     '$ErrorActionPreference="Stop"',
     `Add-Type -TypeDefinition @'
@@ -15868,7 +15868,7 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
-public static class HermesMarkerNoFollow {
+public static class AgrippaMarkerNoFollow {
   [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
   private static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
   public static FileStream OpenRead(string name) {
@@ -15889,16 +15889,16 @@ public static class HermesMarkerNoFollow {
     "$parent=$item.Parent.FullName;if(-not $parent -or $parent -eq $current){break};$current=$parent;$first=$false",
     "}",
     "}",
-    `$home=${psLiteral(hermesHome)}`,
+    `$home=${psLiteral(agrippaHome)}`,
     "$installRoot=$home",
     "$parent=Split-Path -Parent $home",
     'if((Split-Path -Leaf $parent) -ieq "profiles"){$installRoot=Split-Path -Parent $parent}',
-    '$marker=Join-Path $installRoot ".hermes-update-in-progress"',
+    '$marker=Join-Path $installRoot ".agrippa-update-in-progress"',
     '$result="UNCERTAIN"',
     "$stream=$null;$memory=$null",
     "try{",
     "Assert-NoReparse $marker $true",
-    'if(-not (Test-Path -LiteralPath $marker -PathType Leaf)){$result="CLEAR"}else{$stream=[HermesMarkerNoFollow]::OpenRead($marker)',
+    'if(-not (Test-Path -LiteralPath $marker -PathType Leaf)){$result="CLEAR"}else{$stream=[AgrippaMarkerNoFollow]::OpenRead($marker)',
     "Assert-NoReparse $marker $false",
     "$memory=New-Object IO.MemoryStream;$stream.CopyTo($memory);$bytes=$memory.ToArray()",
     "if($bytes.Length -le 256){",
@@ -15922,12 +15922,12 @@ public static class HermesMarkerNoFollow {
   ].join(";");
   return powerShellCommand(script);
 }
-async function assertWindowsRemoteInstallUpdateClear(ssh, hermesHome) {
+async function assertWindowsRemoteInstallUpdateClear(ssh, agrippaHome) {
   let observation = "";
   try {
-    observation = String(await ssh.exec(windowsUpdateMarkerProbeCommand(hermesHome))).replace(/^\uFEFF/, "").trim().split(/\r?\n/).pop() || "";
+    observation = String(await ssh.exec(windowsUpdateMarkerProbeCommand(agrippaHome))).replace(/^\uFEFF/, "").trim().split(/\r?\n/).pop() || "";
   } catch (cause) {
-    const error2 = new Error("Could not prove that the remote Hermes install is clear for SSH startup.");
+    const error2 = new Error("Could not prove that the remote Agrippa install is clear for SSH startup.");
     error2.kind = "update-in-progress";
     error2.cause = cause;
     throw error2;
@@ -15937,7 +15937,7 @@ async function assertWindowsRemoteInstallUpdateClear(ssh, hermesHome) {
   }
   const live = /^LIVE:([1-9][0-9]*)$/.exec(observation);
   const error = new Error(
-    live ? `Remote Hermes update process ${live[1]} is still running; SSH startup is paused.` : "The remote Hermes update marker is unreadable or malformed; refusing SSH startup."
+    live ? `Remote Agrippa update process ${live[1]} is still running; SSH startup is paused.` : "The remote Agrippa update marker is unreadable or malformed; refusing SSH startup."
   );
   error.kind = "update-in-progress";
   throw error;
@@ -15948,7 +15948,7 @@ var TRANSPORT_KINDS = /* @__PURE__ */ new Set([
   SSH_ERROR.TIMEOUT,
   SSH_ERROR.UNREACHABLE
 ]);
-async function detectRemotePlatform(ssh, explicitHermesPath = "") {
+async function detectRemotePlatform(ssh, explicitAgrippaPath = "") {
   try {
     const output = (await ssh.exec("uname -s; uname -m")).trim().split("\n");
     if (output[0] === "Linux" || output[0] === "Darwin") {
@@ -15960,7 +15960,7 @@ async function detectRemotePlatform(ssh, explicitHermesPath = "") {
     }
   }
   try {
-    return await probeWindowsRemote(ssh, explicitHermesPath);
+    return await probeWindowsRemote(ssh, explicitAgrippaPath);
   } catch (cause) {
     if (TRANSPORT_KINDS.has(cause?.kind)) {
       throw cause;
@@ -15975,7 +15975,7 @@ async function detectRemotePlatform(ssh, explicitHermesPath = "") {
   }
 }
 function helperCommand(runtime, operation, args = []) {
-  const argv = [runtime.python, "-m", "hermes_cli.windows_ssh_runtime", operation, ...args];
+  const argv = [runtime.python, "-m", "agrippa_cli.windows_ssh_runtime", operation, ...args];
   const script = [
     '$ErrorActionPreference="Stop"',
     `& ${argv.map(psLiteral).join(" ")}`,
@@ -15993,15 +15993,15 @@ async function helper(ssh, runtime, operation, args = [], stdinData) {
   return parsed;
 }
 function atomicWindowsSpawnCommand(runtime, reservation = {}) {
-  const argv = [runtime.python, "-m", "hermes_cli.windows_ssh_runtime", "spawn"];
-  const helper2 = (operation) => [runtime.python, "-m", "hermes_cli.windows_ssh_runtime", operation];
+  const argv = [runtime.python, "-m", "agrippa_cli.windows_ssh_runtime", "spawn"];
+  const helper2 = (operation) => [runtime.python, "-m", "agrippa_cli.windows_ssh_runtime", operation];
   const script = [
     '$ErrorActionPreference="Stop"',
-    `$home=${psLiteral(runtime.hermesHome)}`,
+    `$home=${psLiteral(runtime.agrippaHome)}`,
     "$installRoot=$home",
     "$parent=Split-Path -Parent $home",
     'if((Split-Path -Leaf $parent) -ieq "profiles"){$installRoot=Split-Path -Parent $parent}',
-    '$marker=Join-Path $installRoot ".hermes-update-in-progress"',
+    '$marker=Join-Path $installRoot ".agrippa-update-in-progress"',
     '$mutexPath=$marker+".mutex"',
     "$mutex=[IO.File]::Open($mutexPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::ReadWrite)",
     "try{",
@@ -16010,7 +16010,7 @@ function atomicWindowsSpawnCommand(runtime, reservation = {}) {
     reservation.ownershipId ? `  $existingLines=@(& ${helper2("read-lock").map(psLiteral).join(" ")} ${psLiteral(reservation.ownershipId)}); $existingExit=$LASTEXITCODE;   if($existingExit -eq 0 -and $existingLines.Count -gt 0){try{$existing=$existingLines[-1]|ConvertFrom-Json}catch{$existing=$null}; if($existing -and [int]$existing.pid -gt 0){try{$p=[Diagnostics.Process]::GetProcessById([int]$existing.pid); if(-not $p.HasExited){[ordered]@{existing=$true}|ConvertTo-Json -Compress;exit 0}}catch{}finally{if($p){$p.Dispose()}}}; & ${helper2("remove-lock").map(psLiteral).join(" ")} ${psLiteral(reservation.ownershipId)}|Out-Null}` : "",
     reservation.ownershipId ? `  $spawnLines=@(& ${argv.map(psLiteral).join(" ")}); $spawnExit=$LASTEXITCODE` : `  & ${argv.map(psLiteral).join(" ")}`,
     reservation.ownershipId ? "  if($spawnExit -ne 0){exit $spawnExit}" : "  if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}",
-    reservation.ownershipId ? `  $spawned=$spawnLines[-1]|ConvertFrom-Json; $lock=[ordered]@{schemaVersion=2;protocolVersion=1;ownershipId=${psLiteral(reservation.ownershipId)};spawnNonce=${psLiteral(reservation.spawnNonce)};pid=[int]$spawned.pid;creationTimeNs=[string]$spawned.creationTimeNs;port=0;profile=${psLiteral(reservation.profile)};hermesPath=${psLiteral(reservation.hermesPath)};hermesHome=${psLiteral(reservation.hermesHome)};tokenFingerprint=${psLiteral(reservation.tokenFingerprint)};startedAt=${psLiteral(reservation.startedAt)}}|ConvertTo-Json -Compress;   & ${helper2("write-lock").map(psLiteral).join(" ")} ${psLiteral(reservation.ownershipId)} $lock|Out-Null; if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; $spawnLines|Write-Output` : "",
+    reservation.ownershipId ? `  $spawned=$spawnLines[-1]|ConvertFrom-Json; $lock=[ordered]@{schemaVersion=2;protocolVersion=1;ownershipId=${psLiteral(reservation.ownershipId)};spawnNonce=${psLiteral(reservation.spawnNonce)};pid=[int]$spawned.pid;creationTimeNs=[string]$spawned.creationTimeNs;port=0;profile=${psLiteral(reservation.profile)};agrippaPath=${psLiteral(reservation.agrippaPath)};agrippaHome=${psLiteral(reservation.agrippaHome)};tokenFingerprint=${psLiteral(reservation.tokenFingerprint)};startedAt=${psLiteral(reservation.startedAt)}}|ConvertTo-Json -Compress;   & ${helper2("write-lock").map(psLiteral).join(" ")} ${psLiteral(reservation.ownershipId)} $lock|Out-Null; if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; $spawnLines|Write-Output` : "",
     '  if([IO.File]::Exists($marker)){throw "remote update marker claimed during backend spawn"}',
     "}finally{try{$mutex.Unlock(0,1)}catch{};$mutex.Dispose()}"
   ].filter((line) => line !== "").join(";");
@@ -16032,19 +16032,19 @@ function fingerprintToken2(token) {
 }
 function validLock(lock, ownershipId) {
   return Boolean(
-    lock && lock.schemaVersion === LOCKFILE_SCHEMA_VERSION2 && lock.protocolVersion === PROTOCOL_VERSION2 && lock.ownershipId === ownershipId && /^[0-9a-f]{16}$/.test(lock.spawnNonce || "") && Number.isInteger(lock.pid) && lock.pid > 0 && /^[0-9]{10,20}$/.test(lock.creationTimeNs || "") && Number.isInteger(lock.port) && lock.port >= 0 && lock.port <= 65535 && /^[0-9a-f]{32}$/.test(lock.tokenFingerprint || "") && typeof lock.hermesPath === "string" && typeof lock.hermesHome === "string"
+    lock && lock.schemaVersion === LOCKFILE_SCHEMA_VERSION2 && lock.protocolVersion === PROTOCOL_VERSION2 && lock.ownershipId === ownershipId && /^[0-9a-f]{16}$/.test(lock.spawnNonce || "") && Number.isInteger(lock.pid) && lock.pid > 0 && /^[0-9]{10,20}$/.test(lock.creationTimeNs || "") && Number.isInteger(lock.port) && lock.port >= 0 && lock.port <= 65535 && /^[0-9a-f]{32}$/.test(lock.tokenFingerprint || "") && typeof lock.agrippaPath === "string" && typeof lock.agrippaHome === "string"
   );
 }
 function reusableWindowsLock(lock, state, profile, reuseToken, runtime) {
   return Boolean(
-    state.alive && state.owned && lock.port > 0 && lock.profile === profile && reuseToken && lock.tokenFingerprint === fingerprintToken2(reuseToken) && lock.hermesPath === runtime.hermesPath && lock.hermesHome === runtime.hermesHome
+    state.alive && state.owned && lock.port > 0 && lock.profile === profile && reuseToken && lock.tokenFingerprint === fingerprintToken2(reuseToken) && lock.agrippaPath === runtime.agrippaPath && lock.agrippaHome === runtime.agrippaHome
   );
 }
 async function processState(ssh, runtime, lock) {
   return helper(ssh, runtime, "process-state", [
     String(lock.pid),
     String(lock.creationTimeNs),
-    lock.hermesPath,
+    lock.agrippaPath,
     lock.spawnNonce
   ]);
 }
@@ -16061,7 +16061,7 @@ async function cleanupOwned(ssh, runtime, ownershipId, lock) {
       await helper(ssh, runtime, "terminate", [
         String(lock.pid),
         String(lock.creationTimeNs),
-        lock.hermesPath,
+        lock.agrippaPath,
         lock.spawnNonce
       ]);
     }
@@ -16074,7 +16074,7 @@ async function cleanupOwned(ssh, runtime, ownershipId, lock) {
 }
 function windowsLockMatchesManagedUpdateScope(lock, expected) {
   return Boolean(
-    lock && expected && lock.ownershipId === expected.ownershipId && lock.pid === expected.pid && lock.spawnNonce === expected.spawnNonce && lock.creationTimeNs === expected.creationTimeNs && lock.profile === expected.profile && lock.hermesPath === expected.hermesPath && lock.hermesHome === expected.hermesHome
+    lock && expected && lock.ownershipId === expected.ownershipId && lock.pid === expected.pid && lock.spawnNonce === expected.spawnNonce && lock.creationTimeNs === expected.creationTimeNs && lock.profile === expected.profile && lock.agrippaPath === expected.agrippaPath && lock.agrippaHome === expected.agrippaHome
   );
 }
 async function terminateOwnedWindowsDashboardForUpdate(ssh, runtime, expected) {
@@ -16113,7 +16113,7 @@ async function terminateOwnedWindowsDashboardForUpdate(ssh, runtime, expected) {
   await helper(ssh, runtime, "terminate", [
     String(lock.pid),
     String(lock.creationTimeNs),
-    lock.hermesPath,
+    lock.agrippaPath,
     lock.spawnNonce
   ]);
   return { pid: lock.pid, terminated: true, alreadyStopped: false };
@@ -16180,32 +16180,32 @@ async function connectWindowsRemote(deps) {
     ssh,
     ownershipId,
     profile = "",
-    remoteHermesPath = "",
+    remoteAgrippaPath = "",
     reuseToken = "",
     signal,
     pickLocalPort: pickLocalPort2,
     forward,
     cancelForward,
-    waitForHermes: waitForHermes2,
+    waitForAgrippa: waitForAgrippa2,
     probeReuseProof,
     rememberLog: rememberLog2 = () => {
     },
     readyTimeoutMs = 45e3
   } = deps;
   assertBootstrapNotSuperseded(signal);
-  const runtime = await probeWindowsRemote(ssh, remoteHermesPath);
-  await assertWindowsRemoteInstallUpdateClear(ssh, runtime.hermesHome);
-  const inspection = await helper(ssh, runtime, "inspect", [runtime.hermesPath]);
+  const runtime = await probeWindowsRemote(ssh, remoteAgrippaPath);
+  await assertWindowsRemoteInstallUpdateClear(ssh, runtime.agrippaHome);
+  const inspection = await helper(ssh, runtime, "inspect", [runtime.agrippaPath]);
   if (!inspection.supported) {
-    const error = new Error("Update Hermes on the remote Windows host before connecting with Desktop SSH.");
+    const error = new Error("Update Agrippa on the remote Windows host before connecting with Desktop SSH.");
     error.kind = "update-required";
     throw error;
   }
-  runtime.hermesPath = inspection.path;
-  const hermesVersion = inspection.version || "";
+  runtime.agrippaPath = inspection.path;
+  const agrippaVersion = inspection.version || "";
   rememberLog2(`[ssh-lifecycle] remote platform Windows/${runtime.arch}`);
-  rememberLog2(`[ssh-lifecycle] located hermes at ${runtime.hermesPath}`);
-  await assertWindowsRemoteInstallUpdateClear(ssh, runtime.hermesHome);
+  rememberLog2(`[ssh-lifecycle] located agrippa at ${runtime.agrippaPath}`);
+  await assertWindowsRemoteInstallUpdateClear(ssh, runtime.agrippaHome);
   const lock = await helper(ssh, runtime, "read-lock", [ownershipId]);
   if (validLock(lock, ownershipId)) {
     const state = await processState(ssh, runtime, lock);
@@ -16216,7 +16216,7 @@ async function connectWindowsRemote(deps) {
     }
     const reusable = reusableWindowsLock(lock, state, profile, reuseToken, runtime);
     if (reusable) {
-      await assertWindowsRemoteInstallUpdateClear(ssh, runtime.hermesHome);
+      await assertWindowsRemoteInstallUpdateClear(ssh, runtime.agrippaHome);
       const localPort2 = await pickLocalPort2();
       await forward(localPort2, lock.port);
       try {
@@ -16231,12 +16231,12 @@ async function connectWindowsRemote(deps) {
             pid: lock.pid,
             reused: true,
             platform: { os: "Windows", arch: runtime.arch },
-            hermesPath: runtime.hermesPath,
-            hermesVersion,
+            agrippaPath: runtime.agrippaPath,
+            agrippaVersion,
             ownershipId,
             spawnNonce: lock.spawnNonce,
             creationTimeNs: lock.creationTimeNs,
-            hermesHome: runtime.hermesHome,
+            agrippaHome: runtime.agrippaHome,
             pythonPath: runtime.python
           };
         }
@@ -16244,22 +16244,22 @@ async function connectWindowsRemote(deps) {
           throw new Error("Invalid SSH reuse classification.");
         }
         await cancelForward(localPort2, lock.port);
-        await assertWindowsRemoteInstallUpdateClear(ssh, runtime.hermesHome);
+        await assertWindowsRemoteInstallUpdateClear(ssh, runtime.agrippaHome);
         await cleanupOwned(ssh, runtime, ownershipId, lock);
       } catch (error) {
         await cancelForward(localPort2, lock.port);
         throw error;
       }
     } else {
-      await assertWindowsRemoteInstallUpdateClear(ssh, runtime.hermesHome);
+      await assertWindowsRemoteInstallUpdateClear(ssh, runtime.agrippaHome);
       await cleanupOwned(ssh, runtime, ownershipId, lock);
     }
   } else if (lock) {
-    await assertWindowsRemoteInstallUpdateClear(ssh, runtime.hermesHome);
+    await assertWindowsRemoteInstallUpdateClear(ssh, runtime.agrippaHome);
     await helper(ssh, runtime, "remove-lock", [ownershipId]);
   }
   assertBootstrapNotSuperseded(signal);
-  await assertWindowsRemoteInstallUpdateClear(ssh, runtime.hermesHome);
+  await assertWindowsRemoteInstallUpdateClear(ssh, runtime.agrippaHome);
   const token = crypto5.randomBytes(32).toString("hex");
   const spawnNonce = crypto5.randomBytes(8).toString("hex");
   await helper(ssh, runtime, "upload-token", [ownershipId, spawnNonce], token);
@@ -16267,17 +16267,17 @@ async function connectWindowsRemote(deps) {
   const tokenFingerprint = fingerprintToken2(token);
   let spawned;
   try {
-    await assertWindowsRemoteInstallUpdateClear(ssh, runtime.hermesHome);
+    await assertWindowsRemoteInstallUpdateClear(ssh, runtime.agrippaHome);
     spawned = await atomicWindowsSpawn(
       ssh,
       runtime,
-      JSON.stringify({ ownershipId, spawnNonce, profile, hermesPath: runtime.hermesPath }),
+      JSON.stringify({ ownershipId, spawnNonce, profile, agrippaPath: runtime.agrippaPath }),
       {
         ownershipId,
         spawnNonce,
         profile,
-        hermesPath: runtime.hermesPath,
-        hermesHome: runtime.hermesHome,
+        agrippaPath: runtime.agrippaPath,
+        agrippaHome: runtime.agrippaHome,
         tokenFingerprint,
         startedAt
       }
@@ -16310,8 +16310,8 @@ async function connectWindowsRemote(deps) {
     creationTimeNs: spawned.creationTimeNs,
     port: 0,
     profile,
-    hermesPath: runtime.hermesPath,
-    hermesHome: runtime.hermesHome,
+    agrippaPath: runtime.agrippaPath,
+    agrippaHome: runtime.agrippaHome,
     tokenFingerprint,
     startedAt
   };
@@ -16323,7 +16323,7 @@ async function connectWindowsRemote(deps) {
     localPort = await pickLocalPort2();
     await forward(localPort, remotePort);
     const baseUrl = `http://127.0.0.1:${localPort}`;
-    await waitForHermes2(baseUrl, token);
+    await waitForAgrippa2(baseUrl, token);
     assertBootstrapNotSuperseded(signal);
     await helper(ssh, runtime, "write-lock", [ownershipId], JSON.stringify({ ...owned, port: remotePort }));
     return {
@@ -16334,12 +16334,12 @@ async function connectWindowsRemote(deps) {
       pid: spawned.pid,
       reused: false,
       platform: { os: "Windows", arch: runtime.arch },
-      hermesPath: runtime.hermesPath,
-      hermesVersion,
+      agrippaPath: runtime.agrippaPath,
+      agrippaVersion,
       ownershipId,
       spawnNonce,
       creationTimeNs: spawned.creationTimeNs,
-      hermesHome: runtime.hermesHome,
+      agrippaHome: runtime.agrippaHome,
       pythonPath: runtime.python
     };
   } catch (error) {
@@ -16358,7 +16358,7 @@ function buildWindowsInteractiveCommand(remoteCwd = "") {
       `if(Test-Path -LiteralPath ${psLiteral(cwd)} -PathType Container){Set-Location -LiteralPath ${psLiteral(cwd)}}`
     );
   }
-  script.push('$host.UI.RawUI.WindowTitle="Hermes SSH"', "powershell.exe -NoLogo");
+  script.push('$host.UI.RawUI.WindowTitle="Agrippa SSH"', "powershell.exe -NoLogo");
   return powerShellCommand(script.join(";"));
 }
 
@@ -16424,8 +16424,8 @@ function windowsChildPath(home, name) {
 }
 function buildPosixManagedUpdateLaunch(target2, correlationId) {
   const correlation = validateCorrelationId(correlationId);
-  const home = validateRemoteValue(target2.hermesHome, "Hermes home");
-  const hermesPath = validateRemoteValue(target2.hermesPath, "launcher path");
+  const home = validateRemoteValue(target2.agrippaHome, "Agrippa home");
+  const agrippaPath = validateRemoteValue(target2.agrippaPath, "launcher path");
   const statusPath = posixChildPath(home, `.update_exit_code.${correlation}`);
   const intentPath = posixChildPath(home, `.update_launch_intent.${correlation}`);
   const outputPath = posixChildPath(home, `logs/desktop-update-${correlation}.log`);
@@ -16433,37 +16433,37 @@ function buildPosixManagedUpdateLaunch(target2, correlationId) {
   const statusWord = expandRemotePath(statusPath);
   const intentWord = expandRemotePath(intentPath);
   const outputWord = expandRemotePath(outputPath);
-  const launcherWord = expandRemotePath(hermesPath);
-  const updateCommand = `env HERMES_HOME=${homeWord} HERMES_UPDATE_CORRELATION_ID=${shq(correlation)} HERMES_UPDATE_ORIGIN_PROFILE=default HERMES_UPDATE_ORIGIN_HOME=${homeWord} HERMES_UPDATE_OUTPUT_PATH=${outputWord} ${launcherWord} update --yes`;
+  const launcherWord = expandRemotePath(agrippaPath);
+  const updateCommand = `env AGRIPPA_HOME=${homeWord} AGRIPPA_UPDATE_CORRELATION_ID=${shq(correlation)} AGRIPPA_UPDATE_ORIGIN_PROFILE=default AGRIPPA_UPDATE_ORIGIN_HOME=${homeWord} AGRIPPA_UPDATE_OUTPUT_PATH=${outputWord} ${launcherWord} update --yes`;
   const inner = `set +e; if [ -r "/proc/$$/stat" ]; then intent_creation="linux:$(awk '{print $22}' "/proc/$$/stat")"; else intent_creation="darwin:$(ps -o lstart= -p "$$" | sed 's/^ *//')"; fi; intent_tmp=${intentWord}."$$".tmp; printf '{"correlation":"%s","pid":%s,"creation":"%s"}' ${shq(correlation)} "$$" "$intent_creation" > "$intent_tmp" && mv -f "$intent_tmp" ${intentWord} || exit 70; ${updateCommand}; rc=$?; if [ "$rc" -ne ${UPDATE_EXIT_INDEPENDENT_HANDOFF} ] && [ ! -e ${statusWord} ]; then tmp=${statusWord}."$$".tmp; umask 077; printf "%s" "$rc" > "$tmp" && mv -f "$tmp" ${statusWord}; fi; exit "$rc"`;
   return `umask 077 && mkdir -p "$(dirname ${outputWord})" && rm -f ${statusWord} ${intentWord} && if command -v setsid >/dev/null 2>&1; then setsid sh -c ${shq(inner)} </dev/null >>${outputWord} 2>&1 & else nohup sh -c ${shq(inner)} </dev/null >>${outputWord} 2>&1 & fi; child=$!; i=0; while [ ! -e ${intentWord} ]; do kill -0 "$child" 2>/dev/null || exit 1; i=$((i+1)); [ "$i" -ge 200 ] && exit 1; sleep 0.05; done; printf MANAGED_UPDATE_STARTED`;
 }
 function buildWindowsManagedUpdateLaunch(target2, correlationId) {
   const correlation = validateCorrelationId(correlationId);
-  const home = validateRemoteValue(target2.hermesHome, "Hermes home");
-  const hermesPath = validateRemoteValue(target2.hermesPath, "launcher path");
+  const home = validateRemoteValue(target2.agrippaHome, "Agrippa home");
+  const agrippaPath = validateRemoteValue(target2.agrippaPath, "launcher path");
   const statusPath = windowsChildPath(home, `.update_exit_code.${correlation}`);
   const readyPath = windowsChildPath(home, `.update_coordinator_ready.${correlation}`);
   const intentPath = windowsChildPath(home, `.update_launch_intent.${correlation}`);
   const outputPath = windowsChildPath(home, `logs\\desktop-update-${correlation}.log`);
   const wrapper = [
     '$ErrorActionPreference="Continue"',
-    `$env:HERMES_HOME=${psLiteral(home)}`,
-    `$env:HERMES_UPDATE_CORRELATION_ID=${psLiteral(correlation)}`,
-    '$env:HERMES_UPDATE_ORIGIN_PROFILE="default"',
-    `$env:HERMES_UPDATE_ORIGIN_HOME=${psLiteral(home)}`,
-    `$env:HERMES_UPDATE_OUTPUT_PATH=${psLiteral(outputPath)}`,
+    `$env:AGRIPPA_HOME=${psLiteral(home)}`,
+    `$env:AGRIPPA_UPDATE_CORRELATION_ID=${psLiteral(correlation)}`,
+    '$env:AGRIPPA_UPDATE_ORIGIN_PROFILE="default"',
+    `$env:AGRIPPA_UPDATE_ORIGIN_HOME=${psLiteral(home)}`,
+    `$env:AGRIPPA_UPDATE_OUTPUT_PATH=${psLiteral(outputPath)}`,
     // The copied Windows coordinator verifies this correlation AND its actual
     // breakaway state before accepting it; the string alone grants nothing.
-    `$env:HERMES_UPDATE_WINDOWS_DETACHED=${psLiteral(correlation)}`,
-    `$env:HERMES_UPDATE_TAURI_OUTCOME_PATH=${psLiteral(statusPath)}`,
-    `$env:HERMES_UPDATE_TAURI_READY_PATH=${psLiteral(readyPath)}`,
+    `$env:AGRIPPA_UPDATE_WINDOWS_DETACHED=${psLiteral(correlation)}`,
+    `$env:AGRIPPA_UPDATE_TAURI_OUTCOME_PATH=${psLiteral(statusPath)}`,
+    `$env:AGRIPPA_UPDATE_TAURI_READY_PATH=${psLiteral(readyPath)}`,
     `$intentTmp=${psLiteral(intentPath)}+"."+$PID+".tmp"`,
     '$intentCreation="windows:"+[string]([Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().ToFileTimeUtc())',
     `$intentPayload=[ordered]@{correlation=${psLiteral(correlation)};pid=$PID;creation=$intentCreation}|ConvertTo-Json -Compress`,
     "[IO.File]::WriteAllText($intentTmp,$intentPayload,[Text.UTF8Encoding]::new($false))",
     `Move-Item -LiteralPath $intentTmp -Destination ${psLiteral(intentPath)} -Force`,
-    `& ${psLiteral(hermesPath)} update --yes *>> ${psLiteral(outputPath)}`,
+    `& ${psLiteral(agrippaPath)} update --yes *>> ${psLiteral(outputPath)}`,
     "$rc=$LASTEXITCODE",
     // A non-gateway Windows coordinator parent returns 0 once its copied
     // child owns the marker. That is acceptance, not completion: suppress the
@@ -16503,7 +16503,7 @@ correlation=sys.argv[2]
 profile_parent=home.parent.name
 is_profile_home=(profile_parent.lower()=='profiles') if os.name=='nt' else (profile_parent=='profiles')
 install_root=home.parent.parent if is_profile_home else home
-marker_path=install_root/'.hermes-update-in-progress'
+marker_path=install_root/'.agrippa-update-in-progress'
 status_path=home/('.update_exit_code.'+correlation)
 ready_path=home/('.update_coordinator_ready.'+correlation)
 intent_path=home/('.update_launch_intent.'+correlation)
@@ -16635,7 +16635,7 @@ print(json.dumps({'marker':state['state'],'markerPid':state.get('pid'),'launchIn
 `.trim();
 function buildRemoteUpdateObservationCommand(target2, correlationId) {
   const correlation = validateCorrelationId(correlationId);
-  const home = validateRemoteValue(target2.hermesHome, "Hermes home");
+  const home = validateRemoteValue(target2.agrippaHome, "Agrippa home");
   if (target2.platform === "Windows") {
     const python = validateRemoteValue(target2.pythonPath || "", "Python path");
     const script = [
@@ -16921,7 +16921,7 @@ async function runManagedSshUpdate(deps) {
     receipt: proof?.receipt ?? null,
     scopes: restoreResults,
     ...error ? { error } : {},
-    message: outcome === "updated" ? "Remote Hermes updated and every managed SSH profile is ready." : restoreOk ? "The remote update failed, but every managed SSH profile was restored." : "The remote update transaction could not restore every managed SSH profile."
+    message: outcome === "updated" ? "Remote Agrippa updated and every managed SSH profile is ready." : restoreOk ? "The remote update failed, but every managed SSH profile was restored." : "The remote update transaction could not restore every managed SSH profile."
   };
 }
 function refusedManagedSshUpdate(connectionId, correlationId, error) {
@@ -17030,7 +17030,7 @@ import http2 from "node:http";
 import { ipcMain as ipcMain4 } from "electron";
 var DEFAULT_WAIT_TIMEOUT_MS = 5 * 60 * 1e3;
 var MAX_PENDING_LISTENERS = 8;
-var DONE_HTML = '<!doctype html><meta charset="utf-8"><title>Authorization received</title><body style="font:15px system-ui;margin:3rem;text-align:center"><h2>&#10003; Authorization received</h2><p>You can close this window and return to Hermes.</p><script>setTimeout(()=>window.close(),800)</script>';
+var DONE_HTML = '<!doctype html><meta charset="utf-8"><title>Authorization received</title><body style="font:15px system-ui;margin:3rem;text-align:center"><h2>&#10003; Authorization received</h2><p>You can close this window and return to Agrippa.</p><script>setTimeout(()=>window.close(),800)</script>';
 var pending = /* @__PURE__ */ new Map();
 var nextId = 1;
 function settle(id, result) {
@@ -17059,7 +17059,7 @@ function dispose(id) {
   pending.delete(id);
 }
 function registerMcpOauthCallbackIpc() {
-  ipcMain4.handle("hermes:mcp-oauth:listen", async () => {
+  ipcMain4.handle("agrippa:mcp-oauth:listen", async () => {
     if (pending.size >= MAX_PENDING_LISTENERS) {
       throw new Error("Too many MCP OAuth listeners are already pending");
     }
@@ -17092,7 +17092,7 @@ function registerMcpOauthCallbackIpc() {
     pending.set(id, { result: null, server, settled: false, waiters: [] });
     return { id, redirectUri: `http://127.0.0.1:${port}/callback` };
   });
-  ipcMain4.handle("hermes:mcp-oauth:wait", async (_event, id, timeoutMs) => {
+  ipcMain4.handle("agrippa:mcp-oauth:wait", async (_event, id, timeoutMs) => {
     const entry = pending.get(String(id || ""));
     if (!entry) {
       return { code: null, error: "listener not found", state: null };
@@ -17115,7 +17115,7 @@ function registerMcpOauthCallbackIpc() {
     pending.delete(String(id));
     return result;
   });
-  ipcMain4.handle("hermes:mcp-oauth:cancel", (_event, id) => {
+  ipcMain4.handle("agrippa:mcp-oauth:cancel", (_event, id) => {
     dispose(String(id || ""));
     return true;
   });
@@ -17136,7 +17136,7 @@ var STREAMABLE_MEDIA_EXTENSIONS = [
   ".webm"
 ];
 var FORWARDED_MEDIA_REQUEST_HEADERS = ["accept", "if-modified-since", "if-none-match", "if-range", "range"];
-var MEDIA_PROTOCOL = "hermes-media";
+var MEDIA_PROTOCOL = "agrippa-media";
 function parseMediaProtocolTarget(rawUrl) {
   const url = new URL(rawUrl);
   const mode = url.hostname;
@@ -17169,7 +17169,7 @@ function remoteMediaEndpoint(baseUrl, filePath, profile) {
   const normalizedBase = baseUrl.replace(/\/+$/, "");
   const url = new URL(`${normalizedBase}/api/files/stream`);
   if (url.protocol !== "http:" && url.protocol !== "https:") {
-    throw new Error(`Unsupported Hermes backend URL protocol: ${url.protocol}`);
+    throw new Error(`Unsupported Agrippa backend URL protocol: ${url.protocol}`);
   }
   url.searchParams.set("path", filePath);
   if (profile) {
@@ -17231,7 +17231,7 @@ function createMediaProtocolHandler(dependencies) {
       if (!connection.token) {
         return new Response("Remote media authentication unavailable", { status: 401 });
       }
-      headers.set("x-hermes-session-token", connection.token);
+      headers.set("x-agrippa-session-token", connection.token);
       return await dependencies.fetchRemote(endpoint, headers, method);
     } catch {
       return new Response("Remote media unavailable", { status: 502 });
@@ -17268,7 +17268,7 @@ function resolveGatedDownloadAuth(authMode, nativeAccessToken, connectionToken) 
   return { kind: "token", token: connectionToken ?? null };
 }
 var PASSWORD_PROVIDER_NAMES = /* @__PURE__ */ new Set(["basic"]);
-var OAUTH_NOT_SIGNED_IN_MESSAGE = 'Remote Hermes gateway uses OAuth, but you are not signed in. Open Settings \u2192 Gateway and click "Sign in", or switch back to Local.';
+var OAUTH_NOT_SIGNED_IN_MESSAGE = 'Remote Agrippa gateway uses OAuth, but you are not signed in. Open Settings \u2192 Gateway and click "Sign in", or switch back to Local.';
 var OAUTH_SESSION_EXPIRED_MESSAGE = 'Your remote gateway session has expired. Open Settings \u2192 Gateway and click "Sign in" again.';
 function normalizeAdvertisedAuthProviders(providers) {
   if (!Array.isArray(providers)) {
@@ -17414,7 +17414,7 @@ function tokenNeedsRefresh(tokens, nowSeconds, skewSeconds = 60) {
 // electron/native-oauth-login.ts
 import http3 from "node:http";
 var DEFAULT_LOGIN_TIMEOUT_MS = 5 * 60 * 1e3;
-var DONE_HTML2 = '<!doctype html><meta charset="utf-8"><title>Signed in</title><body style="font:15px system-ui;margin:3rem;text-align:center"><h2>&#10003; Signed in to Hermes</h2><p>You can close this window and return to the app.</p><script>setTimeout(()=>window.close(),800)</script>';
+var DONE_HTML2 = '<!doctype html><meta charset="utf-8"><title>Signed in</title><body style="font:15px system-ui;margin:3rem;text-align:center"><h2>&#10003; Signed in to Agrippa</h2><p>You can close this window and return to the app.</p><script>setTimeout(()=>window.close(),800)</script>';
 async function runNativeLogin(baseUrl, deps, opts = {}) {
   const createServer = deps.createServer || http3.createServer;
   const timeoutMs = deps.timeoutMs ?? DEFAULT_LOGIN_TIMEOUT_MS;
@@ -17578,7 +17578,7 @@ function setJsonRequestHeaders(request2) {
 }
 
 // electron/oauth-partition.ts
-var LEGACY_OAUTH_PARTITION = "persist:hermes-remote-oauth";
+var LEGACY_OAUTH_PARTITION = "persist:agrippa-remote-oauth";
 var CONNECTION_PARTITION_PREFIX = `${LEGACY_OAUTH_PARTITION}:conn:`;
 function normalizeForMatch(raw) {
   if (typeof raw !== "string" || !raw.trim()) {
@@ -17649,7 +17649,7 @@ function registerPetOverlayIpc({
   openPetOverlay: openPetOverlay2,
   closePetOverlay: closePetOverlay2
 }) {
-  ipcMain5.handle("hermes:pet-overlay:open", async (_event, request2) => {
+  ipcMain5.handle("agrippa:pet-overlay:open", async (_event, request2) => {
     const bounds = request2 && request2.bounds ? request2.bounds : request2;
     const isScreen = Boolean(request2 && request2.screen);
     const mainWindow2 = getMainWindow();
@@ -17669,11 +17669,11 @@ function registerPetOverlayIpc({
     openPetOverlay2(screenBounds);
     return { ok: true, bounds: screenBounds };
   });
-  ipcMain5.handle("hermes:pet-overlay:close", async () => {
+  ipcMain5.handle("agrippa:pet-overlay:close", async () => {
     closePetOverlay2();
     return { ok: true };
   });
-  ipcMain5.on("hermes:pet-overlay:set-bounds", (_event, bounds) => {
+  ipcMain5.on("agrippa:pet-overlay:set-bounds", (_event, bounds) => {
     const petOverlayWindow2 = getPetOverlayWindow();
     if (!petOverlayWindow2 || petOverlayWindow2.isDestroyed() || !bounds) {
       return;
@@ -17691,13 +17691,13 @@ function registerPetOverlayIpc({
       win.setResizable(false);
     }
   });
-  ipcMain5.on("hermes:pet-overlay:ignore-mouse", (_event, ignore) => {
+  ipcMain5.on("agrippa:pet-overlay:ignore-mouse", (_event, ignore) => {
     const petOverlayWindow2 = getPetOverlayWindow();
     if (petOverlayWindow2 && !petOverlayWindow2.isDestroyed()) {
       petOverlayWindow2.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
     }
   });
-  ipcMain5.on("hermes:pet-overlay:set-focusable", (_event, focusable) => {
+  ipcMain5.on("agrippa:pet-overlay:set-focusable", (_event, focusable) => {
     const petOverlayWindow2 = getPetOverlayWindow();
     if (!petOverlayWindow2 || petOverlayWindow2.isDestroyed()) {
       return;
@@ -17707,13 +17707,13 @@ function registerPetOverlayIpc({
       petOverlayWindow2.focus();
     }
   });
-  ipcMain5.on("hermes:pet-overlay:state", (_event, payload) => {
+  ipcMain5.on("agrippa:pet-overlay:state", (_event, payload) => {
     const petOverlayWindow2 = getPetOverlayWindow();
     if (petOverlayWindow2 && !petOverlayWindow2.isDestroyed()) {
-      petOverlayWindow2.webContents.send("hermes:pet-overlay:state", payload);
+      petOverlayWindow2.webContents.send("agrippa:pet-overlay:state", payload);
     }
   });
-  ipcMain5.on("hermes:pet-overlay:control", (_event, payload) => {
+  ipcMain5.on("agrippa:pet-overlay:control", (_event, payload) => {
     const mainWindow2 = getMainWindow();
     if (!mainWindow2 || mainWindow2.isDestroyed()) {
       return;
@@ -17734,7 +17734,7 @@ function registerPetOverlayIpc({
       mainWindow2.show();
       mainWindow2.focus();
     }
-    mainWindow2.webContents.send("hermes:pet-overlay:control", payload);
+    mainWindow2.webContents.send("agrippa:pet-overlay:control", payload);
   });
 }
 
@@ -18073,7 +18073,7 @@ function createPrimaryRemoteConnection(remote, logs, windowState) {
     authMode: remote.authMode || "token",
     remoteHost: remote.remoteHost,
     remoteKind: remote.remoteKind,
-    remoteHermesVersion: remote.remoteHermesVersion,
+    remoteAgrippaVersion: remote.remoteAgrippaVersion,
     ...remote.connectionId ? { connectionId: remote.connectionId } : {},
     ...remote.ssh ? { ssh: remote.ssh } : {},
     token: remote.token,
@@ -18249,15 +18249,15 @@ function resolveRouteProfile(tornDownProfile, profile) {
 
 // electron/profile-migration.ts
 var PROFILE_SCORE_MIN_SIZE_BYTES = 1024;
-function profileStateDbPath(name, hermesHome, profilesRoot) {
-  return name === "default" ? `${hermesHome}/state.db` : `${profilesRoot}/${name}/state.db`;
+function profileStateDbPath(name, agrippaHome, profilesRoot) {
+  return name === "default" ? `${agrippaHome}/state.db` : `${profilesRoot}/${name}/state.db`;
 }
-function profileGatewayPidPath(name, hermesHome, profilesRoot) {
-  return name === "default" ? `${hermesHome}/gateway.pid` : `${profilesRoot}/${name}/gateway.pid`;
+function profileGatewayPidPath(name, agrippaHome, profilesRoot) {
+  return name === "default" ? `${agrippaHome}/gateway.pid` : `${profilesRoot}/${name}/gateway.pid`;
 }
-function resolveHermesHome(profilesRoot, hermesHome) {
-  if (hermesHome) {
-    return hermesHome;
+function resolveAgrippaHome(profilesRoot, agrippaHome) {
+  if (agrippaHome) {
+    return agrippaHome;
   }
   for (const suffix of ["/profiles", "\\profiles"]) {
     if (profilesRoot.endsWith(suffix)) {
@@ -18283,10 +18283,10 @@ function readLegacyActiveProfile(legacyActivePath, readFile, isValid) {
   return isValid(name) ? name : void 0;
 }
 function findRunningGatewayProfiles(profilesRoot, allProfiles, deps) {
-  const hermesHome = resolveHermesHome(profilesRoot, deps.hermesHome);
+  const agrippaHome = resolveAgrippaHome(profilesRoot, deps.agrippaHome);
   const running = [];
   for (const name of allProfiles) {
-    const pidFile = profileGatewayPidPath(name, hermesHome, profilesRoot);
+    const pidFile = profileGatewayPidPath(name, agrippaHome, profilesRoot);
     if (!deps.existsSync(pidFile)) {
       continue;
     }
@@ -18300,7 +18300,7 @@ function findRunningGatewayProfiles(profilesRoot, allProfiles, deps) {
     if (!Number.isInteger(pid) || pid < 1) {
       continue;
     }
-    if (deps.isHermesProcess(pid)) {
+    if (deps.isAgrippaProcess(pid)) {
       running.push(name);
     }
   }
@@ -18328,7 +18328,7 @@ function decideMigration(legacyActive, running, candidates, deps, score) {
   let best = null;
   let maxScore = -Infinity;
   for (const name of candidates) {
-    const s = score(profileStateDbPath(name, deps.hermesHome, deps.profilesRoot));
+    const s = score(profileStateDbPath(name, deps.agrippaHome, deps.profilesRoot));
     if (s == null) {
       continue;
     }
@@ -19040,7 +19040,7 @@ function quitPromptFor(work, quittingForHandoff) {
       lines.length > 0 ? "" : null,
       "Quitting stops the agent mid-turn. Any work it has not finished writing is lost."
     ].filter((line) => line !== null).join("\n").trim(),
-    message: work.count === 1 ? "Hermes is still working on 1 chat." : `Hermes is still working on ${work.count} chats.`
+    message: work.count === 1 ? "Agrippa is still working on 1 chat." : `Agrippa is still working on ${work.count} chats.`
   };
 }
 
@@ -19275,11 +19275,11 @@ async function revalidateRemoteConnection({
     const failure = tracker.recordFailure(baseUrl);
     if (!failure.shouldReset) {
       log(
-        `Cached remote Hermes backend failed liveness probe (${failure.failures}/${REMOTE_LIVENESS_FAILURE_LIMIT}); keeping connection for retry.`
+        `Cached remote Agrippa backend failed liveness probe (${failure.failures}/${REMOTE_LIVENESS_FAILURE_LIMIT}); keeping connection for retry.`
       );
       return { ok: true, rebuilt: false };
     }
-    log("Cached remote Hermes backend failed liveness probe; dropping stale connection.");
+    log("Cached remote Agrippa backend failed liveness probe; dropping stale connection.");
     resetConnection();
     return { ok: true, rebuilt: true };
   }
@@ -19431,10 +19431,10 @@ function missingAssetsList(missingAssets) {
 }
 function buildRendererLoadErrorPage(details = {}) {
   const code = details.errorCode === void 0 || details.errorCode === null ? "" : ` (${escapeHtml(details.errorCode)})`;
-  const title = "Hermes couldn\u2019t start the desktop UI";
+  const title = "Agrippa couldn\u2019t start the desktop UI";
   const description = escapeHtml(details.errorDescription || "The desktop renderer failed to load.");
   const url = details.url ? `<p><code>${escapeHtml(details.url)}</code></p>` : "";
-  const repair = details.repairHint ? `<p>Repair with: <code>hermes desktop --force-build</code></p>` : "";
+  const repair = details.repairHint ? `<p>Repair with: <code>agrippa desktop --force-build</code></p>` : "";
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -19492,7 +19492,7 @@ function buildRendererLoadErrorPage(details = {}) {
   ${missingAssetsList(details.missingAssets)}
   ${repair}
   <p>If this keeps happening, check <code>logs/desktop.log</code> and try
-  <code>hermes desktop --force-build</code>, then restart the app.</p>
+  <code>agrippa desktop --force-build</code>, then restart the app.</p>
   ${reloadButtonJs(details)}
 </main>
 </body>
@@ -19648,8 +19648,8 @@ function createSessionWindowRegistry() {
 
 // electron/shell-path.ts
 import { execFile as execFile6 } from "node:child_process";
-var PATH_START = "__HERMES_LOGIN_PATH_START__";
-var PATH_END = "__HERMES_LOGIN_PATH_END__";
+var PATH_START = "__AGRIPPA_LOGIN_PATH_START__";
+var PATH_END = "__AGRIPPA_LOGIN_PATH_END__";
 var PROBE_COMMAND = `printf '%s' "` + PATH_START + "${PATH}" + PATH_END + '"';
 var ATTEMPT_TIMEOUT_MS = 5e3;
 function loginShellExecutable(env2 = process.env, platform = process.platform) {
@@ -19759,7 +19759,7 @@ function sshConfigFingerprint(scope, config) {
     config.user,
     config.port,
     config.keyPath,
-    config.remoteHermesPath,
+    config.remoteAgrippaPath,
     config.remoteProfile,
     config.effectiveConfigFingerprint
   ];
@@ -20206,7 +20206,7 @@ function registerTerminalIpc({
     return shellSpecFor(command);
   }
   function terminalShellCommand() {
-    const override = (process.env.HERMES_DESKTOP_SHELL || (isWindows ? "" : process.env.SHELL) || "").trim();
+    const override = (process.env.AGRIPPA_DESKTOP_SHELL || (isWindows ? "" : process.env.SHELL) || "").trim();
     if (override) {
       const resolved = isExecutableFile(override) ? override : findOnPath2(override);
       if (resolved) {
@@ -20241,13 +20241,13 @@ function registerTerminalIpc({
     env2.COLORTERM = "truecolor";
     env2.LC_CTYPE = env2.LC_CTYPE || "UTF-8";
     env2.TERM = "xterm-256color";
-    env2.TERM_PROGRAM = "Hermes";
+    env2.TERM_PROGRAM = "Agrippa";
     env2.TERM_PROGRAM_VERSION = app.getVersion();
-    env2.HERMES_DESKTOP_TERMINAL = "1";
+    env2.AGRIPPA_DESKTOP_TERMINAL = "1";
     return env2;
   }
   function terminalChannel(id, suffix) {
-    return `hermes:terminal:${id}:${suffix}`;
+    return `agrippa:terminal:${id}:${suffix}`;
   }
   function readProcessCwd(pid) {
     return new Promise((resolve) => {
@@ -20318,7 +20318,7 @@ function registerTerminalIpc({
       );
     }
   }
-  ipcMain6.handle("hermes:terminal:start", async (event, payload = {}) => {
+  ipcMain6.handle("agrippa:terminal:start", async (event, payload = {}) => {
     ensureNodePtySpawnHelper();
     const id = crypto7.randomUUID();
     const { args, command, name } = terminalShellCommand();
@@ -20358,7 +20358,7 @@ function registerTerminalIpc({
     event.sender.once("destroyed", () => disposeTerminalSession2(id));
     return { cwd: remote ? null : cwd, id, shell: remote ? "ssh" : name };
   });
-  ipcMain6.handle("hermes:terminal:attach", (event, id) => {
+  ipcMain6.handle("agrippa:terminal:attach", (event, id) => {
     const sessionInfo = terminalSessions.get(String(id || ""));
     if (!sessionInfo || sessionInfo.webContentsId !== event.sender.id) {
       return false;
@@ -20366,7 +20366,7 @@ function registerTerminalIpc({
     sessionInfo.outputGate.attach();
     return true;
   });
-  ipcMain6.handle("hermes:terminal:write", (_event, id, data) => {
+  ipcMain6.handle("agrippa:terminal:write", (_event, id, data) => {
     const sessionInfo = terminalSessions.get(String(id || ""));
     if (!sessionInfo) {
       return false;
@@ -20374,7 +20374,7 @@ function registerTerminalIpc({
     sessionInfo.pty.write(String(data || ""));
     return true;
   });
-  ipcMain6.handle("hermes:terminal:resize", (_event, id, size = {}) => {
+  ipcMain6.handle("agrippa:terminal:resize", (_event, id, size = {}) => {
     const sessionInfo = terminalSessions.get(String(id || ""));
     if (!sessionInfo) {
       return false;
@@ -20384,14 +20384,14 @@ function registerTerminalIpc({
     sessionInfo.pty.resize(cols, rows);
     return true;
   });
-  ipcMain6.handle("hermes:terminal:cwd", async (_event, id) => {
+  ipcMain6.handle("agrippa:terminal:cwd", async (_event, id) => {
     const sessionInfo = terminalSessions.get(String(id || ""));
     if (!sessionInfo) {
       return null;
     }
     return sessionInfo.sshScope !== void 0 ? null : readProcessCwd(sessionInfo.pty.pid);
   });
-  ipcMain6.handle("hermes:terminal:dispose", (_event, id) => disposeTerminalSession2(String(id || "")));
+  ipcMain6.handle("agrippa:terminal:dispose", (_event, id) => disposeTerminalSession2(String(id || "")));
   return { disposeTerminalSession: disposeTerminalSession2, disposeTerminalSessionsForSshScope, disposeAllTerminalSessions };
 }
 
@@ -20481,8 +20481,8 @@ async function waitForUpdateClearance(deps, options) {
 }
 
 // electron/update-remote.ts
-var OFFICIAL_REPO_HTTPS_URL = "https://github.com/NousResearch/hermes-agent.git";
-var OFFICIAL_REPO_CANONICAL = "github.com/nousresearch/hermes-agent";
+var OFFICIAL_REPO_HTTPS_URL = "https://github.com/NousResearch/agrippa-runtime.git";
+var OFFICIAL_REPO_CANONICAL = "github.com/nousresearch/agrippa-runtime";
 function canonicalGitHubRemote(url) {
   if (!url) {
     return "";
@@ -20609,13 +20609,13 @@ function stagedFileMtimeMs(candidate) {
     return null;
   }
 }
-function resolveStagedUpdaterBinary(hermesHome, deps = {}) {
+function resolveStagedUpdaterBinary(agrippaHome, deps = {}) {
   const isWindows = deps.isWindows ?? process.platform === "win32";
   if (!isWindows) {
     return null;
   }
   const fileExists2 = deps.fileExists ?? stagedFileExists;
-  const candidate = path23.join(hermesHome, "hermes-setup.exe");
+  const candidate = path23.join(agrippaHome, "agrippa-setup.exe");
   return fileExists2(candidate) ? candidate : null;
 }
 function stagedUpdaterSupportsPrewrittenMarker(candidate, deps = {}) {
@@ -20686,7 +20686,7 @@ import path24 from "node:path";
 import { promisify } from "node:util";
 var execFileAsync = promisify(execFile8);
 var SCAN_TIMEOUT_MS = 6e4;
-var SCAN_MODULE = "hermes_cli._scan_venv_blockers";
+var SCAN_MODULE = "agrippa_cli._scan_venv_blockers";
 function classifyVenvBlocker(process3, hints) {
   const moduleMatch = process3.cmdline.match(/(?:^|\s)-m\s+http\.server(?:\s+(\d{1,5}))?(?:\s|$)/i);
   const isPython = /^python(?:w)?(?:\.exe)?$/i.test(process3.name);
@@ -20728,7 +20728,7 @@ async function stopSafeVenvBlockers(updateRoot, result, execOverride, resolvePyt
     try {
       await execFn(
         pythonPath,
-        ["-m", "hermes_cli._scan_venv_blockers", "--terminate-safe", String(process3.pid), String(process3.createTime)],
+        ["-m", "agrippa_cli._scan_venv_blockers", "--terminate-safe", String(process3.pid), String(process3.createTime)],
         { cwd: updateRoot, windowsHide: true, timeout: 1e4, maxBuffer: 256 * 1024 }
       );
       stopped.push(process3.pid);
@@ -20824,7 +20824,7 @@ function resolveVenvPython(updateRoot) {
 }
 function formatBlockerMessage(result) {
   const lines = [
-    "Update aborted: another Hermes process is using this installation.",
+    "Update aborted: another Agrippa process is using this installation.",
     "",
     "These processes must be stopped before updating:",
     ""
@@ -20846,7 +20846,7 @@ function formatProbeFailedMessage(error) {
   const timeoutDetail = error?.startsWith("timed out after") ? `
 
 The verification scan ${error}; no blocking process was confirmed.` : "";
-  return "Update aborted: Desktop could not verify the Hermes installation is free." + timeoutDetail + "\n\nClose other Hermes windows and terminals, then retry.  If the problem\npersists, run `hermes update` in a terminal for detailed diagnostics.";
+  return "Update aborted: Desktop could not verify the Agrippa installation is free." + timeoutDetail + "\n\nClose other Agrippa windows and terminals, then retry.  If the problem\npersists, run `agrippa update` in a terminal for detailed diagnostics.";
 }
 
 // electron/venv-holder-select.ts
@@ -20854,7 +20854,7 @@ function hasWindowsPathPrefix(exePath, venvScriptsDir) {
   const prefix = `${venvScriptsDir}\\`;
   return exePath.length >= prefix.length && exePath.slice(0, prefix.length).toLowerCase() === prefix.toLowerCase();
 }
-function isHermesOwnedVenvDaemon(exePath, cmdline, venvScriptsDir) {
+function isAgrippaOwnedVenvDaemon(exePath, cmdline, venvScriptsDir) {
   if (!exePath || !cmdline) {
     return false;
   }
@@ -20948,7 +20948,7 @@ async function queryGallery(payload, { maxBytes = 4 * 1024 * 1024 } = {}) {
       Accept: "application/json;api-version=3.0-preview.1",
       "Content-Type": "application/json",
       "Content-Length": Buffer.byteLength(body),
-      "User-Agent": "Hermes-Desktop"
+      "User-Agent": "Agrippa-Desktop"
     },
     body,
     maxBytes
@@ -21074,7 +21074,7 @@ async function fetchMarketplaceThemes(id) {
     throw new Error('Expected a Marketplace id like "publisher.extension".');
   }
   const { displayName, vsixUrl } = await resolveExtension(trimmed2);
-  const vsix = await request(vsixUrl, { headers: { "User-Agent": "Hermes-Desktop" } });
+  const vsix = await request(vsixUrl, { headers: { "User-Agent": "Agrippa-Desktop" } });
   const themes = extractThemes(vsix);
   return { extensionId: trimmed2, displayName, themes };
 }
@@ -21321,7 +21321,7 @@ function createWakeIndicatorWindowController({
     if (!window2 || window2.isDestroyed()) {
       return;
     }
-    window2.webContents.send("hermes:wake-indicator:state", state);
+    window2.webContents.send("agrippa:wake-indicator:state", state);
   };
   const spawn7 = () => {
     const next = new BrowserWindow({
@@ -21433,11 +21433,11 @@ function enumerationFailureNote(platform, env2, detail) {
     return detail ? `Could not enumerate windows: ${detail}` : "Could not enumerate windows on this system.";
   }
   if (env2.HYPRLAND_INSTANCE_SIGNATURE) {
-    return "Could not enumerate windows: Hyprland did not answer on its IPC socket. Check that `hyprctl clients` works from the same session Hermes is running in.";
+    return "Could not enumerate windows: Hyprland did not answer on its IPC socket. Check that `hyprctl clients` works from the same session Agrippa is running in.";
   }
   const wayland = env2.XDG_SESSION_TYPE === "wayland" || Boolean(env2.WAYLAND_DISPLAY) && !env2.DISPLAY;
   if (wayland) {
-    return "Could not enumerate windows: this is a Wayland session, and Wayland does not let an application see other applications\u2019 windows. Log in to an X11/Xorg session, or run Hermes under XWayland with DISPLAY set.";
+    return "Could not enumerate windows: this is a Wayland session, and Wayland does not let an application see other applications\u2019 windows. Log in to an X11/Xorg session, or run Agrippa under XWayland with DISPLAY set.";
   }
   return "Could not enumerate windows: this needs the xprop and xwininfo commands (the x11-utils package on Debian/Ubuntu, xorg-x11-utils on Fedora).";
 }
@@ -21522,7 +21522,7 @@ async function readWindowBelow(selfPid, selfBounds, titlesAvailable) {
     window: below ? { app: below.app, bounds: below.bounds, id: below.id, title: below.title } : null
   };
   if (process.platform === "darwin" && !titlesAvailable) {
-    result.note = "Window titles are hidden: macOS reveals other apps\u2019 titles only with the Screen Recording permission, which Hermes does not request for this.";
+    result.note = "Window titles are hidden: macOS reveals other apps\u2019 titles only with the Screen Recording permission, which Agrippa does not request for this.";
   }
   return result;
 }
@@ -21699,7 +21699,7 @@ function bindGeometryPersistence(win, schedule) {
   }
 }
 
-// electron/windows-hermes-path.ts
+// electron/windows-agrippa-path.ts
 import fs27 from "node:fs";
 import path26 from "node:path";
 function buildPathExtCandidates(pathext, isWindows) {
@@ -21709,7 +21709,7 @@ function buildPathExtCandidates(pathext, isWindows) {
   return [...(pathext || ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean), ""];
 }
 function chooseUpdaterArgs(signals, branch) {
-  const canRunUpdater = signals.hasVenvHermes && signals.hasVenvPython;
+  const canRunUpdater = signals.hasVenvAgrippa && signals.hasVenvPython;
   return canRunUpdater ? ["--update", "--branch", branch] : ["--repair", "--branch", branch];
 }
 function getVenvSitePackagesEntries(venvRoot, opts = {}) {
@@ -21755,17 +21755,17 @@ function getVenvSitePackagesEntries(venvRoot, opts = {}) {
   }
   return entries;
 }
-function resolveVenvHermesCommand(command, backendArgs, deps) {
+function resolveVenvAgrippaCommand(command, backendArgs, deps) {
   const {
     isWindows,
     isCommandScript: isCommandScript2,
     fileExists: fileExists2,
     directoryExists: directoryExists2,
-    canImportHermesCli: canImportHermesCli2,
+    canImportAgrippaCli: canImportAgrippaCli2,
     getVenvPython: getVenvPython2,
     getVenvSitePackagesEntries: getVenvSitePackagesEntries2,
     buildDesktopBackendEnv: buildDesktopBackendEnv2,
-    hermesHome,
+    agrippaHome,
     resolvePath,
     dirname,
     basename,
@@ -21775,7 +21775,7 @@ function resolveVenvHermesCommand(command, backendArgs, deps) {
     return null;
   }
   const resolved = resolvePath(String(command));
-  if (!/^hermes(?:\.exe)?$/i.test(basename(resolved))) {
+  if (!/^agrippa(?:\.exe)?$/i.test(basename(resolved))) {
     return null;
   }
   const scriptsDir = dirname(resolved);
@@ -21788,23 +21788,23 @@ function resolveVenvHermesCommand(command, backendArgs, deps) {
     return null;
   }
   const root = dirname(venvRoot);
-  if (!canImportHermesCli2(python, {
+  if (!canImportAgrippaCli2(python, {
     env: {
       PYTHONPATH: [...directoryExists2(root) ? [root] : [], process.env.PYTHONPATH].filter((entry) => Boolean(entry)).join(path26.delimiter)
     }
   })) {
     rememberLog2?.(
-      `Ignoring venv Hermes at ${python}: runtime import probe failed (broken/partial venv); falling through to bootstrap.`
+      `Ignoring venv Agrippa at ${python}: runtime import probe failed (broken/partial venv); falling through to bootstrap.`
     );
     return null;
   }
   return {
-    label: `existing Hermes Python at ${python}`,
+    label: `existing Agrippa Python at ${python}`,
     command: python,
-    args: ["-m", "hermes_cli.main", ...backendArgs],
+    args: ["-m", "agrippa_cli.main", ...backendArgs],
     bootstrap: false,
     env: buildDesktopBackendEnv2({
-      hermesHome,
+      agrippaHome,
       pythonPathEntries: [...directoryExists2(root) ? [root] : [], ...getVenvSitePackagesEntries2(venvRoot)],
       venvRoot
     }),
@@ -22188,7 +22188,7 @@ function readWslWindowsClipboardImage({
 }
 
 // electron/zoom.ts
-var ZOOM_STORAGE_KEY = "hermes:desktop:zoomLevel";
+var ZOOM_STORAGE_KEY = "agrippa:desktop:zoomLevel";
 var ZOOM_FACTOR_BASE = 1.2;
 var MIN_ZOOM_LEVEL = -9;
 var MAX_ZOOM_LEVEL = 9;
@@ -22212,7 +22212,7 @@ function percentToZoomLevel(percent) {
 function applyZoomLevel(webContents, level) {
   const clamped = clampZoomLevel(level);
   webContents.setZoomLevel(clamped);
-  webContents.send("hermes:zoom:changed", { level: clamped, percent: zoomLevelToPercent(clamped) });
+  webContents.send("agrippa:zoom:changed", { level: clamped, percent: zoomLevelToPercent(clamped) });
   return clamped;
 }
 var ZOOM_RESIZE_REASSERT_DELAY_MS = 100;
@@ -22299,13 +22299,13 @@ function zoomWiringForWindowKind(kind) {
 }
 
 // electron/main.ts
-var USER_DATA_OVERRIDE = process.env.HERMES_DESKTOP_USER_DATA_DIR;
+var USER_DATA_OVERRIDE = process.env.AGRIPPA_DESKTOP_USER_DATA_DIR;
 if (USER_DATA_OVERRIDE) {
   const resolvedUserData = path29.resolve(USER_DATA_OVERRIDE);
   fs29.mkdirSync(resolvedUserData, { recursive: true });
   app3.setPath("userData", resolvedUserData);
 }
-var DEV_SERVER = process.env.HERMES_DESKTOP_DEV_SERVER;
+var DEV_SERVER = process.env.AGRIPPA_DESKTOP_DEV_SERVER;
 var IS_PACKAGED = app3.isPackaged || Boolean(true);
 var IS_MAC2 = process.platform === "darwin";
 var IS_WINDOWS3 = process.platform === "win32";
@@ -22321,7 +22321,7 @@ if (REMOTE_DISPLAY_REASON) {
   app3.disableHardwareAcceleration();
   app3.commandLine.appendSwitch("disable-gpu-compositing");
   console.log(
-    `[hermes] remote display detected (${REMOTE_DISPLAY_REASON}); disabling GPU hardware acceleration to prevent flicker`
+    `[agrippa] remote display detected (${REMOTE_DISPLAY_REASON}); disabling GPU hardware acceleration to prevent flicker`
   );
 }
 var DEV_CDP = resolveDevCdpPort({ env: process.env, isPackaged: IS_PACKAGED, devServer: DEV_SERVER });
@@ -22329,27 +22329,27 @@ if (DEV_CDP.port) {
   app3.commandLine.appendSwitch("remote-debugging-port", String(DEV_CDP.port));
   app3.commandLine.appendSwitch("remote-debugging-address", "127.0.0.1");
   console.log(
-    `[hermes] renderer debugging on http://127.0.0.1:${DEV_CDP.port} \u2014 anything that can reach it can run code in the renderer. HERMES_DESKTOP_CDP_PORT=off to disable.`
+    `[agrippa] renderer debugging on http://127.0.0.1:${DEV_CDP.port} \u2014 anything that can reach it can run code in the renderer. AGRIPPA_DESKTOP_CDP_PORT=off to disable.`
   );
 } else {
   const why = describeDevCdpDecision(DEV_CDP);
   if (why) {
-    console.warn(`[hermes] ${why}`);
+    console.warn(`[agrippa] ${why}`);
   }
 }
 if (IS_WSL && !REMOTE_DISPLAY_REASON && fs29.existsSync("/dev/dxg")) {
   app3.commandLine.appendSwitch("ignore-gpu-blocklist");
   app3.commandLine.appendSwitch("enable-gpu-rasterization");
   app3.commandLine.appendSwitch("enable-zero-copy");
-  console.log("[hermes] WSL GPU passthrough (/dev/dxg) detected; enabling GPU acceleration");
+  console.log("[agrippa] WSL GPU passthrough (/dev/dxg) detected; enabling GPU acceleration");
 }
 var PASSWORD_STORE = resolveLinuxPasswordStore();
 if (PASSWORD_STORE.warning) {
-  console.warn(`[hermes] ${PASSWORD_STORE.warning}`);
+  console.warn(`[agrippa] ${PASSWORD_STORE.warning}`);
 }
 if (PASSWORD_STORE.store) {
   app3.commandLine.appendSwitch("password-store", PASSWORD_STORE.store);
-  console.log(`[hermes] using password-store backend: ${PASSWORD_STORE.store}`);
+  console.log(`[agrippa] using password-store backend: ${PASSWORD_STORE.store}`);
 }
 var windowsSandboxFallbackActive = false;
 var windowsSandboxFallbackSticky = false;
@@ -22362,9 +22362,9 @@ if (IS_WINDOWS3) {
     const exeDir = path29.dirname(process.execPath);
     const acl = grantAllApplicationPackagesAcl(exeDir, { execFileSync: execFileSync7 });
     if (acl.ok) {
-      console.log(`[hermes] granted ALL APPLICATION PACKAGES RX on ${exeDir} (#38216)`);
+      console.log(`[agrippa] granted ALL APPLICATION PACKAGES RX on ${exeDir} (#38216)`);
     } else if (acl.error && acl.error !== "missing-target-or-exec") {
-      console.warn(`[hermes] AppContainer ACL grant failed on ${exeDir}: ${acl.error}`);
+      console.warn(`[agrippa] AppContainer ACL grant failed on ${exeDir}: ${acl.error}`);
     }
   }
   const sandboxDecision = decideWindowsSandboxLaunch({
@@ -22382,7 +22382,7 @@ if (IS_WINDOWS3) {
     app3.commandLine.appendSwitch("no-sandbox");
     process.env.ELECTRON_DISABLE_SANDBOX = "1";
     console.log(
-      `[hermes] Windows sandbox fallback enabled (${sandboxDecision.reason}); launching with --no-sandbox (#38216)`
+      `[agrippa] Windows sandbox fallback enabled (${sandboxDecision.reason}); launching with --no-sandbox (#38216)`
     );
   }
   writeSandboxMarker(windowsUserData, sandboxDecision.nextMarker);
@@ -22403,17 +22403,17 @@ if (IS_WINDOWS3) {
     } catch {
     }
     console.warn(
-      `[hermes] Windows GPU sandbox crashed (exit=${details?.exitCode}); relaunching once with --no-sandbox (#38216)`
+      `[agrippa] Windows GPU sandbox crashed (exit=${details?.exitCode}); relaunching once with --no-sandbox (#38216)`
     );
     try {
       app3.relaunch({ args: buildNoSandboxRelaunchArgs(process.argv.slice(1)) });
       void exitAfterBackendShutdown(0);
     } catch (error) {
-      console.error(`[hermes] --no-sandbox relaunch failed: ${error?.message || error}`);
+      console.error(`[agrippa] --no-sandbox relaunch failed: ${error?.message || error}`);
     }
   });
 }
-ipcMain7.handle("hermes:get-remote-display-reason", () => REMOTE_DISPLAY_REASON);
+ipcMain7.handle("agrippa:get-remote-display-reason", () => REMOTE_DISPLAY_REASON);
 app3.commandLine.appendSwitch("disable-renderer-backgrounding");
 var SOURCE_REPO_ROOT = path29.resolve(APP_ROOT, "../..");
 var INSTALL_STAMP_SCHEMA_VERSION = 1;
@@ -22429,7 +22429,7 @@ function loadInstallStamp() {
       if (parsed && typeof parsed === "object" && typeof parsed.commit === "string" && parsed.commit.length >= 7) {
         if (parsed.schemaVersion !== INSTALL_STAMP_SCHEMA_VERSION) {
           console.warn(
-            `[hermes] install-stamp.json schemaVersion ${parsed.schemaVersion} != expected ${INSTALL_STAMP_SCHEMA_VERSION}; ignoring`
+            `[agrippa] install-stamp.json schemaVersion ${parsed.schemaVersion} != expected ${INSTALL_STAMP_SCHEMA_VERSION}; ignoring`
           );
           continue;
         }
@@ -22444,7 +22444,7 @@ function loadInstallStamp() {
         });
       }
     } catch (e) {
-      console.warn(`[hermes] install-stamp.json found at ${p2} , but parsing failed with ${e}`);
+      console.warn(`[agrippa] install-stamp.json found at ${p2} , but parsing failed with ${e}`);
     }
   }
   return null;
@@ -22452,44 +22452,44 @@ function loadInstallStamp() {
 var INSTALL_STAMP = loadInstallStamp();
 if (INSTALL_STAMP) {
   console.log(
-    `[hermes] install stamp: ${INSTALL_STAMP.commit.slice(0, 12)}${INSTALL_STAMP.branch ? ` (${INSTALL_STAMP.branch})` : ""}${INSTALL_STAMP.dirty ? " [DIRTY]" : ""} from ${INSTALL_STAMP.source || "unknown"}`
+    `[agrippa] install stamp: ${INSTALL_STAMP.commit.slice(0, 12)}${INSTALL_STAMP.branch ? ` (${INSTALL_STAMP.branch})` : ""}${INSTALL_STAMP.dirty ? " [DIRTY]" : ""} from ${INSTALL_STAMP.source || "unknown"}`
   );
 } else if (IS_PACKAGED) {
   console.error(
-    "[hermes] WARNING: no install-stamp.json found in packaged build. First-launch bootstrap will not have a pinned ref to install."
+    "[agrippa] WARNING: no install-stamp.json found in packaged build. First-launch bootstrap will not have a pinned ref to install."
   );
 }
-function resolveHermesHome2() {
-  if (process.env.HERMES_HOME) {
-    return normalizeHermesHomeRoot(process.env.HERMES_HOME);
+function resolveAgrippaHome2() {
+  if (process.env.AGRIPPA_HOME) {
+    return normalizeAgrippaHomeRoot(process.env.AGRIPPA_HOME);
   }
   if (USER_DATA_OVERRIDE) {
-    return path29.join(path29.resolve(USER_DATA_OVERRIDE), "hermes-home");
+    return path29.join(path29.resolve(USER_DATA_OVERRIDE), "agrippa-home");
   }
   if (IS_WINDOWS3) {
-    const fromRegistry = readWindowsUserEnvVar("HERMES_HOME");
+    const fromRegistry = readWindowsUserEnvVar("AGRIPPA_HOME");
     if (fromRegistry) {
-      return normalizeHermesHomeRoot(fromRegistry);
+      return normalizeAgrippaHomeRoot(fromRegistry);
     }
   }
   if (IS_WINDOWS3 && process.env.LOCALAPPDATA) {
-    const localappdata = path29.join(process.env.LOCALAPPDATA, "hermes");
-    const legacy = path29.join(app3.getPath("home"), ".hermes");
+    const localappdata = path29.join(process.env.LOCALAPPDATA, "agrippa");
+    const legacy = path29.join(app3.getPath("home"), ".agrippa");
     if (!directoryExists(localappdata) && directoryExists(legacy)) {
       return legacy;
     }
     return localappdata;
   }
-  return path29.join(app3.getPath("home"), ".hermes");
+  return path29.join(app3.getPath("home"), ".agrippa");
 }
-var HERMES_HOME = resolveHermesHome2();
-function pathWithHermesManagedNode(...entries) {
-  const managed = hermesManagedNodePathEntries(HERMES_HOME).filter(directoryExists);
+var AGRIPPA_HOME = resolveAgrippaHome2();
+function pathWithAgrippaManagedNode(...entries) {
+  const managed = agrippaManagedNodePathEntries(AGRIPPA_HOME).filter(directoryExists);
   return [...managed, ...entries, process.env.PATH].filter(Boolean).join(path29.delimiter);
 }
-var ACTIVE_HERMES_ROOT = path29.join(HERMES_HOME, "hermes-agent");
-var VENV_ROOT = path29.join(ACTIVE_HERMES_ROOT, "venv");
-var BOOTSTRAP_COMPLETE_MARKER = path29.join(ACTIVE_HERMES_ROOT, ".hermes-bootstrap-complete");
+var ACTIVE_AGRIPPA_ROOT = path29.join(AGRIPPA_HOME, "agrippa-runtime");
+var VENV_ROOT = path29.join(ACTIVE_AGRIPPA_ROOT, "venv");
+var BOOTSTRAP_COMPLETE_MARKER = path29.join(ACTIVE_AGRIPPA_ROOT, ".agrippa-bootstrap-complete");
 var BOOTSTRAP_MARKER_SCHEMA_VERSION = 1;
 var DESKTOP_CONNECTION_CONFIG_PATH = path29.join(app3.getPath("userData"), "connection.json");
 var DESKTOP_CONNECTIONS_REGISTRY_PATH = path29.join(app3.getPath("userData"), "connections.json");
@@ -22501,24 +22501,24 @@ var DESKTOP_MANAGED_SSH_RECOVERY_PATH = path29.join(app3.getPath("userData"), "m
 var DESKTOP_PROFILE_CONFIG_PATH = path29.join(app3.getPath("userData"), "active-profile.json");
 var PROFILE_NAME_RE2 = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 var DEFAULT_UPDATE_BRANCH = "main";
-var DESKTOP_LOG_PATH = path29.join(HERMES_HOME, "logs", "desktop.log");
+var DESKTOP_LOG_PATH = path29.join(AGRIPPA_HOME, "logs", "desktop.log");
 var DESKTOP_LOG_FLUSH_MS = 120;
 var DESKTOP_LOG_BUFFER_MAX_CHARS = 64 * 1024;
 var DESKTOP_LOG_MAX_BYTES = 10 * 1024 * 1024;
 var DESKTOP_LOG_BACKUP_COUNT = 3;
 var DESKTOP_LOG_DISCARD_BYTES = DESKTOP_LOG_MAX_BYTES * 4;
 var desktopLogBackupPath = (n) => `${DESKTOP_LOG_PATH}.${n}`;
-var BOOT_FAKE_MODE = process.env.HERMES_DESKTOP_BOOT_FAKE === "1";
-var BOOT_FAKE_ERROR = process.env.HERMES_DESKTOP_BOOT_FAKE_ERROR || "";
-var SKIP_QUIT_CONFIRM = process.env.HERMES_DESKTOP_SKIP_QUIT_CONFIRM === "1";
+var BOOT_FAKE_MODE = process.env.AGRIPPA_DESKTOP_BOOT_FAKE === "1";
+var BOOT_FAKE_ERROR = process.env.AGRIPPA_DESKTOP_BOOT_FAKE_ERROR || "";
+var SKIP_QUIT_CONFIRM = process.env.AGRIPPA_DESKTOP_SKIP_QUIT_CONFIRM === "1";
 var BOOT_FAKE_STEP_MS = (() => {
-  const raw = Number.parseInt(String(process.env.HERMES_DESKTOP_BOOT_FAKE_STEP_MS || ""), 10);
+  const raw = Number.parseInt(String(process.env.AGRIPPA_DESKTOP_BOOT_FAKE_STEP_MS || ""), 10);
   if (!Number.isFinite(raw) || raw <= 0) {
     return 650;
   }
   return Math.max(120, raw);
 })();
-var APP_NAME = process.env.HERMES_DESKTOP_APP_NAME || "Hermes";
+var APP_NAME = process.env.AGRIPPA_DESKTOP_APP_NAME || "Agrippa";
 var HUD_WINDOW_TITLE = `${APP_NAME} HUD`;
 var TITLEBAR_HEIGHT = 34;
 var MACOS_TRAFFIC_LIGHTS_HEIGHT = 14;
@@ -22766,11 +22766,11 @@ function previewFileMetadata(filePath, mimeType) {
 }
 app3.setName(APP_NAME);
 if (IS_WINDOWS3) {
-  app3.setAppUserModelId("com.nousresearch.hermes");
+  app3.setAppUserModelId("com.nousresearch.agrippa");
 }
 app3.setAboutPanelOptions({
   applicationName: APP_NAME,
-  applicationVersion: resolveHermesVersion(),
+  applicationVersion: resolveAgrippaVersion(),
   copyright: "Copyright \xA9 2026 Nous Research"
 });
 protocol.registerSchemesAsPrivileged([
@@ -22834,11 +22834,11 @@ var backendDialClaims = new BackendDialClaims();
 var softRehomeInProgress = false;
 var backendPool = /* @__PURE__ */ new Map();
 var profileDeletionGate = new ProfileDeletionGate();
-var POOL_MAX_BACKENDS = Math.max(1, Number(process.env.HERMES_DESKTOP_POOL_MAX) || 3);
-var POOL_IDLE_MS = Math.max(6e4, Number(process.env.HERMES_DESKTOP_POOL_IDLE_MS) || 10 * 6e4);
+var POOL_MAX_BACKENDS = Math.max(1, Number(process.env.AGRIPPA_DESKTOP_POOL_MAX) || 3);
+var POOL_IDLE_MS = Math.max(6e4, Number(process.env.AGRIPPA_DESKTOP_POOL_IDLE_MS) || 10 * 6e4);
 var POOL_KEEPALIVE_FRESH_MS = Math.max(
   12e4,
-  Number(process.env.HERMES_DESKTOP_POOL_KEEPALIVE_FRESH_MS) || 4 * 6e4
+  Number(process.env.AGRIPPA_DESKTOP_POOL_KEEPALIVE_FRESH_MS) || 4 * 6e4
 );
 var poolIdleReaper = null;
 var backendOrphanReapPromise = null;
@@ -22858,7 +22858,7 @@ var connectionRegistryCache = null;
 var connectionRegistryCacheMtime = null;
 var remoteHeaderRulesInstalled = false;
 var remoteWsHeaderStore = createRemoteWsHeaderStore();
-var hermesLog = [];
+var agrippaLog = [];
 var previewWatchers = /* @__PURE__ */ new Map();
 var previewShortcutActive = false;
 var desktopLogBuffer = "";
@@ -22869,7 +22869,7 @@ var bootProgressState = {
   error: null,
   fakeMode: BOOT_FAKE_MODE,
   isCloudBackendDown: false,
-  message: "Waiting to start Hermes backend",
+  message: "Waiting to start Agrippa backend",
   phase: "idle",
   progress: 0,
   retryable: false,
@@ -22971,9 +22971,9 @@ function rememberLog(chunk) {
   }
   const stamp = (/* @__PURE__ */ new Date()).toISOString();
   const lines = text.split(/\r?\n/).map((line) => formatDesktopLogLine(line, stamp));
-  hermesLog.push(...lines);
-  if (hermesLog.length > 300) {
-    hermesLog.splice(0, hermesLog.length - 300);
+  agrippaLog.push(...lines);
+  if (agrippaLog.length > 300) {
+    agrippaLog.splice(0, agrippaLog.length - 300);
   }
   desktopLogBuffer += `${lines.join("\n")}
 `;
@@ -23082,7 +23082,7 @@ function ensureWslWindowsFonts() {
   }
   try {
     const confDir = path29.join(app3.getPath("home"), ".config", "fontconfig", "conf.d");
-    const confPath = path29.join(confDir, "99-hermes-wsl-windows-fonts.conf");
+    const confPath = path29.join(confDir, "99-agrippa-wsl-windows-fonts.conf");
     let existing = "";
     try {
       existing = fs29.readFileSync(confPath, "utf8");
@@ -23128,7 +23128,7 @@ function broadcastBootProgress() {
   if (!webContents || webContents.isDestroyed()) {
     return;
   }
-  webContents.send("hermes:boot-progress", bootProgressState);
+  webContents.send("agrippa:boot-progress", bootProgressState);
 }
 var BOOTSTRAP_LOG_RING_MAX = 500;
 var bootstrapState = {
@@ -23203,7 +23203,7 @@ function broadcastBootstrapEvent(ev) {
   if (!webContents || webContents.isDestroyed()) {
     return;
   }
-  webContents.send("hermes:bootstrap:event", ev);
+  webContents.send("agrippa:bootstrap:event", ev);
 }
 function getBootstrapState() {
   return bootstrapState;
@@ -23226,7 +23226,7 @@ function promptFirstRunSetupChoice(backend) {
     type: "setup-choice",
     active: true,
     platform: backend.platform || process.platform,
-    activeRoot: backend.activeRoot || ACTIVE_HERMES_ROOT
+    activeRoot: backend.activeRoot || ACTIVE_AGRIPPA_ROOT
   });
 }
 function hideFirstRunSetupChoice() {
@@ -23337,11 +23337,11 @@ var UPDATE_WAIT_POLL_MS = 1e3;
 var UPDATE_HANDOFF_DWELL_MS = 2500;
 function updateGateDeps() {
   return {
-    hasLiveMarker: () => Boolean(readLiveUpdateMarker(HERMES_HOME)),
+    hasLiveMarker: () => Boolean(readLiveUpdateMarker(AGRIPPA_HOME)),
     isUpdateInFlight: () => updateInFlight
   };
 }
-var BUNDLE_SWAP_RELAUNCH_FLAG = "--hermes-bundle-swap-relaunched";
+var BUNDLE_SWAP_RELAUNCH_FLAG = "--agrippa-bundle-swap-relaunched";
 var BUNDLE_SWAP_RELAUNCH_FAILSAFE_MS = 15e3;
 function relaunchIntoSwappedBundle() {
   if (!IS_PACKAGED || process.argv.includes(BUNDLE_SWAP_RELAUNCH_FLAG)) {
@@ -23372,7 +23372,7 @@ async function waitForUpdateToFinish() {
       }
       await advanceBootProgress(
         "backend.update-wait",
-        "An update is finishing \u2014 Hermes will start automatically when it completes\u2026",
+        "An update is finishing \u2014 Agrippa will start automatically when it completes\u2026",
         12
       );
     },
@@ -23380,12 +23380,12 @@ async function waitForUpdateToFinish() {
     timeoutMs: UPDATE_WAIT_TIMEOUT_MS
   });
   try {
-    const result = readAndConsumeHandoffResult(HERMES_HOME);
+    const result = readAndConsumeHandoffResult(AGRIPPA_HOME);
     if (result && result.ok && result.manual) {
       rememberLog(`[updates] detached update finished with manual action (branch ${result.branch}): ${result.message}`);
       dialog.showMessageBox({
         type: "warning",
-        title: "Hermes update",
+        title: "Agrippa update",
         message: "The update finished, but needs one more step",
         detail: result.message
       });
@@ -23394,10 +23394,10 @@ async function waitForUpdateToFinish() {
     } else if (result) {
       rememberLog(`[updates] detached update FAILED (exit ${result.exitCode}): ${result.message}`);
       dialog.showErrorBox(
-        "Hermes update did not finish",
+        "Agrippa update did not finish",
         `${result.message}
 
-Details: ${path29.join(HERMES_HOME, "logs", "desktop-update-handoff.log")}`
+Details: ${path29.join(AGRIPPA_HOME, "logs", "desktop-update-handoff.log")}`
       );
     }
   } catch (err) {
@@ -23409,7 +23409,7 @@ Details: ${path29.join(HERMES_HOME, "logs", "desktop-update-handoff.log")}`
   if (outcome === "timeout") {
     rememberLog("[updates] update still in progress after wait timeout; starting backend anyway");
   } else if (relaunchIntoSwappedBundle()) {
-    await advanceBootProgress("backend.update-restart", "Restarting Hermes to load the updated app\u2026", 14);
+    await advanceBootProgress("backend.update-restart", "Restarting Agrippa to load the updated app\u2026", 14);
     await new Promise((resolve) => setTimeout(resolve, BUNDLE_SWAP_RELAUNCH_FAILSAFE_MS));
     rememberLog(
       `[updates] relaunch did not land within ${BUNDLE_SWAP_RELAUNCH_FAILSAFE_MS}ms; continuing with the current build`
@@ -23450,17 +23450,17 @@ function findOnPath(command) {
 function isCommandScript(command) {
   return IS_WINDOWS3 && /\.(cmd|bat)$/i.test(command || "");
 }
-function unwrapWindowsVenvHermesCommand(command, backendArgs) {
-  return resolveVenvHermesCommand(command, backendArgs, {
+function unwrapWindowsVenvAgrippaCommand(command, backendArgs) {
+  return resolveVenvAgrippaCommand(command, backendArgs, {
     isWindows: IS_WINDOWS3,
     isCommandScript,
     fileExists,
     directoryExists,
-    canImportHermesCli,
+    canImportAgrippaCli,
     getVenvPython,
     getVenvSitePackagesEntries,
     buildDesktopBackendEnv,
-    hermesHome: HERMES_HOME,
+    agrippaHome: AGRIPPA_HOME,
     resolvePath: (...segments) => path29.resolve(...segments),
     dirname: (p2) => path29.dirname(p2),
     basename: (p2) => path29.basename(p2),
@@ -23479,7 +23479,7 @@ function backendSupportsServe(backend) {
   let supported = null;
   if (backend.root) {
     try {
-      const src = fs29.readFileSync(path29.join(backend.root, "hermes_cli", "subcommands", "dashboard.py"), "utf8");
+      const src = fs29.readFileSync(path29.join(backend.root, "agrippa_cli", "subcommands", "dashboard.py"), "utf8");
       supported = sourceDeclaresServe(src);
     } catch {
       supported = null;
@@ -23490,11 +23490,11 @@ function backendSupportsServe(backend) {
       const prefix = backend.args && backend.args[0] === "-m" ? backend.args.slice(0, 2) : [];
       execProbeSync(backend.command, [...prefix, "serve", "--help"], {
         cwd: backend.root || void 0,
-        env: { ...process.env, HERMES_HOME, ...backend.env || {} },
+        env: { ...process.env, AGRIPPA_HOME, ...backend.env || {} },
         timeout: PROBE_TIMEOUT_MS,
         stdio: "ignore",
         // `.cmd`/`.bat` shim backends carry shell: true in their descriptor
-        // (see resolveHermesBackend step 4); execFileSync of a .cmd without
+        // (see resolveAgrippaBackend step 4); execFileSync of a .cmd without
         // shell throws EINVAL on modern Node, which the catch below would
         // mis-cache as "serve unsupported" for the process lifetime.
         shell: Boolean(backend.shell),
@@ -23542,11 +23542,11 @@ function looksLikeDesktopAppBinary(commandPath) {
   const resourcesDir = path29.join(path29.dirname(resolved), "resources");
   return fileExists(path29.join(resourcesDir, "app.asar")) || directoryExists(path29.join(resourcesDir, "app.asar.unpacked"));
 }
-function isHermesSourceRoot(root) {
-  return directoryExists(root) && fileExists(path29.join(root, "hermes_cli", "main.py"));
+function isAgrippaSourceRoot(root) {
+  return directoryExists(root) && fileExists(path29.join(root, "agrippa_cli", "main.py"));
 }
 function findPythonForRoot(root) {
-  const override = process.env.HERMES_DESKTOP_PYTHON;
+  const override = process.env.AGRIPPA_DESKTOP_PYTHON;
   if (override && fileExists(override)) {
     return override;
   }
@@ -23618,7 +23618,7 @@ function findSystemPython() {
           hiddenWindowsChildOptions({
             encoding: "utf8",
             stdio: ["ignore", "pipe", "ignore"],
-            // Bare interpreter startup — much lighter than the hermes-import
+            // Bare interpreter startup — much lighter than the agrippa-import
             // probes, but still python.exe under cold cache / AV scan, so
             // share the probe budget rather than running unbounded (this
             // synchronous exec previously had no timeout at all).
@@ -23676,8 +23676,8 @@ function resolveGitBinary() {
   const localAppData = process.env.LOCALAPPDATA || "";
   const candidates = [];
   if (localAppData) {
-    candidates.push(path29.join(localAppData, "hermes", "git", "cmd", "git.exe"));
-    candidates.push(path29.join(localAppData, "hermes", "git", "bin", "git.exe"));
+    candidates.push(path29.join(localAppData, "agrippa", "git", "cmd", "git.exe"));
+    candidates.push(path29.join(localAppData, "agrippa", "git", "bin", "git.exe"));
   }
   candidates.push(path29.join(process.env["ProgramFiles"] || "C:\\Program Files", "Git", "cmd", "git.exe"));
   candidates.push(path29.join(process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)", "Git", "cmd", "git.exe"));
@@ -23705,8 +23705,8 @@ function resolveGhBinary() {
   _ghBinaryCache = candidates.find(fileExists) || findOnPath("gh") || "gh";
   return _ghBinaryCache;
 }
-function recentHermesLog() {
-  return hermesLog.slice(-20).join("\n");
+function recentAgrippaLog() {
+  return agrippaLog.slice(-20).join("\n");
 }
 function readDesktopUpdateConfig() {
   try {
@@ -23769,11 +23769,11 @@ function writeZoomState(zoomLevel) {
 }
 function resolveUpdateRoot() {
   const candidates = [
-    process.env.HERMES_DESKTOP_HERMES_ROOT && path29.resolve(process.env.HERMES_DESKTOP_HERMES_ROOT),
-    !IS_PACKAGED && isHermesSourceRoot(SOURCE_REPO_ROOT) ? SOURCE_REPO_ROOT : null,
-    isHermesSourceRoot(ACTIVE_HERMES_ROOT) ? ACTIVE_HERMES_ROOT : null
+    process.env.AGRIPPA_DESKTOP_AGRIPPA_ROOT && path29.resolve(process.env.AGRIPPA_DESKTOP_AGRIPPA_ROOT),
+    !IS_PACKAGED && isAgrippaSourceRoot(SOURCE_REPO_ROOT) ? SOURCE_REPO_ROOT : null,
+    isAgrippaSourceRoot(ACTIVE_AGRIPPA_ROOT) ? ACTIVE_AGRIPPA_ROOT : null
   ].filter(Boolean);
-  return candidates.find((c3) => directoryExists(path29.join(c3, ".git"))) || candidates[0] || ACTIVE_HERMES_ROOT;
+  return candidates.find((c3) => directoryExists(path29.join(c3, ".git"))) || candidates[0] || ACTIVE_AGRIPPA_ROOT;
 }
 function runGit3(args, options = {}) {
   return new Promise((resolve, reject) => {
@@ -23811,7 +23811,7 @@ function emitUpdateProgress(payload) {
   const merged = { stage: "idle", message: "", percent: null, error: null, ...payload, at: Date.now() };
   rememberLog(`[updates] ${merged.stage}: ${merged.message || merged.error || ""}`);
   for (const window2 of BrowserWindow2.getAllWindows()) {
-    window2.webContents.send("hermes:updates:progress", merged);
+    window2.webContents.send("agrippa:updates:progress", merged);
   }
 }
 async function resolveHealedBranch(updateRoot, branch) {
@@ -23840,7 +23840,7 @@ async function checkUpdates() {
       supported: false,
       reason: "not-a-git-checkout",
       message: `${updateRoot} isn't a git checkout \u2014 desktop self-update only runs against a source install.`,
-      hermesRoot: updateRoot,
+      agrippaRoot: updateRoot,
       branch
     };
   }
@@ -23861,7 +23861,7 @@ async function checkUpdates() {
         branch,
         error: "fetch-failed",
         message: firstLine(target2.stderr) || "git ls-remote failed.",
-        hermesRoot: updateRoot,
+        agrippaRoot: updateRoot,
         fetchedAt: Date.now()
       };
     }
@@ -23878,7 +23878,7 @@ async function checkUpdates() {
       targetSha: targetSha2,
       commits: [],
       dirty: dirtyStr2.length > 0,
-      hermesRoot: updateRoot,
+      agrippaRoot: updateRoot,
       fetchedAt: Date.now()
     };
   }
@@ -23890,7 +23890,7 @@ async function checkUpdates() {
       branch,
       error: "fetch-failed",
       message: firstLine(fetched.stderr) || "git fetch failed.",
-      hermesRoot: updateRoot,
+      agrippaRoot: updateRoot,
       fetchedAt: Date.now()
     };
   }
@@ -23926,7 +23926,7 @@ async function checkUpdates() {
     targetSha,
     commits,
     dirty: dirtyStr.length > 0,
-    hermesRoot: updateRoot,
+    agrippaRoot: updateRoot,
     fetchedAt: Date.now()
   };
 }
@@ -23943,7 +23943,7 @@ async function fetchCompareBehindCount({ currentSha, originUrl, targetSha }) {
           headers: {
             Accept: "application/vnd.github+json",
             // GitHub requires a UA on api.github.com; requests without one 403.
-            "User-Agent": "hermes-desktop-update-check"
+            "User-Agent": "agrippa-desktop-update-check"
           },
           timeout: 1e4
         },
@@ -23990,7 +23990,7 @@ var isQuittingForHandoff = false;
 var quitPromptOpen = false;
 var quitConfirmedWithActiveWork = false;
 function resolveUpdaterBinary() {
-  return resolveStagedUpdaterBinary(HERMES_HOME, { fileExists, isWindows: IS_WINDOWS3 });
+  return resolveStagedUpdaterBinary(AGRIPPA_HOME, { fileExists, isWindows: IS_WINDOWS3 });
 }
 function repairMacUpdaterHelper(updater) {
   if (!IS_MAC2 || !updater) {
@@ -24013,8 +24013,8 @@ function repairMacUpdaterHelper(updater) {
     rememberLog(`[updates] macOS updater helper signature repair skipped: ${err.message}`);
   }
 }
-function venvHermesShimPath(updateRoot) {
-  return IS_WINDOWS3 ? path29.join(updateRoot, "venv", "Scripts", "hermes.exe") : path29.join(updateRoot, "venv", "bin", "hermes");
+function venvAgrippaShimPath(updateRoot) {
+  return IS_WINDOWS3 ? path29.join(updateRoot, "venv", "Scripts", "agrippa.exe") : path29.join(updateRoot, "venv", "bin", "agrippa");
 }
 function isShimLocked(shimPath) {
   if (!IS_WINDOWS3) {
@@ -24035,7 +24035,7 @@ function isShimLocked(shimPath) {
     }
   }
 }
-function killHermesOwnedVenvDaemons(updateRoot) {
+function killAgrippaOwnedVenvDaemons(updateRoot) {
   if (!IS_WINDOWS3) {
     return;
   }
@@ -24053,7 +24053,7 @@ function killHermesOwnedVenvDaemons(updateRoot) {
     );
     const parsed = JSON.parse(String(out || "[]"));
     holders = (Array.isArray(parsed) ? parsed : [parsed]).filter(
-      (p2) => isHermesOwnedVenvDaemon(p2?.ExecutablePath, p2?.CommandLine, scriptsDir)
+      (p2) => isAgrippaOwnedVenvDaemon(p2?.ExecutablePath, p2?.CommandLine, scriptsDir)
     );
   } catch {
     return;
@@ -24061,7 +24061,7 @@ function killHermesOwnedVenvDaemons(updateRoot) {
   for (const holder of holders) {
     const pid = Number(holder?.ProcessId);
     if (Number.isInteger(pid) && pid > 0) {
-      rememberLog(`[updates] stopping Hermes-owned venv daemon (hindsight) PID ${pid} before hand-off`);
+      rememberLog(`[updates] stopping Agrippa-owned venv daemon (hindsight) PID ${pid} before hand-off`);
       forceKillProcessTree(pid);
     }
   }
@@ -24218,14 +24218,14 @@ async function claimBackendChild(child, command, profile, nonce, outputTail = nu
     stopBackendChild2(child);
     await waitForBackendExit(child);
     throw new Error(
-      `Hermes backend (PID ${child.pid}) died before its identity could be recorded: ${decision.reason}${outputTail?.describe() ?? ""}`
+      `Agrippa backend (PID ${child.pid}) died before its identity could be recorded: ${decision.reason}${outputTail?.describe() ?? ""}`
     );
   }
   let startMarker;
   if (decision.action === "degrade") {
     startMarker = pidOnlyStartMarker(child.pid);
     rememberLog(
-      `WARNING: process start marker probe failed for live Hermes backend PID ${child.pid}; claiming with PID-only identity instead of stopping it: ${decision.reason}`
+      `WARNING: process start marker probe failed for live Agrippa backend PID ${child.pid}; claiming with PID-only identity instead of stopping it: ${decision.reason}`
     );
   } else {
     startMarker = decision.startMarker;
@@ -24243,18 +24243,18 @@ async function claimBackendChild(child, command, profile, nonce, outputTail = nu
       parentPid: process.pid,
       parentStartMarker: await desktopParentStartMarker()
     });
-    child.hermesBackendIdentity = identity;
+    child.agrippaBackendIdentity = identity;
     return identity;
   } catch (error) {
     stopBackendChild2(child);
     await waitForBackendExit(child);
     throw new Error(
-      `Could not persist ownership for the Hermes backend: ${error.message}${outputTail?.describe() ?? ""}`
+      `Could not persist ownership for the Agrippa backend: ${error.message}${outputTail?.describe() ?? ""}`
     );
   }
 }
 function releaseBackendChild(child) {
-  const identity = child?.hermesBackendIdentity;
+  const identity = child?.agrippaBackendIdentity;
   if (!identity) {
     return;
   }
@@ -24284,23 +24284,23 @@ async function releaseBackendLock(updateRoot, tag) {
   if (!IS_WINDOWS3) {
     return { unlocked: true };
   }
-  const hermesProcess = backendConnectionState.getProcess();
+  const agrippaProcess = backendConnectionState.getProcess();
   const initialPids = [];
-  if (hermesProcess && Number.isInteger(hermesProcess.pid)) {
-    initialPids.push(hermesProcess.pid);
+  if (agrippaProcess && Number.isInteger(agrippaProcess.pid)) {
+    initialPids.push(agrippaProcess.pid);
   }
   for (const entry of backendPool.values()) {
     if (entry.process && Number.isInteger(entry.process.pid)) {
       initialPids.push(entry.process.pid);
     }
   }
-  stopBackendTreesForUpdate(hermesProcess, {
+  stopBackendTreesForUpdate(agrippaProcess, {
     forceKillProcessTree,
     stopAllPoolBackends
   });
-  stopGatewayBeforeUpdate(venvHermesShimPath(updateRoot), HERMES_HOME);
-  killHermesOwnedVenvDaemons(updateRoot);
-  const shim = venvHermesShimPath(updateRoot);
+  stopGatewayBeforeUpdate(venvAgrippaShimPath(updateRoot), AGRIPPA_HOME);
+  killAgrippaOwnedVenvDaemons(updateRoot);
+  const shim = venvAgrippaShimPath(updateRoot);
   const gate = await waitForBackendRelease(
     initialPids,
     {
@@ -24308,9 +24308,9 @@ async function releaseBackendLock(updateRoot, tag) {
       isPidAlive: isPidAliveWindows,
       collectStragglerPids: () => {
         const stragglers = [];
-        const currentHermesProcess = backendConnectionState.getProcess();
-        if (currentHermesProcess && Number.isInteger(currentHermesProcess.pid)) {
-          stragglers.push(currentHermesProcess.pid);
+        const currentAgrippaProcess = backendConnectionState.getProcess();
+        if (currentAgrippaProcess && Number.isInteger(currentAgrippaProcess.pid)) {
+          stragglers.push(currentAgrippaProcess.pid);
         }
         for (const entry of backendPool.values()) {
           if (entry.process && Number.isInteger(entry.process.pid)) {
@@ -24347,25 +24347,25 @@ async function applyUpdates(opts = {}) {
     if (!updater) {
       const updateRoot2 = resolveUpdateRoot();
       if (!resolveUpdateScriptHandoff(updateRoot2)) {
-        let command = "hermes update";
+        let command = "agrippa update";
         try {
           const head = await runGit3(["rev-parse", "--abbrev-ref", "HEAD"], { cwd: updateRoot2 });
           const current = (head.stdout || "").trim();
           if (head.code === 0 && current && current !== "HEAD") {
             const branch2 = await resolveHealedBranch(updateRoot2, current);
             if (branch2 !== "main") {
-              command = `hermes update --branch ${branch2}`;
+              command = `agrippa update --branch ${branch2}`;
             }
           }
         } catch {
         }
         rememberLog(`[updates] no staged updater; surfacing manual \`${command}\` for CLI install at ${updateRoot2}`);
         emitUpdateProgress({ stage: "manual", message: command, percent: null });
-        return { ok: true, manual: true, command, hermesRoot: updateRoot2 };
+        return { ok: true, manual: true, command, agrippaRoot: updateRoot2 };
       }
       rememberLog("[updates] no staged updater; using repo hand-off script for CLI install");
     }
-    const handoffConflict = updateHandoffConflict(HERMES_HOME);
+    const handoffConflict = updateHandoffConflict(AGRIPPA_HOME);
     if (handoffConflict) {
       rememberLog(`[updates] refusing hand-off: ${handoffConflict.message}`);
       emitUpdateProgress({ stage: "error", message: handoffConflict.message, percent: null });
@@ -24373,7 +24373,7 @@ async function applyUpdates(opts = {}) {
     }
     emitUpdateProgress({
       stage: "restart",
-      message: "Updating Hermes \u2014 this window will close and the updater will open. Don\u2019t reopen Hermes yourself; it restarts automatically when the update finishes.",
+      message: "Updating Agrippa \u2014 this window will close and the updater will open. Don\u2019t reopen Agrippa yourself; it restarts automatically when the update finishes.",
       percent: 100
     });
     repairMacUpdaterHelper(updater);
@@ -24386,15 +24386,15 @@ async function applyUpdates(opts = {}) {
       updaterArgs.push("--target-app", targetApp);
     }
     const venvBin = path29.join(updateRoot, "venv", IS_WINDOWS3 ? "Scripts" : "bin");
-    preflightStateDb(HERMES_HOME, rememberLog);
+    preflightStateDb(AGRIPPA_HOME, rememberLog);
     const lock = await releaseBackendLockForUpdate(updateRoot);
     if (!lock.unlocked) {
-      const message = "Update aborted: another process is holding the Hermes install open (a second Hermes window or a terminal running hermes?). Close it and retry.";
+      const message = "Update aborted: another process is holding the Agrippa install open (a second Agrippa window or a terminal running agrippa?). Close it and retry.";
       emitUpdateProgress({ stage: "error", message, percent: null });
-      startHermes().catch(() => {
+      startAgrippa().catch(() => {
       });
       if (IS_WINDOWS3) {
-        startGatewaysAfterUpdateAbort(venvHermesShimPath(updateRoot));
+        startGatewaysAfterUpdateAbort(venvAgrippaShimPath(updateRoot));
       }
       return { ok: false, error: message };
     }
@@ -24419,18 +24419,18 @@ async function applyUpdates(opts = {}) {
         const message = formatBlockerMessage(scanOutcome.result);
         rememberLog(`[updates] venv-blocked: ${scanOutcome.result.processes.length} process(es) hold the install`);
         emitUpdateProgress({ stage: "error", message, percent: null });
-        startHermes().catch(() => {
+        startAgrippa().catch(() => {
         });
-        startGatewaysAfterUpdateAbort(venvHermesShimPath(updateRoot));
+        startGatewaysAfterUpdateAbort(venvAgrippaShimPath(updateRoot));
         return { ok: false, error: "venv-blocked", message, blockers: scanOutcome.result.processes };
       }
       if (scanOutcome.kind === "probe-failure") {
         const message = formatProbeFailedMessage(scanOutcome.error);
         rememberLog(`[updates] venv-blocker probe failed: ${scanOutcome.error}`);
         emitUpdateProgress({ stage: "error", message, percent: null });
-        startHermes().catch(() => {
+        startAgrippa().catch(() => {
         });
-        startGatewaysAfterUpdateAbort(venvHermesShimPath(updateRoot));
+        startGatewaysAfterUpdateAbort(venvAgrippaShimPath(updateRoot));
         return { ok: false, error: "venv-probe-failed", message };
       }
     }
@@ -24449,35 +24449,35 @@ async function applyUpdates(opts = {}) {
         process.execPath
       ]);
       child = spawnUpdaterProcess(wrapped.command, wrapped.args, {
-        cwd: HERMES_HOME,
+        cwd: AGRIPPA_HOME,
         env: {
           ...process.env,
-          HERMES_HOME,
-          HERMES_UPDATE_STARTED_AT: String(updateStartedAt),
-          PATH: pathWithHermesManagedNode(venvBin)
+          AGRIPPA_HOME,
+          AGRIPPA_UPDATE_STARTED_AT: String(updateStartedAt),
+          PATH: pathWithAgrippaManagedNode(venvBin)
         },
         detached: true,
         stdio: "ignore"
       });
       if (Number.isInteger(child.pid)) {
-        writeUpdateMarker(HERMES_HOME, child.pid, { startedAt: updateStartedAt });
+        writeUpdateMarker(AGRIPPA_HOME, child.pid, { startedAt: updateStartedAt });
       }
       rememberLog(
         `[updates] launched repo hand-off script: ${scriptHandoff.scriptPath} (branch ${branch}); exiting desktop to release venv shim`
       );
     } else {
       child = spawnUpdaterProcess(updater, updaterArgs, {
-        cwd: HERMES_HOME,
+        cwd: AGRIPPA_HOME,
         env: {
           ...process.env,
-          HERMES_HOME,
-          PATH: pathWithHermesManagedNode(venvBin)
+          AGRIPPA_HOME,
+          PATH: pathWithAgrippaManagedNode(venvBin)
         },
         detached: true,
         stdio: "ignore"
       });
       if (Number.isInteger(child.pid) && stagedUpdaterSupportsPrewrittenMarker(updater)) {
-        writeUpdateMarker(HERMES_HOME, child.pid);
+        writeUpdateMarker(AGRIPPA_HOME, child.pid);
       } else if (Number.isInteger(child.pid)) {
         rememberLog(
           `[updates] skipping marker pre-write: staged updater predates self-adopt (${updater}); it would refuse its own claim`
@@ -24490,13 +24490,13 @@ async function applyUpdates(opts = {}) {
     const dwellStartedAt = Date.now();
     const handoffOutcome = await observeUpdaterHandoff(child, UPDATE_HANDOFF_DWELL_MS);
     if (!handoffOutcome.ok) {
-      const message = `Update failed to start: ${handoffOutcome.message}. Hermes will keep running \u2014 try again, or run \`hermes update\` from a terminal.`;
+      const message = `Update failed to start: ${handoffOutcome.message}. Agrippa will keep running \u2014 try again, or run \`agrippa update\` from a terminal.`;
       rememberLog(`[updates] hand-off not viable, aborting quit: ${handoffOutcome.message}`);
       emitUpdateProgress({ stage: "error", message, percent: null });
-      startHermes().catch(() => {
+      startAgrippa().catch(() => {
       });
       if (IS_WINDOWS3) {
-        startGatewaysAfterUpdateAbort(venvHermesShimPath(updateRoot));
+        startGatewaysAfterUpdateAbort(venvAgrippaShimPath(updateRoot));
       }
       return { ok: false, error: "updater-spawn-failed", message };
     }
@@ -24520,7 +24520,7 @@ async function handOffWindowsBootstrapRecovery(reason) {
   if (!updater) {
     return false;
   }
-  const handoffConflict = updateHandoffConflict(HERMES_HOME);
+  const handoffConflict = updateHandoffConflict(AGRIPPA_HOME);
   if (handoffConflict) {
     rememberLog(`[bootstrap] refusing recovery hand-off: ${handoffConflict.message}`);
     isQuittingForHandoff = true;
@@ -24533,29 +24533,29 @@ async function handOffWindowsBootstrapRecovery(reason) {
   const { branch: configuredBranch } = readDesktopUpdateConfig();
   const branch = directoryExists(path29.join(updateRoot, ".git")) ? await resolveHealedBranch(updateRoot, configuredBranch || DEFAULT_UPDATE_BRANCH) : configuredBranch || DEFAULT_UPDATE_BRANCH;
   const venvBin = path29.join(updateRoot, "venv", IS_WINDOWS3 ? "Scripts" : "bin");
-  const venvHermes = path29.join(venvBin, IS_WINDOWS3 ? "hermes.exe" : "hermes");
+  const venvAgrippa = path29.join(venvBin, IS_WINDOWS3 ? "agrippa.exe" : "agrippa");
   const venvPython = path29.join(venvBin, IS_WINDOWS3 ? "python.exe" : "python");
   const updaterArgs = chooseUpdaterArgs(
     {
-      hasBootstrapMarker: fileExists(path29.join(updateRoot, ".hermes-bootstrap-complete")),
-      hasVenvHermes: fileExists(venvHermes),
+      hasBootstrapMarker: fileExists(path29.join(updateRoot, ".agrippa-bootstrap-complete")),
+      hasVenvAgrippa: fileExists(venvAgrippa),
       hasVenvPython: fileExists(venvPython)
     },
     branch
   );
   await releaseBackendLockForUpdate(updateRoot);
   const child = spawnUpdaterProcess(updater, updaterArgs, {
-    cwd: HERMES_HOME,
+    cwd: AGRIPPA_HOME,
     env: {
       ...process.env,
-      HERMES_HOME,
-      PATH: pathWithHermesManagedNode(venvBin)
+      AGRIPPA_HOME,
+      PATH: pathWithAgrippaManagedNode(venvBin)
     },
     detached: true,
     stdio: "ignore"
   });
   if (Number.isInteger(child.pid) && stagedUpdaterSupportsPrewrittenMarker(updater)) {
-    writeUpdateMarker(HERMES_HOME, child.pid);
+    writeUpdateMarker(AGRIPPA_HOME, child.pid);
   } else if (Number.isInteger(child.pid)) {
     rememberLog(
       `[bootstrap] skipping marker pre-write: staged updater predates self-adopt (${updater}); it would refuse its own claim`
@@ -24589,8 +24589,8 @@ function runningAppBundle() {
   }
   return dir.endsWith(".app") ? dir : null;
 }
-function preflightStateDb(hermesHome, rememberLog2) {
-  const stateDbPath = path29.join(hermesHome, "state.db");
+function preflightStateDb(agrippaHome, rememberLog2) {
+  const stateDbPath = path29.join(agrippaHome, "state.db");
   if (!fileExists(stateDbPath)) {
     rememberLog2("[updates] state.db pre-flight: not found (fresh install?)");
     return;
@@ -24613,19 +24613,19 @@ function preflightStateDb(hermesHome, rememberLog2) {
         );
       }
       const ts = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
-      const emergencyPath = path29.join(hermesHome, `state.db.pre-update-emergency-${ts}.bak`);
+      const emergencyPath = path29.join(agrippaHome, `state.db.pre-update-emergency-${ts}.bak`);
       try {
         fs29.copyFileSync(stateDbPath, emergencyPath);
         const emergStat = fs29.statSync(emergencyPath);
         rememberLog2(`[updates] emergency state.db backup: ${emergencyPath} (${emergStat.size} bytes)`);
         try {
-          const homeDir = fs29.readdirSync(hermesHome);
+          const homeDir = fs29.readdirSync(agrippaHome);
           const backups = homeDir.filter(
             (f) => f.startsWith("state.db.pre-update-emergency-") && f.endsWith(".bak") && f !== path29.basename(emergencyPath)
           ).sort().reverse();
           for (const old of backups.slice(2)) {
             try {
-              fs29.unlinkSync(path29.join(hermesHome, old));
+              fs29.unlinkSync(path29.join(agrippaHome, old));
             } catch {
             }
           }
@@ -24645,16 +24645,16 @@ async function applyUpdatesPosixHandoff(opts) {
   const updateRoot = resolveUpdateRoot();
   const handoff = resolvePosixScriptHandoff(updateRoot);
   if (!handoff) {
-    emitUpdateProgress({ stage: "manual", message: "hermes update", percent: null });
-    return { ok: true, manual: true, command: "hermes update", hermesRoot: updateRoot };
+    emitUpdateProgress({ stage: "manual", message: "agrippa update", percent: null });
+    return { ok: true, manual: true, command: "agrippa update", agrippaRoot: updateRoot };
   }
-  const handoffConflict = updateHandoffConflict(HERMES_HOME);
+  const handoffConflict = updateHandoffConflict(AGRIPPA_HOME);
   if (handoffConflict) {
     rememberLog(`[updates] refusing posix hand-off: ${handoffConflict.message}`);
     emitUpdateProgress({ stage: "error", message: handoffConflict.message, percent: null });
     return { ok: false, error: "update-already-running", message: handoffConflict.message };
   }
-  preflightStateDb(HERMES_HOME, rememberLog);
+  preflightStateDb(AGRIPPA_HOME, rememberLog);
   let branch = "main";
   try {
     const head = await runGit3(["rev-parse", "--abbrev-ref", "HEAD"], { cwd: updateRoot });
@@ -24681,29 +24681,29 @@ async function applyUpdatesPosixHandoff(opts) {
     }
   }
   const child = spawnUpdaterProcess(handoff.command, args, {
-    cwd: HERMES_HOME,
+    cwd: AGRIPPA_HOME,
     env: {
       ...process.env,
-      HERMES_HOME,
-      HERMES_UPDATE_STARTED_AT: String(updateStartedAt),
-      PATH: pathWithHermesManagedNode(path29.join(updateRoot, "venv", "bin"))
+      AGRIPPA_HOME,
+      AGRIPPA_UPDATE_STARTED_AT: String(updateStartedAt),
+      PATH: pathWithAgrippaManagedNode(path29.join(updateRoot, "venv", "bin"))
     },
     detached: true,
     stdio: "ignore"
   });
   if (Number.isInteger(child.pid)) {
-    writeUpdateMarker(HERMES_HOME, child.pid, { startedAt: updateStartedAt });
+    writeUpdateMarker(AGRIPPA_HOME, child.pid, { startedAt: updateStartedAt });
   }
   rememberLog(`[updates] launched posix hand-off: ${handoff.scriptPath} (branch ${branch}); quitting to hand off`);
   emitUpdateProgress({
     stage: "restart",
-    message: "Updating Hermes \u2014 this window will close. Don\u2019t reopen Hermes yourself; it restarts automatically when the update finishes.",
+    message: "Updating Agrippa \u2014 this window will close. Don\u2019t reopen Agrippa yourself; it restarts automatically when the update finishes.",
     percent: 100
   });
   const dwellStartedAt = Date.now();
   const handoffOutcome = await observeUpdaterHandoff(child, UPDATE_HANDOFF_DWELL_MS);
   if (!handoffOutcome.ok) {
-    const message = `Update failed to start: ${handoffOutcome.message}. Hermes will keep running \u2014 try again, or run \`hermes update\` from a terminal.`;
+    const message = `Update failed to start: ${handoffOutcome.message}. Agrippa will keep running \u2014 try again, or run \`agrippa update\` from a terminal.`;
     rememberLog(`[updates] posix hand-off not viable, aborting quit: ${handoffOutcome.message}`);
     emitUpdateProgress({ stage: "error", message, percent: null });
     return { ok: false, error: "updater-spawn-failed", message };
@@ -24729,9 +24729,9 @@ function readBootstrapMarker() {
 }
 function isActiveRuntimeUsable() {
   const venvPython = getVenvPython(VENV_ROOT);
-  return isHermesSourceRoot(ACTIVE_HERMES_ROOT) && fileExists(venvPython) && canImportHermesCli(venvPython, {
+  return isAgrippaSourceRoot(ACTIVE_AGRIPPA_ROOT) && fileExists(venvPython) && canImportAgrippaCli(venvPython, {
     env: {
-      PYTHONPATH: [ACTIVE_HERMES_ROOT, process.env.PYTHONPATH].filter(Boolean).join(path29.delimiter)
+      PYTHONPATH: [ACTIVE_AGRIPPA_ROOT, process.env.PYTHONPATH].filter(Boolean).join(path29.delimiter)
     }
   });
 }
@@ -24751,7 +24751,7 @@ function writeBootstrapMarker(payload) {
   return merged;
 }
 function resolveWebDist() {
-  const override = process.env.HERMES_DESKTOP_WEB_DIST;
+  const override = process.env.AGRIPPA_DESKTOP_WEB_DIST;
   if (override && directoryExists(path29.resolve(override))) {
     return path29.resolve(override);
   }
@@ -24762,7 +24762,7 @@ function resolveWebDist() {
   const fallback = path29.join(APP_ROOT, "dist");
   if (IS_PACKAGED && /app\.asar(?=$|[\\/])/.test(fallback) && !directoryExists(fallback)) {
     rememberLog(
-      `[web-dist] dashboard frontend dir resolved to an asar-internal path that is not a real directory: ${fallback}. Static routes will 404. Ensure dist/** is unpacked (asarUnpack) or set HERMES_DESKTOP_WEB_DIST.`
+      `[web-dist] dashboard frontend dir resolved to an asar-internal path that is not a real directory: ${fallback}. Static routes will 404. Ensure dist/** is unpacked (asarUnpack) or set AGRIPPA_DESKTOP_WEB_DIST.`
     );
   }
   return fallback;
@@ -24783,12 +24783,12 @@ function resolveRendererIndex() {
   }
   if (present.length > 0) {
     rememberLog(
-      `[renderer] every renderer bundle is incomplete (${present.join(", ")}). The last update replaced the app while its files were locked. Repair with: hermes desktop --force-build`
+      `[renderer] every renderer bundle is incomplete (${present.join(", ")}). The last update replaced the app while its files were locked. Repair with: agrippa desktop --force-build`
     );
     return present[0];
   }
   rememberLog(
-    `[renderer] index.html not found \u2014 the desktop app was packaged without a renderer bundle. Tried: ${candidates.join(", ")}. Rebuild with: hermes desktop --force-build`
+    `[renderer] index.html not found \u2014 the desktop app was packaged without a renderer bundle. Tried: ${candidates.join(", ")}. Rebuild with: agrippa desktop --force-build`
   );
   return candidates[0];
 }
@@ -24802,10 +24802,10 @@ function isPackagedInstallPath2(dir) {
     ]
   });
 }
-function resolveHermesCwd() {
+function resolveAgrippaCwd() {
   const candidates = [
     readDefaultProjectDir(),
-    process.env.HERMES_DESKTOP_CWD,
+    process.env.AGRIPPA_DESKTOP_CWD,
     IS_PACKAGED ? null : process.env.INIT_CWD,
     IS_PACKAGED ? null : process.cwd(),
     !IS_PACKAGED ? SOURCE_REPO_ROOT : null,
@@ -24828,7 +24828,7 @@ function resolveHermesCwd() {
 function sanitizeWorkspaceCwd(cwd) {
   const trimmed2 = typeof cwd === "string" ? cwd.trim() : "";
   if (!trimmed2 || isPackagedInstallPath2(trimmed2)) {
-    return { cwd: resolveHermesCwd(), sanitized: Boolean(trimmed2) };
+    return { cwd: resolveAgrippaCwd(), sanitized: Boolean(trimmed2) };
   }
   try {
     const resolved = path29.resolve(trimmed2);
@@ -24837,7 +24837,7 @@ function sanitizeWorkspaceCwd(cwd) {
     }
   } catch {
   }
-  return { cwd: resolveHermesCwd(), sanitized: Boolean(trimmed2) };
+  return { cwd: resolveAgrippaCwd(), sanitized: Boolean(trimmed2) };
 }
 var DEFAULT_PROJECT_DIR_CONFIG_FILENAME = "project-dir.json";
 function defaultProjectDirConfigPath() {
@@ -24879,9 +24879,9 @@ function createPythonBackend(root, label, backendArgs, options = {}) {
     kind: "python",
     label,
     command,
-    args: ["-m", "hermes_cli.main", ...backendArgs],
+    args: ["-m", "agrippa_cli.main", ...backendArgs],
     env: buildDesktopBackendEnv({
-      hermesHome: HERMES_HOME,
+      agrippaHome: AGRIPPA_HOME,
       pythonPathEntries: [root, ...getVenvSitePackagesEntries(venvRoot)],
       venvRoot
     }),
@@ -24895,29 +24895,29 @@ function createActiveBackend(backendArgs) {
   const command = fileExists(venvPython) ? venvPython : findSystemPython();
   return {
     kind: "python",
-    label: `Hermes at ${ACTIVE_HERMES_ROOT}`,
+    label: `Agrippa at ${ACTIVE_AGRIPPA_ROOT}`,
     command,
-    args: ["-m", "hermes_cli.main", ...backendArgs],
+    args: ["-m", "agrippa_cli.main", ...backendArgs],
     env: buildDesktopBackendEnv({
-      hermesHome: HERMES_HOME,
-      pythonPathEntries: [ACTIVE_HERMES_ROOT, ...getVenvSitePackagesEntries(VENV_ROOT)],
+      agrippaHome: AGRIPPA_HOME,
+      pythonPathEntries: [ACTIVE_AGRIPPA_ROOT, ...getVenvSitePackagesEntries(VENV_ROOT)],
       venvRoot: VENV_ROOT
     }),
-    root: ACTIVE_HERMES_ROOT,
+    root: ACTIVE_AGRIPPA_ROOT,
     bootstrap: true,
     shell: false
   };
 }
-function resolveHermesBackend(backendArgs) {
-  const overrideRoot = process.env.HERMES_DESKTOP_HERMES_ROOT && path29.resolve(process.env.HERMES_DESKTOP_HERMES_ROOT);
-  if (overrideRoot && isHermesSourceRoot(overrideRoot)) {
-    const backend = createPythonBackend(overrideRoot, `Hermes source at ${overrideRoot}`, backendArgs);
+function resolveAgrippaBackend(backendArgs) {
+  const overrideRoot = process.env.AGRIPPA_DESKTOP_AGRIPPA_ROOT && path29.resolve(process.env.AGRIPPA_DESKTOP_AGRIPPA_ROOT);
+  if (overrideRoot && isAgrippaSourceRoot(overrideRoot)) {
+    const backend = createPythonBackend(overrideRoot, `Agrippa source at ${overrideRoot}`, backendArgs);
     if (backend) {
       return backend;
     }
   }
-  if (!IS_PACKAGED && isHermesSourceRoot(SOURCE_REPO_ROOT)) {
-    const backend = createPythonBackend(SOURCE_REPO_ROOT, `Hermes source at ${SOURCE_REPO_ROOT}`, backendArgs);
+  if (!IS_PACKAGED && isAgrippaSourceRoot(SOURCE_REPO_ROOT)) {
+    const backend = createPythonBackend(SOURCE_REPO_ROOT, `Agrippa source at ${SOURCE_REPO_ROOT}`, backendArgs);
     if (backend) {
       return backend;
     }
@@ -24926,7 +24926,7 @@ function resolveHermesBackend(backendArgs) {
   if (activeRuntime.shouldUseActiveRuntime && !bootstrapRepairRequested) {
     if (!activeRuntime.hasValidMarker) {
       rememberLog(
-        `[bootstrap] Active Hermes runtime at ${ACTIVE_HERMES_ROOT} is usable but the bootstrap marker is missing or stale; skipping first-run bootstrap.`
+        `[bootstrap] Active Agrippa runtime at ${ACTIVE_AGRIPPA_ROOT} is usable but the bootstrap marker is missing or stale; skipping first-run bootstrap.`
       );
     }
     return createActiveBackend(backendArgs);
@@ -24934,37 +24934,37 @@ function resolveHermesBackend(backendArgs) {
   if (bootstrapRepairRequested) {
     rememberLog("[bootstrap] repair requested; bypassing the usable active runtime to re-run the installer");
   }
-  if (process.env.HERMES_DESKTOP_IGNORE_EXISTING !== "1") {
-    let hermesCommand = null;
-    const hermesOverride = process.env.HERMES_DESKTOP_HERMES;
-    if (hermesOverride) {
-      const resolvedOverride = findOnPath(hermesOverride);
+  if (process.env.AGRIPPA_DESKTOP_IGNORE_EXISTING !== "1") {
+    let agrippaCommand = null;
+    const agrippaOverride = process.env.AGRIPPA_DESKTOP_AGRIPPA;
+    if (agrippaOverride) {
+      const resolvedOverride = findOnPath(agrippaOverride);
       if (resolvedOverride) {
-        hermesCommand = resolvedOverride;
-      } else if (!isWindowsBinaryPathInWsl(hermesOverride, { isWsl: IS_WSL })) {
-        hermesCommand = hermesOverride;
+        agrippaCommand = resolvedOverride;
+      } else if (!isWindowsBinaryPathInWsl(agrippaOverride, { isWsl: IS_WSL })) {
+        agrippaCommand = agrippaOverride;
       } else {
-        rememberLog(`Ignoring Windows Hermes override under WSL: ${hermesOverride}`);
+        rememberLog(`Ignoring Windows Agrippa override under WSL: ${agrippaOverride}`);
       }
     } else {
-      hermesCommand = findOnPath("hermes");
+      agrippaCommand = findOnPath("agrippa");
     }
-    if (hermesCommand) {
-      if (looksLikeDesktopAppBinary(hermesCommand)) {
-        rememberLog(`Ignoring desktop app executable on PATH while resolving Hermes CLI: ${hermesCommand}`);
-        hermesCommand = null;
+    if (agrippaCommand) {
+      if (looksLikeDesktopAppBinary(agrippaCommand)) {
+        rememberLog(`Ignoring desktop app executable on PATH while resolving Agrippa CLI: ${agrippaCommand}`);
+        agrippaCommand = null;
       }
     }
-    if (hermesCommand) {
-      const unwrapped = unwrapWindowsVenvHermesCommand(hermesCommand, backendArgs);
+    if (agrippaCommand) {
+      const unwrapped = unwrapWindowsVenvAgrippaCommand(agrippaCommand, backendArgs);
       if (unwrapped) {
         return unwrapped;
       }
-      const shellForProbe = isCommandScript(hermesCommand);
-      if (shouldTrustHermesOverride(hermesOverride) || verifyHermesCli(hermesCommand, { shell: shellForProbe })) {
+      const shellForProbe = isCommandScript(agrippaCommand);
+      if (shouldTrustAgrippaOverride(agrippaOverride) || verifyAgrippaCli(agrippaCommand, { shell: shellForProbe })) {
         return {
-          label: `existing Hermes CLI at ${hermesCommand}`,
-          command: hermesCommand,
+          label: `existing Agrippa CLI at ${agrippaCommand}`,
+          command: agrippaCommand,
           args: backendArgs,
           bootstrap: false,
           env: {},
@@ -24973,35 +24973,35 @@ function resolveHermesBackend(backendArgs) {
         };
       }
       rememberLog(
-        `Ignoring existing Hermes CLI at ${hermesCommand}: --version probe failed; falling through to bootstrap.`
+        `Ignoring existing Agrippa CLI at ${agrippaCommand}: --version probe failed; falling through to bootstrap.`
       );
     }
   }
   const python = findSystemPython();
   if (python) {
-    if (canImportHermesCli(python)) {
+    if (canImportAgrippaCli(python)) {
       return {
         kind: "python",
-        label: `installed hermes_cli module via ${python}`,
+        label: `installed agrippa_cli module via ${python}`,
         command: python,
-        args: ["-m", "hermes_cli.main", ...backendArgs],
+        args: ["-m", "agrippa_cli.main", ...backendArgs],
         bootstrap: false,
         env: {},
         shell: false
       };
     }
-    rememberLog(`Ignoring system Python ${python}: hermes_cli is not importable; falling through to bootstrap.`);
+    rememberLog(`Ignoring system Python ${python}: agrippa_cli is not importable; falling through to bootstrap.`);
   }
   return {
     kind: "bootstrap-needed",
-    label: "Hermes Agent not installed yet; bootstrap required",
+    label: "Agrippa Runtime not installed yet; bootstrap required",
     command: null,
     args: backendArgs,
     bootstrap: true,
     env: {},
     shell: false,
     // Hints for the bootstrap runner / UI layer:
-    activeRoot: ACTIVE_HERMES_ROOT,
+    activeRoot: ACTIVE_AGRIPPA_ROOT,
     installStamp: INSTALL_STAMP,
     // may be null in dev
     isPackaged: IS_PACKAGED,
@@ -25014,10 +25014,10 @@ async function ensureRuntime(backend) {
     return backend;
   }
   if (backend.kind === "bootstrap-needed") {
-    rememberLog("[bootstrap] no Hermes install found; starting first-launch bootstrap");
+    rememberLog("[bootstrap] no Agrippa install found; starting first-launch bootstrap");
     if (await handOffWindowsBootstrapRecovery("bootstrap-needed")) {
       const handoffError = new Error(
-        "Hermes recovery was handed off to Hermes Setup. The desktop will restart when recovery completes."
+        "Agrippa recovery was handed off to Agrippa Setup. The desktop will restart when recovery completes."
       );
       handoffError.isBootstrapFailure = true;
       handoffError.bootstrapHandedOff = true;
@@ -25039,8 +25039,8 @@ async function ensureRuntime(backend) {
       installStamp: backend.installStamp,
       activeRoot: backend.activeRoot,
       sourceRepoRoot: SOURCE_REPO_ROOT,
-      hermesHome: HERMES_HOME,
-      logRoot: path29.join(HERMES_HOME, "logs"),
+      agrippaHome: AGRIPPA_HOME,
+      logRoot: path29.join(AGRIPPA_HOME, "logs"),
       abortSignal: bootstrapAbortController.signal,
       onEvent: (ev) => {
         try {
@@ -25056,7 +25056,7 @@ async function ensureRuntime(backend) {
     });
     bootstrapAbortController = null;
     if (bootstrapResult.cancelled) {
-      const cancelledError = new Error("Hermes install was cancelled.");
+      const cancelledError = new Error("Agrippa install was cancelled.");
       cancelledError.isBootstrapFailure = true;
       cancelledError.bootstrapCancelled = true;
       bootstrapFailure = cancelledError;
@@ -25064,7 +25064,7 @@ async function ensureRuntime(backend) {
     }
     if (!bootstrapResult.ok) {
       const bootstrapError = new Error(
-        `Hermes bootstrap failed${bootstrapResult.failedStage ? ` at stage '${bootstrapResult.failedStage}'` : ""}: ${bootstrapResult.error || "unknown error"}. Check ${path29.join(HERMES_HOME, "logs", "desktop.log")} for the full transcript.`
+        `Agrippa bootstrap failed${bootstrapResult.failedStage ? ` at stage '${bootstrapResult.failedStage}'` : ""}: ${bootstrapResult.error || "unknown error"}. Check ${path29.join(AGRIPPA_HOME, "logs", "desktop.log")} for the full transcript.`
       );
       bootstrapError.isBootstrapFailure = true;
       bootstrapError.failedStage = bootstrapResult.failedStage || null;
@@ -25072,29 +25072,29 @@ async function ensureRuntime(backend) {
       throw bootstrapError;
     }
     rememberLog("[bootstrap] bootstrap complete; marker written. Re-resolving backend.");
-    return ensureRuntime(resolveHermesBackend(backend.args));
+    return ensureRuntime(resolveAgrippaBackend(backend.args));
   }
-  if (!isHermesSourceRoot(ACTIVE_HERMES_ROOT)) {
+  if (!isAgrippaSourceRoot(ACTIVE_AGRIPPA_ROOT)) {
     throw new Error(
-      `Hermes install at ${ACTIVE_HERMES_ROOT} is missing or incomplete. Reinstall via the desktop installer or scripts/install.ps1.`
+      `Agrippa install at ${ACTIVE_AGRIPPA_ROOT} is missing or incomplete. Reinstall via the desktop installer or scripts/install.ps1.`
     );
   }
   if (IS_WINDOWS3 && !findGitBash2()) {
     throw new Error(
-      "Git for Windows is required for Hermes on Windows (provides Git Bash, which the agent's terminal tool uses). Install it from https://git-scm.com/download/win or run `winget install -e --id Git.Git`, then relaunch Hermes."
+      "Git for Windows is required for Agrippa on Windows (provides Git Bash, which the agent's terminal tool uses). Install it from https://git-scm.com/download/win or run `winget install -e --id Git.Git`, then relaunch Agrippa."
     );
   }
   const venvPython = getVenvPython(VENV_ROOT);
   if (!fileExists(venvPython)) {
     throw new Error(
-      `Hermes venv missing at ${VENV_ROOT}. Re-run the desktop installer or \`scripts/install.ps1\` to rebuild it.`
+      `Agrippa venv missing at ${VENV_ROOT}. Re-run the desktop installer or \`scripts/install.ps1\` to rebuild it.`
     );
   }
   backend.command = getVenvPython(VENV_ROOT);
-  backend.label = `Hermes at ${ACTIVE_HERMES_ROOT} (venv: ${VENV_ROOT})`;
+  backend.label = `Agrippa at ${ACTIVE_AGRIPPA_ROOT} (venv: ${VENV_ROOT})`;
   updateBootProgress({
     phase: "runtime.ready",
-    message: "Hermes runtime is ready",
+    message: "Agrippa runtime is ready",
     progress: 82,
     running: true,
     error: null
@@ -25102,7 +25102,7 @@ async function ensureRuntime(backend) {
   return backend;
 }
 function multipartBody(upload) {
-  const boundary = `----hermes-${crypto8.randomBytes(12).toString("hex")}`;
+  const boundary = `----agrippa-${crypto8.randomBytes(12).toString("hex")}`;
   const filename = String(upload.filename || "file").replace(/["\r\n]/g, "_");
   const body = Buffer.concat([
     Buffer.from(
@@ -25131,7 +25131,7 @@ function fetchJson(url, token, options = {}) {
       const agent = jsonAgentFor(parsed.protocol);
       const timeoutMs = resolveTimeoutMs(options.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS);
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-        reject(new Error(`Unsupported Hermes backend URL protocol: ${parsed.protocol}`));
+        reject(new Error(`Unsupported Agrippa backend URL protocol: ${parsed.protocol}`));
         return;
       }
       const req = client.request(
@@ -25143,7 +25143,7 @@ function fetchJson(url, token, options = {}) {
             ...headersForRemoteRequest(url),
             ...options.headers || {},
             "Content-Type": contentType,
-            "X-Hermes-Session-Token": token,
+            "X-Agrippa-Session-Token": token,
             // RFC 8252 native flow authenticates the gated gateway with a bearer
             // token instead of the loopback session-token header. When
             // ``options.bearer`` is set we send Authorization: Bearer <token>;
@@ -25172,7 +25172,7 @@ function fetchJson(url, token, options = {}) {
             if (looksHtml || contentType2.includes("text/html")) {
               reject(
                 new Error(
-                  `Expected JSON from ${url} but got HTML (status ${res.statusCode}). The endpoint is likely missing on the Hermes backend.`
+                  `Expected JSON from ${url} but got HTML (status ${res.statusCode}). The endpoint is likely missing on the Agrippa backend.`
                 )
               );
               return;
@@ -25187,7 +25187,7 @@ function fetchJson(url, token, options = {}) {
       );
       req.on("error", reject);
       req.setTimeout(timeoutMs, () => {
-        req.destroy(new Error(`Timed out connecting to Hermes backend after ${timeoutMs}ms`));
+        req.destroy(new Error(`Timed out connecting to Agrippa backend after ${timeoutMs}ms`));
       });
       requestState.bodySent = true;
       if (body) {
@@ -25208,7 +25208,7 @@ function downloadViaTokenToFile(url, token, ctx, options = {}) {
       return;
     }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      reject(new Error(`Unsupported Hermes backend URL protocol: ${parsed.protocol}`));
+      reject(new Error(`Unsupported Agrippa backend URL protocol: ${parsed.protocol}`));
       return;
     }
     const client = parsed.protocol === "https:" ? https4 : http4;
@@ -25219,7 +25219,7 @@ function downloadViaTokenToFile(url, token, ctx, options = {}) {
       {
         agent,
         method: "GET",
-        headers: options.bearer ? { Authorization: `Bearer ${options.bearer}` } : { "X-Hermes-Session-Token": token }
+        headers: options.bearer ? { Authorization: `Bearer ${options.bearer}` } : { "X-Agrippa-Session-Token": token }
       },
       (res) => {
         req.setTimeout(0);
@@ -25236,7 +25236,7 @@ function downloadViaTokenToFile(url, token, ctx, options = {}) {
     );
     req.on("error", reject);
     req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error(`Timed out connecting to Hermes backend after ${timeoutMs}ms`));
+      req.destroy(new Error(`Timed out connecting to Agrippa backend after ${timeoutMs}ms`));
     });
     req.end();
   });
@@ -25256,7 +25256,7 @@ function fetchPublicJson(url, options = {}) {
       const agent = jsonAgentFor(parsed.protocol);
       const timeoutMs = resolveTimeoutMs(options.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS);
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-        reject(new Error(`Unsupported Hermes backend URL protocol: ${parsed.protocol}`));
+        reject(new Error(`Unsupported Agrippa backend URL protocol: ${parsed.protocol}`));
         return;
       }
       const req = client.request(
@@ -25289,7 +25289,7 @@ function fetchPublicJson(url, options = {}) {
             if (looksHtml || contentType.includes("text/html")) {
               reject(
                 new Error(
-                  `Expected JSON from ${url} but got HTML (status ${res.statusCode}). The endpoint is likely missing on the Hermes backend.`
+                  `Expected JSON from ${url} but got HTML (status ${res.statusCode}). The endpoint is likely missing on the Agrippa backend.`
                 )
               );
               return;
@@ -25304,7 +25304,7 @@ function fetchPublicJson(url, options = {}) {
       );
       req.on("error", reject);
       req.setTimeout(timeoutMs, () => {
-        req.destroy(new Error(`Timed out connecting to Hermes backend after ${timeoutMs}ms`));
+        req.destroy(new Error(`Timed out connecting to Agrippa backend after ${timeoutMs}ms`));
       });
       requestState.bodySent = true;
       if (body) {
@@ -25455,7 +25455,7 @@ function getLinkTitleSession() {
   if (linkTitleSession || !app3.isReady()) {
     return linkTitleSession;
   }
-  linkTitleSession = session2.fromPartition("hermes:link-titles", { cache: false });
+  linkTitleSession = session2.fromPartition("agrippa:link-titles", { cache: false });
   linkTitleSession.webRequest.onBeforeRequest((details, callback) => {
     callback({ cancel: RENDER_TITLE_BLOCKED_RESOURCES.has(details.resourceType) });
   });
@@ -25766,7 +25766,7 @@ function expandUserPath(filePath) {
 }
 async function previewFileTarget(rawTarget, baseDir) {
   const raw = String(rawTarget || "").trim();
-  const base = baseDir ? path29.resolve(expandUserPath(baseDir)) : resolveHermesCwd();
+  const base = baseDir ? path29.resolve(expandUserPath(baseDir)) : resolveAgrippaCwd();
   let resolved = resolveRequestedPathForIpc(/^file:/i.test(raw) ? raw : expandUserPath(raw), {
     baseDir: base,
     purpose: "Preview target"
@@ -25845,7 +25845,7 @@ function sendPreviewFileChanged(payload) {
   if (!webContents || webContents.isDestroyed()) {
     return;
   }
-  webContents.send("hermes:preview-file-changed", payload);
+  webContents.send("agrippa:preview-file-changed", payload);
 }
 async function watchPreviewFile(rawUrl) {
   const filePath = await filePathFromPreviewUrl(rawUrl);
@@ -25974,9 +25974,9 @@ async function buildReadinessHealthProbe(baseUrl, authMode, token) {
   }
   return { probeHealth: fetchPublicJson, probeIsCredentialed: false };
 }
-async function waitForHermes(baseUrl, token, signal, authMode, headers = {}) {
+async function waitForAgrippa(baseUrl, token, signal, authMode, headers = {}) {
   const { probeHealth, probeIsCredentialed } = await buildReadinessHealthProbe(baseUrl, authMode, token);
-  return waitForHermesReady(baseUrl, {
+  return waitForAgrippaReady(baseUrl, {
     token,
     signal,
     fetchPublicJson,
@@ -26018,7 +26018,7 @@ function sendBackendExit(payload) {
   if (!webContents || webContents.isDestroyed()) {
     return;
   }
-  webContents.send("hermes:backend-exit", payload);
+  webContents.send("agrippa:backend-exit", payload);
 }
 function sendClosePreviewRequested() {
   if (!mainWindow || mainWindow.isDestroyed()) {
@@ -26028,7 +26028,7 @@ function sendClosePreviewRequested() {
   if (!webContents || webContents.isDestroyed()) {
     return;
   }
-  webContents.send("hermes:close-preview-requested");
+  webContents.send("agrippa:close-preview-requested");
 }
 function commandFocusedGuest(command) {
   const focused = electronWebContents.getFocusedWebContents();
@@ -26062,7 +26062,7 @@ function sendPreviewNavCommand(command) {
   if (!webContents || webContents.isDestroyed()) {
     return;
   }
-  webContents.send("hermes:preview-nav", command);
+  webContents.send("agrippa:preview-nav", command);
 }
 function installBrowserNavGestures(window2) {
   window2.on("swipe", (_event, direction) => {
@@ -26086,7 +26086,7 @@ function sendOpenFolderRequested() {
   if (!webContents || webContents.isDestroyed()) {
     return;
   }
-  webContents.send("hermes:open-folder-requested");
+  webContents.send("agrippa:open-folder-requested");
 }
 function sendPowerResume() {
   if (!mainWindow || mainWindow.isDestroyed()) {
@@ -26096,11 +26096,11 @@ function sendPowerResume() {
   if (!webContents || webContents.isDestroyed()) {
     return;
   }
-  webContents.send("hermes:power-resume");
+  webContents.send("agrippa:power-resume");
 }
 var powerResumeRegistered = false;
 var onBatteryPower = null;
-ipcMain7.handle("hermes:power-battery:get", () => onBatteryPower === true);
+ipcMain7.handle("agrippa:power-battery:get", () => onBatteryPower === true);
 function broadcastBatteryState(next) {
   if (onBatteryPower === next) {
     return;
@@ -26109,7 +26109,7 @@ function broadcastBatteryState(next) {
   for (const win of BrowserWindow2.getAllWindows()) {
     const { webContents } = win;
     if (webContents && !webContents.isDestroyed()) {
-      webContents.send("hermes:power-battery", next);
+      webContents.send("agrippa:power-battery", next);
     }
   }
 }
@@ -26147,7 +26147,7 @@ function sendOpenUpdatesRequested() {
   if (!webContents || webContents.isDestroyed()) {
     return;
   }
-  webContents.send("hermes:open-updates");
+  webContents.send("agrippa:open-updates");
   if (!mainWindow.isVisible()) {
     mainWindow.show();
   }
@@ -26165,7 +26165,7 @@ function sendWindowStateChanged(nextIsFullscreen, target2 = mainWindow) {
   if (typeof nextIsFullscreen === "boolean") {
     state.isFullscreen = nextIsFullscreen;
   }
-  webContents.send("hermes:window-state-changed", state);
+  webContents.send("agrippa:window-state-changed", state);
 }
 function buildApplicationMenu() {
   const template = [];
@@ -26406,7 +26406,7 @@ function installContextMenuBridge(window2) {
     lastContextMenuPoint.set(window2.webContents.id, { x: params.x, y: params.y });
     const suggestions = Array.isArray(params.dictionarySuggestions) ? params.dictionarySuggestions : [];
     if (params.isEditable && params.misspelledWord) {
-      window2.webContents.send("hermes:context-menu-spellcheck", {
+      window2.webContents.send("agrippa:context-menu-spellcheck", {
         misspelledWord: params.misspelledWord,
         suggestions
       });
@@ -26625,7 +26625,7 @@ function openOauthLoginWindow(baseUrl, { silent = false } = {}) {
       win = new BrowserWindow2({
         width: 520,
         height: 720,
-        title: silent ? "Connecting to Hermes Cloud agent\u2026" : "Sign in to Hermes gateway",
+        title: silent ? "Connecting to Agrippa Cloud agent\u2026" : "Sign in to Agrippa gateway",
         autoHideMenuBar: true,
         // Silent cascade: start HIDDEN. The auto-SSO 302 chain completes in
         // well under a second, so the window normally never needs to show. We
@@ -26687,7 +26687,7 @@ function fetchJsonViaOauthSession(url, options = {}) {
       return;
     }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      reject(new Error(`Unsupported Hermes backend URL protocol: ${parsed.protocol}`));
+      reject(new Error(`Unsupported Agrippa backend URL protocol: ${parsed.protocol}`));
       return;
     }
     const body = serializeJsonBody(options.body);
@@ -26710,7 +26710,7 @@ function fetchJsonViaOauthSession(url, options = {}) {
         request2.abort();
       } catch {
       }
-      reject(new Error(`Timed out connecting to Hermes backend after ${timeoutMs}ms`));
+      reject(new Error(`Timed out connecting to Agrippa backend after ${timeoutMs}ms`));
     }, timeoutMs);
     request2.on("response", (res) => {
       const chunks = [];
@@ -26846,7 +26846,7 @@ function downloadViaOauthSessionToFile(url, ctx, options = {}) {
       return;
     }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      reject(new Error(`Unsupported Hermes backend URL protocol: ${parsed.protocol}`));
+      reject(new Error(`Unsupported Agrippa backend URL protocol: ${parsed.protocol}`));
       return;
     }
     const timeoutMs = resolveTimeoutMs(options.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS);
@@ -26867,7 +26867,7 @@ function downloadViaOauthSessionToFile(url, ctx, options = {}) {
         request2.abort();
       } catch {
       }
-      reject(new Error(`Timed out connecting to Hermes backend after ${timeoutMs}ms`));
+      reject(new Error(`Timed out connecting to Agrippa backend after ${timeoutMs}ms`));
     }, timeoutMs);
     request2.on("response", (res) => {
       if (settled) {
@@ -27045,7 +27045,7 @@ async function freshGatewayWsUrl(profile) {
 }
 var DEFAULT_NOUS_PORTAL_URL = "https://portal.nousresearch.com";
 function resolvePortalBaseUrl() {
-  const raw = process.env.HERMES_PORTAL_BASE_URL || process.env.NOUS_PORTAL_BASE_URL || DEFAULT_NOUS_PORTAL_URL;
+  const raw = process.env.AGRIPPA_PORTAL_BASE_URL || process.env.NOUS_PORTAL_BASE_URL || DEFAULT_NOUS_PORTAL_URL;
   return String(raw).trim().replace(/\/+$/, "");
 }
 async function hasLivePortalSession() {
@@ -27157,7 +27157,7 @@ function renewPortalAccessSilently() {
           width: 520,
           height: 720,
           show: false,
-          title: "Renewing Hermes Cloud session\u2026",
+          title: "Renewing Agrippa Cloud session\u2026",
           autoHideMenuBar: true,
           webPreferences: {
             contextIsolation: true,
@@ -27189,7 +27189,7 @@ function openPortalLoginWindow() {
   const portalBaseUrl = resolvePortalBaseUrl();
   return new Promise((resolve, reject) => {
     if (!app3.isReady()) {
-      reject(new Error("Desktop is not ready to start a Hermes Cloud sign-in."));
+      reject(new Error("Desktop is not ready to start a Agrippa Cloud sign-in."));
       return;
     }
     const sess = getOauthSession();
@@ -27232,7 +27232,7 @@ function openPortalLoginWindow() {
       win = new BrowserWindow2({
         width: 520,
         height: 720,
-        title: "Sign in to Hermes Cloud",
+        title: "Sign in to Agrippa Cloud",
         autoHideMenuBar: true,
         webPreferences: {
           contextIsolation: true,
@@ -27265,7 +27265,7 @@ async function discoverCloudAgents(org) {
   const portalBaseUrl = resolvePortalBaseUrl();
   if (!await hasLivePortalSession()) {
     const err = new Error(
-      "You are not signed in to Hermes Cloud. Open Settings \u2192 Gateway, choose Hermes Cloud, and sign in."
+      "You are not signed in to Agrippa Cloud. Open Settings \u2192 Gateway, choose Agrippa Cloud, and sign in."
     );
     err.needsCloudLogin = true;
     throw err;
@@ -27293,7 +27293,7 @@ async function discoverCloudAgents(org) {
     if (body === void 0) {
       if (error && error.statusCode === 401) {
         const err = new Error(
-          "Your Hermes Cloud session has expired. Open Settings \u2192 Gateway and sign in again."
+          "Your Agrippa Cloud session has expired. Open Settings \u2192 Gateway and sign in again."
         );
         err.needsCloudLogin = true;
         err.cause = error;
@@ -27358,7 +27358,7 @@ function trimCloudAgents(body) {
 async function cloudAgentSilentSignIn(dashboardUrl) {
   const baseUrl = normalizeRemoteBaseUrl(dashboardUrl);
   if (!await hasLivePortalSession()) {
-    const err = new Error("Your Hermes Cloud session has expired. Sign in to Hermes Cloud again.");
+    const err = new Error("Your Agrippa Cloud session has expired. Sign in to Agrippa Cloud again.");
     err.needsCloudLogin = true;
     throw err;
   }
@@ -27860,7 +27860,7 @@ function writeActiveDesktopProfile(name) {
   writeFileAtomic(DESKTOP_PROFILE_CONFIG_PATH, JSON.stringify({ profile: value || null }, null, 2));
   return value || null;
 }
-function isHermesProcess(pid) {
+function isAgrippaProcess(pid) {
   try {
     process.kill(pid, 0);
   } catch {
@@ -27868,12 +27868,12 @@ function isHermesProcess(pid) {
   }
   try {
     const cmdline = fs29.readFileSync(`/proc/${pid}/cmdline`, "utf8");
-    return cmdline.includes("hermes");
+    return cmdline.includes("agrippa");
   } catch {
     try {
       const { execSync } = __require("child_process");
       const out = execSync(`ps -p ${pid} -o args=`, { encoding: "utf8", timeout: 2e3 });
-      return out.includes("hermes");
+      return out.includes("agrippa");
     } catch {
       return false;
     }
@@ -27881,14 +27881,14 @@ function isHermesProcess(pid) {
 }
 function migrateActiveProfileIfMissing2() {
   migrateActiveProfileIfMissing(DESKTOP_PROFILE_CONFIG_PATH, {
-    legacyActivePath: path29.join(HERMES_HOME, "active_profile"),
-    hermesHome: HERMES_HOME,
-    profilesRoot: path29.join(HERMES_HOME, "profiles"),
+    legacyActivePath: path29.join(AGRIPPA_HOME, "active_profile"),
+    agrippaHome: AGRIPPA_HOME,
+    profilesRoot: path29.join(AGRIPPA_HOME, "profiles"),
     existsSync: (p2) => fs29.existsSync(p2),
     readFileSync: (p2, enc) => fs29.readFileSync(p2, enc),
     statSync: (p2) => fs29.statSync(p2),
     readdirSync: (p2, opts) => fs29.readdirSync(p2, opts),
-    isHermesProcess,
+    isAgrippaProcess,
     now: () => Date.now(),
     writeJson: (target2, decision) => {
       fs29.mkdirSync(path29.dirname(target2), { recursive: true });
@@ -27901,13 +27901,13 @@ async function sanitizeDesktopConnectionConfig(config = readDesktopConnectionCon
   const key = connectionScopeKey(profile);
   const scoped = key ? config.profiles?.[key] || null : null;
   const block = key ? scoped || {} : config.remote || {};
-  const envOverride = key ? false : Boolean(process.env.HERMES_DESKTOP_REMOTE_URL);
+  const envOverride = key ? false : Boolean(process.env.AGRIPPA_DESKTOP_REMOTE_URL);
   const savedMode = key ? scoped?.mode : config.mode;
   const ssh = savedMode === "ssh" ? normalizeSshConfig(block) : null;
   const savedSsh = savedMode === "local" ? key ? savedProfileSsh(config, key) : normalizeSshConfig(block) : null;
   const remoteToken = decryptDesktopSecret(block.token);
   const authMode = normAuthMode(block.authMode);
-  const remoteUrl = envOverride ? String(process.env.HERMES_DESKTOP_REMOTE_URL || "") : String(block.url || "");
+  const remoteUrl = envOverride ? String(process.env.AGRIPPA_DESKTOP_REMOTE_URL || "") : String(block.url || "");
   const mode = envOverride ? "remote" : savedMode === "ssh" ? "ssh" : modeIsRemoteLike(savedMode) ? savedMode : "local";
   const secureTokenStorage = probeSecureTokenStorage();
   const remoteTokenPlainText = !envOverride && block.token?.encoding === "plain";
@@ -27927,7 +27927,7 @@ async function sanitizeDesktopConnectionConfig(config = readDesktopConnectionCon
     remoteAuthMode: authMode,
     remoteOauthConnected,
     remoteUrl,
-    // The persisted Hermes Cloud org (slug/id) for a cloud connection, or '' for
+    // The persisted Agrippa Cloud org (slug/id) for a cloud connection, or '' for
     // remote/local. Lets Settings → Gateway reopen into the same org.
     cloudOrg: mode === "cloud" ? String(block.org || "") : "",
     remoteTokenPreview: tokenPreview(remoteToken),
@@ -27941,10 +27941,10 @@ async function sanitizeDesktopConnectionConfig(config = readDesktopConnectionCon
     sshUser: (ssh || savedSsh)?.user || "",
     sshPort: (ssh || savedSsh)?.port || null,
     sshKeyPath: (ssh || savedSsh)?.keyPath || "",
-    sshRemoteHermesPath: (ssh || savedSsh)?.remoteHermesPath || "",
+    sshRemoteAgrippaPath: (ssh || savedSsh)?.remoteAgrippaPath || "",
     sshRemoteProfile: (ssh || savedSsh)?.remoteProfile || "",
     // The env override only forces the global/primary connection; a per-profile
-    // scope is never overridden by HERMES_DESKTOP_REMOTE_URL.
+    // scope is never overridden by AGRIPPA_DESKTOP_REMOTE_URL.
     envOverride
   };
 }
@@ -28035,7 +28035,7 @@ function buildSshBlock(input, existingBlock = {}) {
     user: input.sshUser ?? existingBlock.user,
     port: input.sshPort ?? existingBlock.port,
     keyPath: input.sshKeyPath ?? existingBlock.keyPath,
-    remoteHermesPath: input.sshRemoteHermesPath ?? existingBlock.remoteHermesPath,
+    remoteAgrippaPath: input.sshRemoteAgrippaPath ?? existingBlock.remoteAgrippaPath,
     remoteProfile: input.sshRemoteProfile ?? existingBlock.remoteProfile
   });
   if (!merged) {
@@ -28065,7 +28065,7 @@ async function buildRemoteConnection(rawUrl, authMode, token, source, remoteHost
       throw gatewayTicketFailure(
         error,
         oauthTicketFailureAuthMessage(hasNativeSession(baseUrl)),
-        "Could not reach the remote Hermes gateway while refreshing its WebSocket ticket. Try reconnecting."
+        "Could not reach the remote Agrippa gateway while refreshing its WebSocket ticket. Try reconnecting."
       );
     }
     const wsUrl2 = buildGatewayWsUrlWithTicket(baseUrl, ticket);
@@ -28086,7 +28086,7 @@ async function buildRemoteConnection(rawUrl, authMode, token, source, remoteHost
   }
   if (!token) {
     throw new Error(
-      "Remote Hermes gateway is selected, but no session token is saved. Open Settings \u2192 Gateway and save a token, or switch back to Local."
+      "Remote Agrippa gateway is selected, but no session token is saved. Open Settings \u2192 Gateway and save a token, or switch back to Local."
     );
   }
   const wsUrl = buildGatewayWsUrl(baseUrl, token);
@@ -28285,8 +28285,8 @@ function activeSshTerminalTarget(webContentsId) {
   const route = resolveDesktopRemoteRoute({
     config,
     env: {
-      token: process.env.HERMES_DESKTOP_REMOTE_TOKEN,
-      url: process.env.HERMES_DESKTOP_REMOTE_URL
+      token: process.env.AGRIPPA_DESKTOP_REMOTE_TOKEN,
+      url: process.env.AGRIPPA_DESKTOP_REMOTE_URL
     },
     profile,
     registry: readDesktopConnectionsRegistry()
@@ -28388,8 +28388,8 @@ async function rollbackSshBootstrapResult(ssh, result, profile, sshConfig, bound
       pid: result.pid,
       spawnNonce: result.spawnNonce,
       profile: resolveRemoteSshDashboardProfile(sshConfig.remoteProfile, profile),
-      hermesPath: result.hermesPath,
-      hermesHome: result.hermesHome,
+      agrippaPath: result.agrippaPath,
+      agrippaHome: result.agrippaHome,
       startedAt: result.startedAt,
       creationTimeNs: result.creationTimeNs,
       creationTime: result.creationTime
@@ -28397,7 +28397,7 @@ async function rollbackSshBootstrapResult(ssh, result, profile, sshConfig, bound
     if (result.platform?.os === "Windows") {
       await terminateOwnedWindowsDashboardForUpdate(
         ssh,
-        { hermesPath: result.hermesPath, hermesHome: result.hermesHome, python: result.pythonPath },
+        { agrippaPath: result.agrippaPath, agrippaHome: result.agrippaHome, python: result.pythonPath },
         expected
       );
     } else if (result.platform?.os === "Linux" || result.platform?.os === "Darwin") {
@@ -28468,18 +28468,18 @@ async function bootstrapSshConnectionInner(profile, sshConfig, reuseToken, sourc
     if (metadata.registryConnectionId) {
       managedConnectionUpdateGate.assertCanDial(metadata.registryConnectionId, metadata.managedUpdateCorrelation || "");
     }
-    const platform = await detectRemotePlatform(ssh, sshConfig.remoteHermesPath || "");
+    const platform = await detectRemotePlatform(ssh, sshConfig.remoteAgrippaPath || "");
     const lifecycle = platform.os === "Windows" ? connectWindowsRemote : connect;
     result = await lifecycle({
       ssh,
       profile: resolveRemoteSshDashboardProfile(sshConfig.remoteProfile, profile),
-      remoteHermesPath: sshConfig.remoteHermesPath || "",
+      remoteAgrippaPath: sshConfig.remoteAgrippaPath || "",
       ownershipId: sshOwnershipKey(profile),
       reuseToken: reuseToken || "",
       forward: (localPort, remotePort) => ssh.forward(localPort, remotePort),
       cancelForward: (localPort, remotePort) => ssh.cancelForward(localPort, remotePort),
       pickLocalPort,
-      waitForHermes: (baseUrl, token) => waitForHermes(baseUrl, token, lease.signal, "token"),
+      waitForAgrippa: (baseUrl, token) => waitForAgrippa(baseUrl, token, lease.signal, "token"),
       probeReuseProof: sshProbeReuseProof,
       adoptServedToken: adoptServedDashboardToken,
       rememberLog: sshRememberLog,
@@ -28529,20 +28529,20 @@ async function bootstrapSshConnectionInner(profile, sshConfig, reuseToken, sourc
         pid: result.pid,
         host: sshConfig.host,
         hostLabel,
-        hermesVersion: result.hermesVersion || "",
+        agrippaVersion: result.agrippaVersion || "",
         remotePlatform: result.platform?.os || "",
         reused: result.reused,
         spawnNonce: result.spawnNonce,
         creationTimeNs: result.creationTimeNs,
         creationTime: result.creationTime,
         startedAt: result.startedAt,
-        hermesPath: result.hermesPath,
-        hermesHome: result.hermesHome,
+        agrippaPath: result.agrippaPath,
+        agrippaHome: result.agrippaHome,
         pythonPath: result.pythonPath,
         remoteProfile: resolveRemoteSshDashboardProfile(sshConfig.remoteProfile, profile),
         registryConnectionId: metadata.registryConnectionId || (typeof source === "string" && source.startsWith("registry:") ? source.slice("registry:".length) : ""),
         // Never infer primary ownership from a non-composite scope key: legacy
-        // per-profile pools also use bare keys. Only startHermes' explicit call
+        // per-profile pools also use bare keys. Only startAgrippa' explicit call
         // site may label a registry-qualified SSH scope as the primary backend.
         primaryRegistryScope: metadata.primaryRegistryScope === true
       });
@@ -28550,7 +28550,7 @@ async function bootstrapSshConnectionInner(profile, sshConfig, reuseToken, sourc
     rollback: (error) => rollbackSshBootstrapResult(ssh, result, profile, sshConfig, error)
   });
   sshRememberLog(
-    `[ssh] connection ${result.reused ? "REUSED" : "spawned"} dashboard: ${result.hermesVersion || "hermes (version unknown)"} at ${result.hermesPath || "?"}`
+    `[ssh] connection ${result.reused ? "REUSED" : "spawned"} dashboard: ${result.agrippaVersion || "agrippa (version unknown)"} at ${result.agrippaPath || "?"}`
   );
   const connection = await buildRemoteConnection(
     result.baseUrl,
@@ -28563,13 +28563,13 @@ async function bootstrapSshConnectionInner(profile, sshConfig, reuseToken, sourc
   );
   return {
     ...connection,
-    remoteHermesVersion: result.hermesVersion || "",
+    remoteAgrippaVersion: result.agrippaVersion || "",
     ssh: {
       effectiveConfigFingerprint: sshConfig.effectiveConfigFingerprint,
       host: sshConfig.host,
       keyPath: sshConfig.keyPath,
       port: sshConfig.port,
-      remoteHermesPath: sshConfig.remoteHermesPath,
+      remoteAgrippaPath: sshConfig.remoteAgrippaPath,
       remoteProfile: sshConfig.remoteProfile,
       user: sshConfig.user
     }
@@ -28618,8 +28618,8 @@ async function resolveRemoteBackend(profile, options = {}) {
     const currentRoute = resolveDesktopRemoteRoute({
       config: readDesktopConnectionConfig(),
       env: {
-        token: process.env.HERMES_DESKTOP_REMOTE_TOKEN,
-        url: process.env.HERMES_DESKTOP_REMOTE_URL
+        token: process.env.AGRIPPA_DESKTOP_REMOTE_TOKEN,
+        url: process.env.AGRIPPA_DESKTOP_REMOTE_URL
       },
       profile: profileKey,
       registry: readDesktopConnectionsRegistry()
@@ -28644,8 +28644,8 @@ async function resolveRemoteBackend(profile, options = {}) {
   const route = resolveDesktopRemoteRoute({
     config,
     env: {
-      token: process.env.HERMES_DESKTOP_REMOTE_TOKEN,
-      url: process.env.HERMES_DESKTOP_REMOTE_URL
+      token: process.env.AGRIPPA_DESKTOP_REMOTE_TOKEN,
+      url: process.env.AGRIPPA_DESKTOP_REMOTE_URL
     },
     profile,
     registry: readDesktopConnectionsRegistry()
@@ -28694,7 +28694,7 @@ function configuredRemoteProfileNames() {
   return Object.keys(config.profiles || {}).filter((name) => profileHasRemoteConnection(config, name));
 }
 function globalRemoteActive() {
-  if (process.env.HERMES_DESKTOP_REMOTE_URL) {
+  if (process.env.AGRIPPA_DESKTOP_REMOTE_URL) {
     return true;
   }
   const mode = readDesktopConnectionConfig().mode;
@@ -28778,7 +28778,7 @@ async function testDesktopConnectionConfig(input = {}) {
       user: input.sshUser,
       port: input.sshPort,
       keyPath: input.sshKeyPath,
-      remoteHermesPath: input.sshRemoteHermesPath
+      remoteAgrippaPath: input.sshRemoteAgrippaPath
     });
     if (!sshConfig) {
       return { reachable: false, sshError: "unreachable", error: "SSH host is required." };
@@ -28792,26 +28792,26 @@ async function testDesktopConnectionConfig(input = {}) {
       for (; ; ) {
         try {
           await ssh.open();
-          const platform = await detectRemotePlatform(ssh, sshConfig.remoteHermesPath || "");
-          let hermesPath;
-          let hermesVersion;
+          const platform = await detectRemotePlatform(ssh, sshConfig.remoteAgrippaPath || "");
+          let agrippaPath;
+          let agrippaVersion;
           let supported;
           if (platform.os === "Windows") {
             const runtime = platform;
-            hermesPath = runtime.hermesPath;
-            const inspection = await helper(ssh, runtime, "inspect", [runtime.hermesPath]);
-            hermesVersion = inspection.version;
+            agrippaPath = runtime.agrippaPath;
+            const inspection = await helper(ssh, runtime, "inspect", [runtime.agrippaPath]);
+            agrippaVersion = inspection.version;
             supported = inspection.supported;
           } else {
-            hermesPath = await locateHermes(ssh, sshConfig.remoteHermesPath || "");
-            hermesVersion = await probeHermesVersion(ssh, hermesPath);
-            supported = await remoteSupportsSshOwnership(ssh, hermesPath);
+            agrippaPath = await locateAgrippa(ssh, sshConfig.remoteAgrippaPath || "");
+            agrippaVersion = await probeAgrippaVersion(ssh, agrippaPath);
+            supported = await remoteSupportsSshOwnership(ssh, agrippaPath);
           }
           if (!supported) {
             return {
               reachable: false,
               sshError: "update-required",
-              error: "Update Hermes on the remote host before connecting with Desktop SSH."
+              error: "Update Agrippa on the remote host before connecting with Desktop SSH."
             };
           }
           return {
@@ -28819,8 +28819,8 @@ async function testDesktopConnectionConfig(input = {}) {
             sshError: null,
             error: null,
             remotePlatform: `${platform.os}/${platform.arch}`,
-            remoteHermesPath: hermesPath,
-            remoteHermesVersion: hermesVersion,
+            remoteAgrippaPath: agrippaPath,
+            remoteAgrippaVersion: agrippaVersion,
             host: sshConfig.user ? `${sshConfig.user}@${sshConfig.host}` : sshConfig.host
           };
         } catch (error) {
@@ -28857,7 +28857,7 @@ async function testDesktopConnectionConfig(input = {}) {
       token = decryptDesktopSecret(block.token);
     }
   } else {
-    const remote = await resolveRemoteBackend(key) || await startHermes();
+    const remote = await resolveRemoteBackend(key) || await startAgrippa();
     baseUrl = remote.baseUrl;
     token = remote.token;
     authMode = normAuthMode(remote.authMode);
@@ -28907,24 +28907,24 @@ function resetBootProgressForReconnect() {
 function stopBackendChild2(child) {
   stopBackendChild(child, { forceKillProcessTree, isWindows: IS_WINDOWS3 });
 }
-function resetHermesConnection({ soft = false } = {}) {
+function resetAgrippaConnection({ soft = false } = {}) {
   backendStartFailure = null;
   remoteReauthFailure = null;
   remoteLiveness.clear();
-  const hermesProcess = backendConnectionState.invalidate();
-  stopBackendChild2(hermesProcess);
+  const agrippaProcess = backendConnectionState.invalidate();
+  stopBackendChild2(agrippaProcess);
   if (!soft) {
     resetBootProgressForReconnect();
   }
 }
 async function teardownPrimaryBackendAndWait({ soft = false } = {}) {
-  const hermesProcess = backendConnectionState.getProcess();
-  const dying = hermesProcess && !hermesProcess.killed ? hermesProcess : null;
+  const agrippaProcess = backendConnectionState.getProcess();
+  const dying = agrippaProcess && !agrippaProcess.killed ? agrippaProcess : null;
   if (soft) {
     softRehomeInProgress = true;
   }
   try {
-    resetHermesConnection({ soft });
+    resetAgrippaConnection({ soft });
     await waitForBackendExit(dying);
   } finally {
     if (soft) {
@@ -28940,13 +28940,13 @@ function sendConnectionApplied() {
   if (!webContents || webContents.isDestroyed()) {
     return;
   }
-  webContents.send("hermes:connection:applied");
+  webContents.send("agrippa:connection:applied");
 }
 function broadcastConnectionsChanged(payload) {
   for (const win of BrowserWindow2.getAllWindows()) {
     const { webContents } = win;
     if (webContents && !webContents.isDestroyed()) {
-      webContents.send("hermes:connections:changed", payload);
+      webContents.send("agrippa:connections:changed", payload);
     }
   }
 }
@@ -29017,7 +29017,7 @@ async function ensureBackend(profile) {
   profileDeletionGate.assertCanStart(key);
   const route = resolveProfileBackendRoute(key, profileRouteOptions(key));
   if (route.backend === "primary") {
-    const connection2 = await startHermes();
+    const connection2 = await startAgrippa();
     setWslBridgeProfileState(key, connection2.mode !== "remote");
     return route.descriptorProfile ? { ...connection2, profile: route.descriptorProfile, sharedPrimary: true } : connection2;
   }
@@ -29043,7 +29043,7 @@ async function ensureBackend(profile) {
   };
   entry.connectionPromise = spawnPoolBackend(key, entry).catch(async (error) => {
     rememberLog(
-      `Hermes backend for profile "${key}" failed to start: ${error instanceof Error ? error.message : String(error)}`
+      `Agrippa backend for profile "${key}" failed to start: ${error instanceof Error ? error.message : String(error)}`
     );
     if (backendPool.get(key) === entry) {
       backendPool.delete(key);
@@ -29082,7 +29082,7 @@ async function ensureRegistryBackend(connectionId, profile, managedUpdateCorrela
         user: source.user,
         port: source.port,
         keyPath: source.keyPath,
-        remoteHermesPath: source.remoteHermesPath,
+        remoteAgrippaPath: source.remoteAgrippaPath,
         remoteProfile: source.remoteProfile || (profileKey === "default" ? "" : profileKey)
       });
     }
@@ -29153,7 +29153,7 @@ async function ensureRegistryBackend(connectionId, profile, managedUpdateCorrela
       poolKey: localRoute.poolKey
     }).catch(async (error) => {
       rememberLog(
-        `Hermes backend for profile "${profileKey}" (forced-local) failed to start: ${error instanceof Error ? error.message : String(error)}`
+        `Agrippa backend for profile "${profileKey}" (forced-local) failed to start: ${error instanceof Error ? error.message : String(error)}`
       );
       if (backendPool.get(localRoute.poolKey) === localEntry2) {
         backendPool.delete(localRoute.poolKey);
@@ -29247,10 +29247,10 @@ async function connectRegistryBackend(source, profile, key, poolEntry, resolvedS
       profile: profileKey,
       connectionId: source.id,
       // The remote process runs as this profile; the desktop-side profile key
-      // is only the routing label. hermes:api uses it to translate explicit
+      // is only the routing label. agrippa:api uses it to translate explicit
       // self-profile query filters into the backend's namespace.
       remoteProfile: sshConfig.remoteProfile || "",
-      logs: hermesLog.slice(-80),
+      logs: agrippaLog.slice(-80),
       ...getWindowState()
     };
   }
@@ -29265,7 +29265,7 @@ async function connectRegistryBackend(source, profile, key, poolEntry, resolvedS
     void 0,
     source.headers
   );
-  await waitForHermes(connection.baseUrl, connection.token, void 0, connection.authMode, connection.headers);
+  await waitForAgrippa(connection.baseUrl, connection.token, void 0, connection.authMode, connection.headers);
   poolEntry.remoteBaseUrl = connection.baseUrl;
   return {
     ...connection,
@@ -29274,7 +29274,7 @@ async function connectRegistryBackend(source, profile, key, poolEntry, resolvedS
     // One host, many profiles: REST paths must carry ?profile= (same contract
     // as the global-remote shared-primary route).
     sharedRemote: true,
-    logs: hermesLog.slice(-80),
+    logs: agrippaLog.slice(-80),
     ...getWindowState()
   };
 }
@@ -29324,7 +29324,7 @@ async function restoreManagedPrimarySshBackend(source, profile, correlationId) {
   managedPrimaryRestoreOwners.set(source.id, { correlationId, profile: profileKey, source });
   backendConnectionState.invalidate();
   try {
-    return await startHermes();
+    return await startAgrippa();
   } finally {
     if (managedPrimaryRestoreOwners.get(source.id)?.correlationId === correlationId) {
       managedPrimaryRestoreOwners.delete(source.id);
@@ -29339,7 +29339,7 @@ function managedSshConfig(source, profile = "") {
     user: source.user,
     port: source.port,
     keyPath: source.keyPath,
-    remoteHermesPath: source.remoteHermesPath,
+    remoteAgrippaPath: source.remoteAgrippaPath,
     remoteProfile: source.remoteProfile || (profileKey === "default" ? "" : profileKey)
   });
 }
@@ -29350,8 +29350,8 @@ async function captureManagedSshScopes(source) {
   const routeForProfile = (profile) => resolveDesktopRemoteRoute({
     config,
     env: {
-      token: process.env.HERMES_DESKTOP_REMOTE_TOKEN,
-      url: process.env.HERMES_DESKTOP_REMOTE_URL
+      token: process.env.AGRIPPA_DESKTOP_REMOTE_TOKEN,
+      url: process.env.AGRIPPA_DESKTOP_REMOTE_URL
     },
     profile,
     registry
@@ -29426,7 +29426,7 @@ async function captureManagedSshScopes(source) {
   return captured;
 }
 function remoteUpdateTargetFromState(state) {
-  if (!state?.ssh || !state?.hermesPath || !state?.hermesHome) {
+  if (!state?.ssh || !state?.agrippaPath || !state?.agrippaHome) {
     throw new Error("The managed SSH scope does not carry a complete remote runtime identity.");
   }
   if (!["Darwin", "Linux", "Windows"].includes(state.remotePlatform)) {
@@ -29435,8 +29435,8 @@ function remoteUpdateTargetFromState(state) {
   return {
     ssh: state.ssh,
     platform: state.remotePlatform,
-    hermesPath: state.hermesPath,
-    hermesHome: state.hermesHome,
+    agrippaPath: state.agrippaPath,
+    agrippaHome: state.agrippaHome,
     ...state.pythonPath ? { pythonPath: state.pythonPath } : {}
   };
 }
@@ -29451,25 +29451,25 @@ async function openManagedSshUpdateTransport(source) {
   );
   await ssh.open();
   try {
-    const platform = await detectRemotePlatform(ssh, config.remoteHermesPath || "");
+    const platform = await detectRemotePlatform(ssh, config.remoteAgrippaPath || "");
     if (platform.os === "Windows") {
-      const runtime = platform.hermesPath ? platform : await probeWindowsRemote(ssh, config.remoteHermesPath || "");
+      const runtime = platform.agrippaPath ? platform : await probeWindowsRemote(ssh, config.remoteAgrippaPath || "");
       return {
         close: () => ssh.close(),
         target: {
           ssh,
           platform: "Windows",
-          hermesPath: runtime.hermesPath,
-          hermesHome: runtime.hermesHome,
+          agrippaPath: runtime.agrippaPath,
+          agrippaHome: runtime.agrippaHome,
           pythonPath: runtime.python
         }
       };
     }
-    const hermesPath = await locateHermes(ssh, config.remoteHermesPath || "");
-    const hermesHome = await probeRemoteHermesHome(ssh);
+    const agrippaPath = await locateAgrippa(ssh, config.remoteAgrippaPath || "");
+    const agrippaHome = await probeRemoteAgrippaHome(ssh);
     return {
       close: () => ssh.close(),
-      target: { ssh, platform: platform.os, hermesPath, hermesHome }
+      target: { ssh, platform: platform.os, agrippaPath, agrippaHome }
     };
   } catch (error) {
     await ssh.close();
@@ -29493,8 +29493,8 @@ async function drainManagedSshScope(scope) {
       pid: state.pid,
       spawnNonce: state.spawnNonce,
       profile: state.remoteProfile || "",
-      hermesPath: state.hermesPath,
-      hermesHome: state.hermesHome,
+      agrippaPath: state.agrippaPath,
+      agrippaHome: state.agrippaHome,
       startedAt: state.startedAt,
       creationTimeNs: state.creationTimeNs,
       creationTime: state.creationTime
@@ -29502,7 +29502,7 @@ async function drainManagedSshScope(scope) {
     if (state.remotePlatform === "Windows") {
       await terminateOwnedWindowsDashboardForUpdate(
         state.ssh,
-        { hermesPath: state.hermesPath, hermesHome: state.hermesHome, python: state.pythonPath },
+        { agrippaPath: state.agrippaPath, agrippaHome: state.agrippaHome, python: state.pythonPath },
         expected
       );
     } else if (state.remotePlatform === "Linux" || state.remotePlatform === "Darwin") {
@@ -29515,10 +29515,10 @@ async function drainManagedSshScope(scope) {
     if (state && state.localPort && state.remotePort && scope.reuseToken) {
       try {
         if (!forwardClosed) {
-          await waitForHermes(`http://127.0.0.1:${state.localPort}`, scope.reuseToken, void 0, "token");
+          await waitForAgrippa(`http://127.0.0.1:${state.localPort}`, scope.reuseToken, void 0, "token");
         } else {
           await state.ssh.forward(state.localPort, state.remotePort);
-          await waitForHermes(`http://127.0.0.1:${state.localPort}`, scope.reuseToken, void 0, "token");
+          await waitForAgrippa(`http://127.0.0.1:${state.localPort}`, scope.reuseToken, void 0, "token");
         }
         scope.forwardRestored = true;
       } catch (restoreError) {
@@ -29700,12 +29700,12 @@ async function spawnPoolBackend(profile, entry, opts = {}) {
   const remote = opts.forceLocal ? null : await resolveRemoteBackend(profile, { poolKey });
   profileDeletionGate.assertCanStart(profile);
   if (remote) {
-    await waitForHermes(remote.baseUrl, remote.token, void 0, remote.authMode, remote.headers);
+    await waitForAgrippa(remote.baseUrl, remote.token, void 0, remote.authMode, remote.headers);
     entry.remoteBaseUrl = remote.baseUrl;
     return {
       ...remote,
       profile,
-      logs: hermesLog.slice(-80),
+      logs: agrippaLog.slice(-80),
       ...getWindowState()
     };
   }
@@ -29725,17 +29725,17 @@ async function spawnPoolBackend(profile, entry, opts = {}) {
   }
   profileDeletionGate.assertCanStart(profile);
   const backendArgs = ["--profile", profile, "serve", "--host", "127.0.0.1", "--port", "0"];
-  const backend = await ensureRuntime(resolveHermesBackend(backendArgs));
+  const backend = await ensureRuntime(resolveAgrippaBackend(backendArgs));
   backend.args = getBackendArgsForRuntime(backend);
-  const hermesCwd = resolveHermesCwd();
+  const agrippaCwd = resolveAgrippaCwd();
   const webDist = resolveWebDist();
   const readyFile = backend.readyFile ? makeDashboardReadyFile() : null;
   assertLocalProfileCanStart(
     profile,
     profileDeletionGate,
-    (key) => directoryExists(path29.join(HERMES_HOME, "profiles", key))
+    (key) => directoryExists(path29.join(AGRIPPA_HOME, "profiles", key))
   );
-  rememberLog(`Starting Hermes backend for profile "${profile}" via ${backend.label}`);
+  rememberLog(`Starting Agrippa backend for profile "${profile}" via ${backend.label}`);
   const parentStartMarker = await desktopParentStartMarker();
   const backendNonce = crypto8.randomBytes(16).toString("hex");
   const parentIdentityEnv = parentWatchdogEnv(process.pid, parentStartMarker, backendNonce);
@@ -29743,26 +29743,26 @@ async function spawnPoolBackend(profile, entry, opts = {}) {
     backend.command,
     backend.args,
     hiddenWindowsChildOptions({
-      cwd: hermesCwd,
+      cwd: agrippaCwd,
       env: {
         ...process.env,
-        HERMES_HOME,
+        AGRIPPA_HOME,
         ...backend.env,
         ...desktopGatewayProxyEnv(),
         // Pin the gateway's tool/terminal cwd to the same directory we chose for
         // the child process. Inherited TERMINAL_CWD (or a stale config bridge)
         // can still point at the install dir even when spawn cwd is home.
-        TERMINAL_CWD: hermesCwd,
-        HERMES_DASHBOARD_SESSION_TOKEN: token,
+        TERMINAL_CWD: agrippaCwd,
+        AGRIPPA_DASHBOARD_SESSION_TOKEN: token,
         // Marks this dashboard backend as desktop-spawned so it runs the cron
         // scheduler tick loop (the gateway isn't running under the app).
-        HERMES_DESKTOP: "1",
+        AGRIPPA_DESKTOP: "1",
         // Exact parent identity lets the backend self-exit after an unclean
         // Desktop death without mistaking a reused PID for its owner. If the
         // optional marker probe fails, retain legacy PID-only tracking.
         ...parentIdentityEnv,
-        HERMES_WEB_DIST: webDist,
-        ...readyFile ? { HERMES_DESKTOP_READY_FILE: readyFile } : {}
+        AGRIPPA_WEB_DIST: webDist,
+        ...readyFile ? { AGRIPPA_DESKTOP_READY_FILE: readyFile } : {}
       },
       shell: backend.shell,
       stdio: ["ignore", "pipe", "pipe"]
@@ -29788,19 +29788,19 @@ async function spawnPoolBackend(profile, entry, opts = {}) {
     rejectStart = reject;
   });
   child.once("error", (error) => {
-    rememberLog(`Hermes backend for profile "${profile}" failed to start: ${error.message}`);
+    rememberLog(`Agrippa backend for profile "${profile}" failed to start: ${error.message}`);
     releaseBackendChild(child);
     backendPool.delete(poolKey);
     rejectStart?.(error);
   });
   child.once("exit", (code, signal) => {
-    rememberLog(`Hermes backend for profile "${profile}" exited (${signal || code})`);
+    rememberLog(`Agrippa backend for profile "${profile}" exited (${signal || code})`);
     releaseBackendChild(child);
     backendPool.delete(poolKey);
     if (!ready) {
       rejectStart?.(
         new Error(
-          `Hermes backend for profile "${profile}" exited before it became ready (${signal || code}).${outputTail.describe()}`
+          `Agrippa backend for profile "${profile}" exited before it became ready (${signal || code}).${outputTail.describe()}`
         )
       );
     }
@@ -29812,11 +29812,11 @@ async function spawnPoolBackend(profile, entry, opts = {}) {
   }
   entry.port = port;
   const baseUrl = `http://127.0.0.1:${port}`;
-  await Promise.race([waitForHermes(baseUrl, token), startFailed]);
+  await Promise.race([waitForAgrippa(baseUrl, token), startFailed]);
   ready = true;
   const authToken = await adoptServedDashboardToken(baseUrl, token, {
     childAlive: () => child.exitCode === null && !child.killed,
-    label: `Hermes backend for profile "${profile}"`,
+    label: `Agrippa backend for profile "${profile}"`,
     rememberLog
   });
   entry.token = authToken;
@@ -29824,7 +29824,7 @@ async function spawnPoolBackend(profile, entry, opts = {}) {
   const wsProbe = await probeGatewayWebSocket(wsUrl, { WebSocketImpl: globalThis.WebSocket });
   if (!wsProbe.ok) {
     throw new Error(
-      `Hermes backend for profile "${profile}" is HTTP-reachable but the WebSocket (/api/ws) rejected the session token: ${wsProbe.reason}`
+      `Agrippa backend for profile "${profile}" is HTTP-reachable but the WebSocket (/api/ws) rejected the session token: ${wsProbe.reason}`
     );
   }
   return {
@@ -29835,7 +29835,7 @@ async function spawnPoolBackend(profile, entry, opts = {}) {
     token: authToken,
     profile,
     wsUrl,
-    logs: hermesLog.slice(-80),
+    logs: agrippaLog.slice(-80),
     ...getWindowState()
   };
 }
@@ -29893,7 +29893,7 @@ async function prepareProfileRenameRequest(request2) {
       mainWindow?.reload();
     },
     restartPrimaryBackend: async () => {
-      await startHermes();
+      await startAgrippa();
     },
     teardownPoolBackendAndWait,
     teardownPrimaryBackendAndWait,
@@ -29902,10 +29902,10 @@ async function prepareProfileRenameRequest(request2) {
     }
   });
 }
-async function startHermes() {
+async function startAgrippa() {
   if (!isPrimaryInstance) {
     rememberLog("[boot] non-primary instance: skipping backend machinery");
-    throw new Error("Hermes Desktop is already running in another window.");
+    throw new Error("Agrippa Desktop is already running in another window.");
   }
   await reapOrphanedBackendsOnce();
   if (bootstrapFailure) {
@@ -29918,7 +29918,7 @@ async function startHermes() {
     throw remoteReauthFailure;
   }
   if (BOOT_FAKE_ERROR) {
-    await advanceBootProgress("backend.resolve", "Resolving Hermes backend", 8);
+    await advanceBootProgress("backend.resolve", "Resolving Agrippa backend", 8);
     const error = new Error(BOOT_FAKE_ERROR);
     error.isBootstrapFailure = true;
     bootstrapFailure = error;
@@ -29936,23 +29936,23 @@ async function startHermes() {
   const connectionPromise = (async () => {
     const connectRemote = async (remote) => {
       if (!backendConnectionState.isCurrentAttempt(connectionAttempt)) {
-        throw new Error("Hermes backend start was superseded by a newer connection attempt.");
+        throw new Error("Agrippa backend start was superseded by a newer connection attempt.");
       }
-      await advanceBootProgress("backend.remote", `Connecting to remote Hermes backend at ${remote.baseUrl}`, 24);
-      await waitForHermes(remote.baseUrl, remote.token, void 0, remote.authMode, remote.headers);
+      await advanceBootProgress("backend.remote", `Connecting to remote Agrippa backend at ${remote.baseUrl}`, 24);
+      await waitForAgrippa(remote.baseUrl, remote.token, void 0, remote.authMode, remote.headers);
       if (!backendConnectionState.isCurrentAttempt(connectionAttempt)) {
-        throw new Error("Hermes backend start was superseded by a newer connection attempt.");
+        throw new Error("Agrippa backend start was superseded by a newer connection attempt.");
       }
       updateBootProgress({
         phase: "backend.ready",
-        message: "Remote Hermes backend is ready",
+        message: "Remote Agrippa backend is ready",
         progress: 94,
         running: true,
         error: null
       });
-      return createPrimaryRemoteConnection(remote, hermesLog.slice(-80), getWindowState());
+      return createPrimaryRemoteConnection(remote, agrippaLog.slice(-80), getWindowState());
     };
-    await advanceBootProgress("backend.resolve", "Resolving Hermes backend", 8);
+    await advanceBootProgress("backend.resolve", "Resolving Agrippa backend", 8);
     const loginShellPath = await ensureLoginShellPath();
     if (loginShellPath.applied) {
       rememberLog("[env] merged login-shell PATH into process.env for backend spawn");
@@ -29969,8 +29969,8 @@ async function startHermes() {
       connectRemote,
       ensureLocalRuntime: ensureRuntime,
       prepareLocalBackend: async () => {
-        await advanceBootProgress("backend.runtime", "Resolving Hermes runtime", 28);
-        return resolveHermesBackend(backendArgs);
+        await advanceBootProgress("backend.runtime", "Resolving Agrippa runtime", 28);
+        return resolveAgrippaBackend(backendArgs);
       },
       resolveRemote: () => {
         attemptedRemote = managedPrimaryRestoreOwners.size > 0 || primaryBackendIsRemote();
@@ -29988,52 +29988,52 @@ async function startHermes() {
     setWslBridgeProfileState(primaryProfile, true);
     const backend = setup.backend;
     backend.args = getBackendArgsForRuntime(backend);
-    const hermesCwd = resolveHermesCwd();
+    const agrippaCwd = resolveAgrippaCwd();
     const webDist = resolveWebDist();
     const readyFile = backend.readyFile ? makeDashboardReadyFile() : null;
-    await advanceBootProgress("backend.spawn", `Starting Hermes backend via ${backend.label}`, 84);
-    rememberLog(`Starting Hermes backend via ${backend.label}`);
+    await advanceBootProgress("backend.spawn", `Starting Agrippa backend via ${backend.label}`, 84);
+    rememberLog(`Starting Agrippa backend via ${backend.label}`);
     const profile = primaryProfileKey();
     const parentStartMarker = await desktopParentStartMarker();
     const backendNonce = crypto8.randomBytes(16).toString("hex");
     const parentIdentityEnv = parentWatchdogEnv(process.pid, parentStartMarker, backendNonce);
-    const hermesProcess = spawn6(
+    const agrippaProcess = spawn6(
       backend.command,
       backend.args,
       hiddenWindowsChildOptions({
-        cwd: hermesCwd,
+        cwd: agrippaCwd,
         env: {
           ...process.env,
-          // Explicitly pin HERMES_HOME for the child so Python's get_hermes_home()
-          // resolves to the SAME location our resolveHermesHome() picked. Without
-          // this pin, Python falls back to ~/.hermes on every platform — fine on
+          // Explicitly pin AGRIPPA_HOME for the child so Python's get_agrippa_home()
+          // resolves to the SAME location our resolveAgrippaHome() picked. Without
+          // this pin, Python falls back to ~/.agrippa on every platform — fine on
           // mac/linux (where our default matches), but on Windows our default is
-          // %LOCALAPPDATA%\hermes, which differs from C:\Users\<u>\.hermes.
+          // %LOCALAPPDATA%\agrippa, which differs from C:\Users\<u>\.agrippa.
           // Mismatch would split config / sessions / .env / logs across two
-          // directories. install.ps1 sets HERMES_HOME via setx; the desktop
+          // directories. install.ps1 sets AGRIPPA_HOME via setx; the desktop
           // can't reliably do that, so we set it inline for every spawn.
-          HERMES_HOME,
+          AGRIPPA_HOME,
           ...backend.env,
           ...desktopGatewayProxyEnv(),
-          TERMINAL_CWD: hermesCwd,
-          HERMES_DASHBOARD_SESSION_TOKEN: token,
+          TERMINAL_CWD: agrippaCwd,
+          AGRIPPA_DASHBOARD_SESSION_TOKEN: token,
           // Marks this dashboard backend as desktop-spawned so it runs the cron
           // scheduler tick loop (the gateway isn't running under the app).
-          HERMES_DESKTOP: "1",
+          AGRIPPA_DESKTOP: "1",
           // Exact parent identity lets the backend self-exit after an unclean
           // Desktop death without mistaking a reused PID for its owner. If the
           // optional marker probe fails, retain legacy PID-only tracking.
           ...parentIdentityEnv,
-          HERMES_WEB_DIST: webDist,
-          ...readyFile ? { HERMES_DESKTOP_READY_FILE: readyFile } : {}
+          AGRIPPA_WEB_DIST: webDist,
+          ...readyFile ? { AGRIPPA_DESKTOP_READY_FILE: readyFile } : {}
         },
         shell: backend.shell,
         stdio: ["ignore", "pipe", "pipe"]
       })
     );
     const primaryOutputTail = createBackendOutputTail();
-    primaryOutputTail.attach(hermesProcess);
-    const portAnnouncement = waitForDashboardPortAnnouncement(hermesProcess, {
+    primaryOutputTail.attach(agrippaProcess);
+    const portAnnouncement = waitForDashboardPortAnnouncement(agrippaProcess, {
       bufferedOutput: () => primaryOutputTail.text(),
       describeOutputTail: () => primaryOutputTail.describe(),
       readyFile
@@ -30041,38 +30041,38 @@ async function startHermes() {
     portAnnouncement.catch(() => {
     });
     await claimBackendChild(
-      hermesProcess,
+      agrippaProcess,
       `${backend.command} ${backend.args.join(" ")}`,
       profile,
       backendNonce,
       primaryOutputTail
     );
-    const processOwner = backendConnectionState.attachProcess(connectionAttempt, hermesProcess);
+    const processOwner = backendConnectionState.attachProcess(connectionAttempt, agrippaProcess);
     if (!processOwner) {
-      stopBackendChild2(hermesProcess);
-      await waitForBackendExit(hermesProcess);
-      releaseBackendChild(hermesProcess);
-      throw new Error("Hermes backend start was superseded by a newer connection attempt.");
+      stopBackendChild2(agrippaProcess);
+      await waitForBackendExit(agrippaProcess);
+      releaseBackendChild(agrippaProcess);
+      throw new Error("Agrippa backend start was superseded by a newer connection attempt.");
     }
-    hermesProcess.stdout.on("data", rememberLog);
-    hermesProcess.stderr.on("data", rememberLog);
+    agrippaProcess.stdout.on("data", rememberLog);
+    agrippaProcess.stderr.on("data", rememberLog);
     let backendReady = false;
     let rejectBackendStart = null;
     const backendStartFailed = new Promise((_resolve, reject) => {
       rejectBackendStart = reject;
     });
-    hermesProcess.once("error", (error) => {
-      releaseBackendChild(hermesProcess);
+    agrippaProcess.once("error", (error) => {
+      releaseBackendChild(agrippaProcess);
       if (!backendConnectionState.clearForCurrentProcess(processOwner)) {
-        rememberLog(`Ignoring stale Hermes backend error: ${error.message}`);
-        rejectBackendStart?.(new Error("Hermes backend start was superseded by a newer connection attempt."));
+        rememberLog(`Ignoring stale Agrippa backend error: ${error.message}`);
+        rejectBackendStart?.(new Error("Agrippa backend start was superseded by a newer connection attempt."));
         return;
       }
-      rememberLog(`Hermes backend failed to start: ${error.message}`);
+      rememberLog(`Agrippa backend failed to start: ${error.message}`);
       updateBootProgress(
         {
           error: error.message,
-          message: `Hermes backend failed to start: ${error.message}`,
+          message: `Agrippa backend failed to start: ${error.message}`,
           phase: "backend.error",
           running: false
         },
@@ -30081,19 +30081,19 @@ async function startHermes() {
       sendBackendExit({ code: null, signal: null, error: error.message });
       rejectBackendStart?.(error);
     });
-    hermesProcess.once("exit", (code, signal) => {
-      releaseBackendChild(hermesProcess);
+    agrippaProcess.once("exit", (code, signal) => {
+      releaseBackendChild(agrippaProcess);
       if (!backendConnectionState.clearForCurrentProcess(processOwner)) {
-        rememberLog(`Ignoring stale Hermes backend exit (${signal || code})`);
+        rememberLog(`Ignoring stale Agrippa backend exit (${signal || code})`);
         if (!backendReady) {
-          rejectBackendStart?.(new Error("Hermes backend start was superseded by a newer connection attempt."));
+          rejectBackendStart?.(new Error("Agrippa backend start was superseded by a newer connection attempt."));
         }
         return;
       }
-      rememberLog(`Hermes backend exited (${signal || code})`);
+      rememberLog(`Agrippa backend exited (${signal || code})`);
       sendBackendExit({ code, signal });
       if (!backendReady) {
-        const message = `Hermes backend exited before it became ready (${signal || code}).${primaryOutputTail.describe()}`;
+        const message = `Agrippa backend exited before it became ready (${signal || code}).${primaryOutputTail.describe()}`;
         updateBootProgress(
           {
             error: message,
@@ -30105,37 +30105,37 @@ async function startHermes() {
         );
         rejectBackendStart?.(
           new Error(
-            `Hermes backend exited before it became ready (${signal || code}). Log: ${DESKTOP_LOG_PATH}
-${recentHermesLog()}`
+            `Agrippa backend exited before it became ready (${signal || code}). Log: ${DESKTOP_LOG_PATH}
+${recentAgrippaLog()}`
           )
         );
       }
     });
-    await advanceBootProgress("backend.port", "Waiting for Hermes backend to launch", 86);
+    await advanceBootProgress("backend.port", "Waiting for Agrippa backend to launch", 86);
     const port = await Promise.race([portAnnouncement, backendStartFailed]);
     if (readyFile) {
       fs29.unlink(readyFile, () => {
       });
     }
     const baseUrl = `http://127.0.0.1:${port}`;
-    await advanceBootProgress("backend.wait", "Waiting for Hermes backend to become ready", 90);
-    await Promise.race([waitForHermes(baseUrl, token), backendStartFailed]);
+    await advanceBootProgress("backend.wait", "Waiting for Agrippa backend to become ready", 90);
+    await Promise.race([waitForAgrippa(baseUrl, token), backendStartFailed]);
     backendReady = true;
     backendStartFailure = null;
     const authToken = await adoptServedDashboardToken(baseUrl, token, {
-      childAlive: () => hermesProcess.exitCode === null && !hermesProcess.killed,
+      childAlive: () => agrippaProcess.exitCode === null && !agrippaProcess.killed,
       rememberLog
     });
     const wsUrl = `ws://127.0.0.1:${port}/api/ws?token=${encodeURIComponent(authToken)}`;
     const wsProbe = await probeGatewayWebSocket(wsUrl, { WebSocketImpl: globalThis.WebSocket });
     if (!wsProbe.ok) {
       throw new Error(
-        `Local Hermes backend is HTTP-reachable but the WebSocket (/api/ws) rejected the session token: ${wsProbe.reason}`
+        `Local Agrippa backend is HTTP-reachable but the WebSocket (/api/ws) rejected the session token: ${wsProbe.reason}`
       );
     }
     updateBootProgress({
       phase: "backend.ready",
-      message: "Hermes backend is ready. Finalizing desktop startup",
+      message: "Agrippa backend is ready. Finalizing desktop startup",
       progress: 94,
       running: true,
       error: null
@@ -30148,7 +30148,7 @@ ${recentHermesLog()}`
       authMode: "token",
       token: authToken,
       wsUrl,
-      logs: hermesLog.slice(-80),
+      logs: agrippaLog.slice(-80),
       ...getWindowState()
     };
   })().catch(async (error) => {
@@ -30267,7 +30267,7 @@ function spawnSecondaryWindow({
     height: SESSION_WINDOW_MIN_HEIGHT,
     minWidth: SESSION_WINDOW_MIN_WIDTH,
     minHeight: SESSION_WINDOW_MIN_HEIGHT,
-    title: "Hermes",
+    title: "Agrippa",
     titleBarStyle: "hidden",
     titleBarOverlay: getTitleBarOverlayOptions(),
     trafficLightPosition: IS_MAC2 ? WINDOW_BUTTON_POSITION : void 0,
@@ -30326,7 +30326,7 @@ function notifyBrowserPopoutClosed(tabId) {
   }
   for (const other of BrowserWindow2.getAllWindows()) {
     if (!other.isDestroyed()) {
-      other.webContents.send("hermes:browser-popout:closed", tabId);
+      other.webContents.send("agrippa:browser-popout:closed", tabId);
     }
   }
 }
@@ -30337,7 +30337,7 @@ function spawnBrowserWindow(tabId) {
     height: BROWSER_WINDOW_HEIGHT,
     minWidth: BROWSER_WINDOW_MIN_WIDTH,
     minHeight: BROWSER_WINDOW_MIN_HEIGHT,
-    title: "Hermes",
+    title: "Agrippa",
     titleBarStyle: "hidden",
     titleBarOverlay: getTitleBarOverlayOptions(),
     trafficLightPosition: IS_MAC2 ? WINDOW_BUTTON_POSITION : void 0,
@@ -30395,7 +30395,7 @@ function createInstanceWindow() {
     ...nextInstanceBounds(),
     minWidth: MIN_WIDTH,
     minHeight: MIN_HEIGHT,
-    title: "Hermes",
+    title: "Agrippa",
     titleBarStyle: "hidden",
     titleBarOverlay: getTitleBarOverlayOptions(),
     trafficLightPosition: IS_MAC2 ? WINDOW_BUTTON_POSITION : void 0,
@@ -30473,7 +30473,7 @@ function spawnPetOverlayWindow(bounds) {
     // taskbar/alt-tab entry. On macOS, cmd-tab is app-level and this can make
     // the whole app look like it vanished when the only newly-created visible
     // window is a frameless overlay. Use NSPanel + Mission Control hiding below
-    // instead, leaving the main Hermes app as the Dock/cmd-tab anchor.
+    // instead, leaving the main Agrippa app as the Dock/cmd-tab anchor.
     skipTaskbar: !IS_MAC2,
     hasShadow: false,
     alwaysOnTop: true,
@@ -30483,9 +30483,9 @@ function spawnPetOverlayWindow(bounds) {
     hiddenInMissionControl: IS_MAC2,
     // Non-activating: the overlay must never become the app's key/main window,
     // or it (a frameless, taskbar-skipping panel) becomes the app's switcher
-    // anchor and the Hermes icon drops out of cmd/alt-tab — especially when the
+    // anchor and the Agrippa icon drops out of cmd/alt-tab — especially when the
     // main window is minimized. We flip this on only while the composer needs
-    // the keyboard (see hermes:pet-overlay:set-focusable).
+    // the keyboard (see agrippa:pet-overlay:set-focusable).
     focusable: false,
     show: false,
     // Fully transparent — the renderer paints only the sprite + bubble.
@@ -30518,7 +30518,7 @@ function spawnPetOverlayWindow(bounds) {
       petOverlayWindow = null;
     }
     if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send("hermes:pet-overlay:control", { type: "pop-in" });
+      mainWindow.webContents.send("agrippa:pet-overlay:control", { type: "pop-in" });
     }
   });
   attachRendererConsoleCapture(win, "pet-overlay", rememberLog);
@@ -30645,7 +30645,7 @@ function startHudCursorFeed(win) {
       return;
     }
     last2 = key;
-    win.webContents.send("hermes:hud:cursor", point);
+    win.webContents.send("agrippa:hud:cursor", point);
   }, HUD_CURSOR_POLL_MS);
   win.on("closed", () => clearInterval(timer));
 }
@@ -30654,7 +30654,7 @@ function startHudGameOverlayFeed(win) {
   let last2 = { active: false, app: "" };
   const push = (state) => {
     if (!win.isDestroyed()) {
-      win.webContents.send("hermes:hud:game-overlay", state);
+      win.webContents.send("agrippa:hud:game-overlay", state);
     }
   };
   win.webContents.on("did-finish-load", () => push(last2));
@@ -30666,7 +30666,7 @@ function startHudGameOverlayFeed(win) {
     }
     if (!reported) {
       reported = true;
-      console.warn(`[hermes] HUD cannot enumerate windows: ${windows.reason}`);
+      console.warn(`[agrippa] HUD cannot enumerate windows: ${windows.reason}`);
     }
     return null;
   };
@@ -30707,7 +30707,7 @@ function broadcastHudState(open) {
   const payload = { open, sessionId: hudSessionId };
   for (const win of BrowserWindow2.getAllWindows()) {
     if (!win.isDestroyed()) {
-      win.webContents.send("hermes:hud:changed", payload);
+      win.webContents.send("agrippa:hud:changed", payload);
     }
   }
 }
@@ -30725,7 +30725,7 @@ function spawnHudWindow(sessionId2, profile) {
     // window grows a few px every drag (worse at >100% DPI scaling). The
     // composer drag calls setPosition, which must move the window, not resize
     // it. Resizing is done by the renderer's edge/corner handles through
-    // `hermes:hud:set-bounds`, which flips resizable on for the call — the
+    // `agrippa:hud:set-bounds`, which flips resizable on for the call — the
     // same pattern the pet overlay uses for its wheel-scale.
     resizable: false,
     // macOS AppKit's constrainFrameRect clamps setBounds to the current
@@ -30817,7 +30817,7 @@ function openHudWindow(sessionId2, profile) {
     }
     if (sessionId2 && sessionId2 !== hudSessionId) {
       hudSessionId = sessionId2;
-      hudWindow.webContents.send("hermes:hud:goto", sessionId2);
+      hudWindow.webContents.send("agrippa:hud:goto", sessionId2);
       broadcastHudState(true);
     }
     focusWindow(hudWindow);
@@ -30923,7 +30923,7 @@ function spawnQuickEntryWindow() {
   });
   win.webContents.on("did-finish-load", () => {
     if (!win.isDestroyed() && quickEntryLastState) {
-      win.webContents.send("hermes:quick-entry:state", quickEntryLastState);
+      win.webContents.send("agrippa:quick-entry:state", quickEntryLastState);
     }
   });
   attachRendererConsoleCapture(win, "quick-entry", rememberLog);
@@ -30953,7 +30953,7 @@ function showQuickEntryWindow() {
   repositionQuickEntryWindow(quickEntryWindow);
   quickEntryWindow.show();
   quickEntryWindow.focus();
-  quickEntryWindow.webContents.send("hermes:quick-entry:shown");
+  quickEntryWindow.webContents.send("agrippa:quick-entry:shown");
 }
 function hideQuickEntryWindow() {
   if (quickEntryWindow && !quickEntryWindow.isDestroyed()) {
@@ -30997,7 +30997,7 @@ function createWindow() {
     ...computeWindowOptions(savedWindowState, screen3.getAllDisplays()),
     minWidth: MIN_WIDTH,
     minHeight: MIN_HEIGHT,
-    title: "Hermes",
+    title: "Agrippa",
     // Frameless title bar on every platform so the renderer can paint the
     // "hide sidebar" button (and other left-side titlebar tools) flush with
     // the top edge — matching the macOS layout where the traffic lights sit
@@ -31130,7 +31130,7 @@ function createWindow() {
           errorCode: details?.errorCode,
           url: details?.url,
           errorDescription: "The desktop renderer failed to load repeatedly after the update.",
-          repairHint: "hermes desktop --force-build",
+          repairHint: "agrippa desktop --force-build",
           reloadUrl: DEV_SERVER || pathToFileURL6(resolveRendererIndex()).toString()
         });
       }
@@ -31151,7 +31151,7 @@ function createWindow() {
       errorCode: "ERR_FILE_NOT_FOUND",
       errorDescription: `The desktop renderer bundle is incomplete after the last update (${tornAssets.length} missing file(s)).`,
       missingAssets: tornAssets,
-      repairHint: "hermes desktop --force-build",
+      repairHint: "agrippa desktop --force-build",
       reloadUrl: pathToFileURL6(rendererIndex).toString()
     });
   } else {
@@ -31161,19 +31161,19 @@ function createWindow() {
       "Renderer"
     );
   }
-  startHermes().catch((error) => rememberLog(error.stack || error.message));
+  startAgrippa().catch((error) => rememberLog(error.stack || error.message));
   mainWindow.webContents.once("did-finish-load", () => {
     broadcastBootProgress();
     sendWindowStateChanged();
   });
 }
-ipcMain7.handle("hermes:connection", async (_event, profile) => {
+ipcMain7.handle("agrippa:connection", async (_event, profile) => {
   const profileKey = profile && String(profile).trim() ? String(profile).trim() : primaryProfileKey();
   const connection = await backendDialClaims.run(backendScopeKey(null, profileKey), () => ensureBackend(profile));
   const connectionId = resolvedConnectionId(readDesktopConnectionsRegistry(), connection);
   return connectionId ? { ...connection, connectionId } : connection;
 });
-ipcMain7.handle("hermes:connection:for", async (_event, payload) => {
+ipcMain7.handle("agrippa:connection:for", async (_event, payload) => {
   const { connectionId, profile } = payload && typeof payload === "object" ? payload : {};
   const registry = readDesktopConnectionsRegistry();
   const id = String(connectionId || "").trim() || registry.primary;
@@ -31182,7 +31182,7 @@ ipcMain7.handle("hermes:connection:for", async (_event, payload) => {
 });
 var windowConnectionRoutes = new WindowConnectionRouteRegistry();
 var windowConnectionRouteOwners = /* @__PURE__ */ new Set();
-ipcMain7.on("hermes:connection:active-route", (event, route) => {
+ipcMain7.on("agrippa:connection:active-route", (event, route) => {
   const id = event.sender.id;
   const previous = windowConnectionRoutes.get(id);
   const next = windowConnectionRoutes.set(id, route);
@@ -31198,7 +31198,7 @@ ipcMain7.on("hermes:connection:active-route", (event, route) => {
     });
   }
 });
-ipcMain7.handle("hermes:connection:revalidate", async () => {
+ipcMain7.handle("agrippa:connection:revalidate", async () => {
   const connectionPromise = backendConnectionState.getPromise();
   if (!connectionPromise) {
     await revalidatePool();
@@ -31211,7 +31211,7 @@ ipcMain7.handle("hermes:connection:revalidate", async () => {
         currentConnectionPromise: () => backendConnectionState.getPromise(),
         log: rememberLog,
         probe: (connection, path30, options) => fetchJsonForBackend(connection, path30, options),
-        resetConnection: () => resetHermesConnection({ soft: true }),
+        resetConnection: () => resetAgrippaConnection({ soft: true }),
         tracker: remoteLiveness
       }),
       revalidatePool()
@@ -31261,14 +31261,14 @@ function revalidateSuspectPoolAfterResume() {
     })
   );
 }
-ipcMain7.handle("hermes:backend:touch", async (_event, profile) => {
+ipcMain7.handle("agrippa:backend:touch", async (_event, profile) => {
   touchPoolBackend(profile);
   return { ok: true };
 });
-ipcMain7.handle("hermes:gateway:ws-url", async (_event, profile) => {
+ipcMain7.handle("agrippa:gateway:ws-url", async (_event, profile) => {
   return gatewayWsUrlIpcResult(() => freshGatewayWsUrl(profile));
 });
-ipcMain7.handle("hermes:window:openSession", async (_event, sessionId2, opts) => {
+ipcMain7.handle("agrippa:window:openSession", async (_event, sessionId2, opts) => {
   if (typeof sessionId2 !== "string" || !sessionId2.trim()) {
     return { ok: false, error: "invalid-session-id" };
   }
@@ -31278,33 +31278,33 @@ ipcMain7.handle("hermes:window:openSession", async (_event, sessionId2, opts) =>
   });
   return { ok: true };
 });
-ipcMain7.handle("hermes:window:openInstance", async () => {
+ipcMain7.handle("agrippa:window:openInstance", async () => {
   createInstanceWindow();
   return { ok: true };
 });
-ipcMain7.handle("hermes:window:openBrowser", async (_event, tabId) => {
+ipcMain7.handle("agrippa:window:openBrowser", async (_event, tabId) => {
   if (typeof tabId !== "string" || !tabId.trim()) {
     return { ok: false, error: "invalid-tab-id" };
   }
   createBrowserWindow(tabId.trim());
   return { ok: true };
 });
-ipcMain7.handle("hermes:window:openInTerminal", async (_event, sessionId2, opts) => {
+ipcMain7.handle("agrippa:window:openInTerminal", async (_event, sessionId2, opts) => {
   if (typeof sessionId2 !== "string" || !sessionId2.trim()) {
     return { ok: false, error: "invalid-session-id" };
   }
   try {
     const profile = typeof opts?.profile === "string" ? opts.profile.trim() : "";
-    const backend = resolveHermesBackend(tuiResumeArgs(sessionId2.trim(), profile || void 0));
+    const backend = resolveAgrippaBackend(tuiResumeArgs(sessionId2.trim(), profile || void 0));
     if (!backend.command) {
-      return { ok: false, error: "Hermes is not installed yet" };
+      return { ok: false, error: "Agrippa is not installed yet" };
     }
     const { cwd } = sanitizeWorkspaceCwd(opts?.cwd);
     const scriptDir = path29.join(app3.getPath("userData"), "open-in-terminal");
     fs29.mkdirSync(scriptDir, { recursive: true });
     const scriptPath = path29.join(
       scriptDir,
-      `hermes-${crypto8.randomBytes(6).toString("hex")}${terminalScriptExtension()}`
+      `agrippa-${crypto8.randomBytes(6).toString("hex")}${terminalScriptExtension()}`
     );
     fs29.writeFileSync(
       scriptPath,
@@ -31312,7 +31312,7 @@ ipcMain7.handle("hermes:window:openInTerminal", async (_event, sessionId2, opts)
         args: backend.args,
         command: backend.command,
         cwd,
-        env: terminalScriptEnv(backend.env, HERMES_HOME)
+        env: terminalScriptEnv(backend.env, AGRIPPA_HOME)
       }),
       { mode: 448 }
     );
@@ -31329,16 +31329,16 @@ ipcMain7.handle("hermes:window:openInTerminal", async (_event, sessionId2, opts)
     return { ok: false, error: error.message };
   }
 });
-ipcMain7.handle("hermes:wake-indicator:get", () => wakeIndicatorController.getState());
-ipcMain7.on("hermes:wake-indicator:set", (_event, state) => {
+ipcMain7.handle("agrippa:wake-indicator:get", () => wakeIndicatorController.getState());
+ipcMain7.on("agrippa:wake-indicator:set", (_event, state) => {
   wakeIndicatorController.setState(state);
 });
-ipcMain7.handle("hermes:zoom:get", (event) => {
+ipcMain7.handle("agrippa:zoom:get", (event) => {
   const window2 = BrowserWindow2.fromWebContents(event.sender);
   const level = window2 && !window2.isDestroyed() ? window2.webContents.getZoomLevel() : DEFAULT_ZOOM_LEVEL;
   return { level, percent: zoomLevelToPercent(level) };
 });
-ipcMain7.on("hermes:zoom:set-percent", (event, percent) => {
+ipcMain7.on("agrippa:zoom:set-percent", (event, percent) => {
   const window2 = BrowserWindow2.fromWebContents(event.sender);
   if (!window2 || window2.isDestroyed()) {
     return;
@@ -31362,7 +31362,7 @@ var hudIpc = registerHudIpc({
     hudSessionId = value;
   }
 });
-ipcMain7.handle("hermes:backend:recycle", async (_event, profile) => {
+ipcMain7.handle("agrippa:backend:recycle", async (_event, profile) => {
   await recycleOwnedBackend({
     notifyApplied: sendConnectionApplied,
     primaryProfile: primaryProfileKey(),
@@ -31373,7 +31373,7 @@ ipcMain7.handle("hermes:backend:recycle", async (_event, profile) => {
   });
   return { ok: true };
 });
-ipcMain7.handle("hermes:bootstrap:reset", async () => {
+ipcMain7.handle("agrippa:bootstrap:reset", async () => {
   rememberLog("[bootstrap] reset requested by renderer; clearing latched failure");
   await teardownPrimaryBackendAndWait();
   bootstrapFailure = null;
@@ -31383,7 +31383,7 @@ ipcMain7.handle("hermes:bootstrap:reset", async () => {
   resetBootstrapSnapshot();
   return { ok: true };
 });
-ipcMain7.handle("hermes:bootstrap:repair", async () => {
+ipcMain7.handle("agrippa:bootstrap:repair", async () => {
   bootstrapRepairAttempt += 1;
   const primaryProc = backendConnectionState.getProcess();
   const primaryBackendAlive = Boolean(
@@ -31402,15 +31402,15 @@ ipcMain7.handle("hermes:bootstrap:repair", async () => {
   backendStartFailure = null;
   remoteReauthFailure = null;
   getFirstRunSetupGate().resetForRepair();
-  resetHermesConnection();
+  resetAgrippaConnection();
   return { ok: true };
 });
-ipcMain7.handle("hermes:bootstrap:continue-local", async () => {
+ipcMain7.handle("agrippa:bootstrap:continue-local", async () => {
   rememberLog("[bootstrap] local install selected by renderer; continuing first-launch bootstrap");
   continueFirstRunLocalBootstrap();
   return { ok: true };
 });
-ipcMain7.handle("hermes:bootstrap:cancel", async () => {
+ipcMain7.handle("agrippa:bootstrap:cancel", async () => {
   if (bootstrapAbortController) {
     try {
       bootstrapAbortController.abort();
@@ -31420,13 +31420,13 @@ ipcMain7.handle("hermes:bootstrap:cancel", async () => {
   }
   return { ok: false, cancelled: false };
 });
-ipcMain7.handle("hermes:boot-progress:get", async () => bootProgressState);
-ipcMain7.handle("hermes:bootstrap:get", async () => getBootstrapState());
+ipcMain7.handle("agrippa:boot-progress:get", async () => bootProgressState);
+ipcMain7.handle("agrippa:bootstrap:get", async () => getBootstrapState());
 ipcMain7.handle(
-  "hermes:connection-config:get",
+  "agrippa:connection-config:get",
   async (_event, profile) => sanitizeDesktopConnectionConfig(readDesktopConnectionConfig(), profile)
 );
-ipcMain7.handle("hermes:plugin-profile-routes", async (_event, rawProfileNames) => {
+ipcMain7.handle("agrippa:plugin-profile-routes", async (_event, rawProfileNames) => {
   const fallbackProfileNames = Array.isArray(rawProfileNames) ? rawProfileNames.filter((name) => typeof name === "string").map((name) => name.trim()).filter(Boolean).slice(0, 256) : [];
   const registry = readDesktopConnectionsRegistry();
   const enumerations = await enumerateRegistryAgentSources(registry);
@@ -31469,8 +31469,8 @@ ipcMain7.handle("hermes:plugin-profile-routes", async (_event, rawProfileNames) 
   }
   return buildRegistryProfileRoutes({ agents, sources: registry.connections });
 });
-ipcMain7.handle("hermes:ssh-config:hosts", async () => ({ hosts: collectSshConfigHosts() }));
-ipcMain7.handle("hermes:ssh-config:resolve", async (_event, host) => {
+ipcMain7.handle("agrippa:ssh-config:hosts", async () => ({ hosts: collectSshConfigHosts() }));
+ipcMain7.handle("agrippa:ssh-config:resolve", async (_event, host) => {
   const value = String(host || "").trim();
   if (!value) {
     throw new Error("SSH host is required.");
@@ -31504,15 +31504,15 @@ ipcMain7.handle("hermes:ssh-config:resolve", async (_event, host) => {
     });
   });
 });
-ipcMain7.handle("hermes:connection-config:test", async (_event, payload) => testDesktopConnectionConfig(payload));
-ipcMain7.handle("hermes:secret-storage:get", async () => ({ on: secretStoragePolicy().on }));
-ipcMain7.handle("hermes:secret-storage:set", async (_event, on) => applySecretStorageEncryption(on === true));
-ipcMain7.handle("hermes:connections:list", async () => sanitizeConnectionsRegistry());
-ipcMain7.handle("hermes:connections:save", async (_event, payload) => {
+ipcMain7.handle("agrippa:connection-config:test", async (_event, payload) => testDesktopConnectionConfig(payload));
+ipcMain7.handle("agrippa:secret-storage:get", async () => ({ on: secretStoragePolicy().on }));
+ipcMain7.handle("agrippa:secret-storage:set", async (_event, on) => applySecretStorageEncryption(on === true));
+ipcMain7.handle("agrippa:connections:list", async () => sanitizeConnectionsRegistry());
+ipcMain7.handle("agrippa:connections:save", async (_event, payload) => {
   const saved = await saveRegistryConnection(payload);
   return { ok: true, connection: saved, registry: sanitizeConnectionsRegistry() };
 });
-ipcMain7.handle("hermes:connections:remove", async (_event, id) => {
+ipcMain7.handle("agrippa:connections:remove", async (_event, id) => {
   const key = String(id || "");
   managedConnectionUpdateGate.assertCanMutate(key);
   const registry = removeConnection(readDesktopConnectionsRegistry(), key);
@@ -31521,24 +31521,24 @@ ipcMain7.handle("hermes:connections:remove", async (_event, id) => {
   broadcastConnectionsChanged({ connectionId: key, reason: "removed" });
   return { ok: true, registry: sanitizeConnectionsRegistry(registry) };
 });
-ipcMain7.handle("hermes:connections:set-primary", async (_event, id) => {
+ipcMain7.handle("agrippa:connections:set-primary", async (_event, id) => {
   assertCanMutateManagedPrimaryRouting();
   const registry = setPrimaryConnection(readDesktopConnectionsRegistry(), String(id || ""));
   writeDesktopConnectionsRegistry(registry);
   return { ok: true, registry: sanitizeConnectionsRegistry(registry) };
 });
-ipcMain7.handle("hermes:connections:set-launch-mode", async (_event, mode) => {
+ipcMain7.handle("agrippa:connections:set-launch-mode", async (_event, mode) => {
   assertCanMutateManagedPrimaryRouting();
   const registry = setConnectionLaunchMode(readDesktopConnectionsRegistry(), String(mode || ""));
   writeDesktopConnectionsRegistry(registry);
   return { ok: true, registry: sanitizeConnectionsRegistry(registry) };
 });
-ipcMain7.handle("hermes:connections:set-last-used", async (_event, id) => {
+ipcMain7.handle("agrippa:connections:set-last-used", async (_event, id) => {
   const registry = setLastUsedConnection(readDesktopConnectionsRegistry(), String(id || ""));
   writeDesktopConnectionsRegistry(registry);
   return { ok: true, registry: sanitizeConnectionsRegistry(registry) };
 });
-ipcMain7.handle("hermes:connections:test", async (_event, id) => {
+ipcMain7.handle("agrippa:connections:test", async (_event, id) => {
   const registry = readDesktopConnectionsRegistry();
   const entry = registry.connections.find((c3) => c3.id === String(id || ""));
   if (!entry) {
@@ -31551,7 +31551,7 @@ ipcMain7.handle("hermes:connections:test", async (_event, id) => {
       sshUser: entry.user,
       sshPort: entry.port,
       sshKeyPath: entry.keyPath,
-      sshRemoteHermesPath: entry.remoteHermesPath
+      sshRemoteAgrippaPath: entry.remoteAgrippaPath
     });
     if (result?.reachable) {
       sshInventoryAttemptedAt.delete(entry.id);
@@ -31565,7 +31565,7 @@ ipcMain7.handle("hermes:connections:test", async (_event, id) => {
   let authMode = "token";
   let testHeaders = {};
   if (entry.kind === "local") {
-    const local = await startHermes();
+    const local = await startAgrippa();
     baseUrl = local.baseUrl;
     token = local.token;
     authMode = normAuthMode(local.authMode);
@@ -31639,7 +31639,7 @@ async function probeSshProfileInventory(connection) {
     user: connection.user,
     port: connection.port,
     keyPath: connection.keyPath,
-    remoteHermesPath: connection.remoteHermesPath
+    remoteAgrippaPath: connection.remoteAgrippaPath
   });
   if (!sshConfig) {
     return;
@@ -31650,7 +31650,7 @@ async function probeSshProfileInventory(connection) {
   );
   try {
     await ssh.open();
-    const profiles = await listRemoteHermesProfiles(ssh);
+    const profiles = await listRemoteAgrippaProfiles(ssh);
     if (profiles.length > 0) {
       sshRosterCache.set(connection.id, profiles);
     }
@@ -31756,7 +31756,7 @@ async function enumerateRegistryAgentSources(registry = readDesktopConnectionsRe
     })
   );
 }
-ipcMain7.handle("hermes:agents:roster", async () => {
+ipcMain7.handle("agrippa:agents:roster", async () => {
   const registry = readDesktopConnectionsRegistry();
   const enumerations = await enumerateRegistryAgentSources(registry);
   return {
@@ -31783,7 +31783,7 @@ var registryGatewayWsUrlHandler = createRegistryGatewayWsUrlHandler({
   buildTicketUrl: buildGatewayWsUrlWithTicket,
   rememberHeaders: rememberRemoteWsHeaders
 });
-ipcMain7.handle("hermes:gateway:ws-url-for", async (_event, payload) => {
+ipcMain7.handle("agrippa:gateway:ws-url-for", async (_event, payload) => {
   return gatewayWsUrlIpcResult(() => registryGatewayWsUrlHandler(payload));
 });
 async function requestManagedSshUpdate(rawId) {
@@ -31821,8 +31821,8 @@ async function requestManagedSshUpdate(rawId) {
   managedConnectionUpdates.set(connectionId, operation);
   return operation;
 }
-ipcMain7.handle("hermes:connections:update-managed", async (_event, rawId) => requestManagedSshUpdate(rawId));
-ipcMain7.handle("hermes:connections:update-all", async (_event, payload) => {
+ipcMain7.handle("agrippa:connections:update-managed", async (_event, rawId) => requestManagedSshUpdate(rawId));
+ipcMain7.handle("agrippa:connections:update-all", async (_event, payload) => {
   const registry = readDesktopConnectionsRegistry();
   const excludeIds = new Set(
     Array.isArray(payload?.excludeIds) ? payload.excludeIds.map((id) => String(id)) : []
@@ -31853,7 +31853,7 @@ ipcMain7.handle("hermes:connections:update-all", async (_event, payload) => {
           backendScopeKey(connection.id, null),
           () => ensureRegistryBackend(connection.id, null)
         );
-        const body = await postJsonForBackend(descriptor, "/api/hermes/update", {}, { timeoutMs: 15e3 });
+        const body = await postJsonForBackend(descriptor, "/api/agrippa/update", {}, { timeoutMs: 15e3 });
         if (body?.ok === false) {
           return {
             ...base,
@@ -31908,8 +31908,8 @@ async function fetchJsonForBackend(descriptor, path30, opts = {}) {
     headers: descriptor.headers
   });
 }
-ipcMain7.handle("hermes:connection-config:probe", async (_event, rawUrl) => probeRemoteAuthMode(rawUrl));
-ipcMain7.handle("hermes:connection-config:oauth-login", async (_event, rawUrl) => {
+ipcMain7.handle("agrippa:connection-config:probe", async (_event, rawUrl) => probeRemoteAuthMode(rawUrl));
+ipcMain7.handle("agrippa:connection-config:oauth-login", async (_event, rawUrl) => {
   const baseUrl = normalizeRemoteBaseUrl(rawUrl);
   let statusBody = null;
   try {
@@ -31941,38 +31941,38 @@ ipcMain7.handle("hermes:connection-config:oauth-login", async (_event, rawUrl) =
   }
   return { ok: true, baseUrl, connected };
 });
-ipcMain7.handle("hermes:connection-config:oauth-logout", async (_event, rawUrl) => {
+ipcMain7.handle("agrippa:connection-config:oauth-logout", async (_event, rawUrl) => {
   const baseUrl = normalizeRemoteBaseUrl(rawUrl);
   await clearOauthSession(baseUrl);
   _clearNativeTokens(baseUrl);
   const connected = await hasLiveOauthSession(baseUrl) || hasNativeSession(baseUrl);
   return { ok: true, connected };
 });
-ipcMain7.handle("hermes:cloud:status", async () => ({
+ipcMain7.handle("agrippa:cloud:status", async () => ({
   portalBaseUrl: resolvePortalBaseUrl(),
   signedIn: await hasLivePortalSession()
 }));
-ipcMain7.handle("hermes:cloud:login", async () => {
+ipcMain7.handle("agrippa:cloud:login", async () => {
   await openPortalLoginWindow();
   return { ok: true, signedIn: await hasLivePortalSession() };
 });
-ipcMain7.handle("hermes:cloud:logout", async () => {
+ipcMain7.handle("agrippa:cloud:logout", async () => {
   await clearOauthSession(resolvePortalBaseUrl());
   return { ok: true, signedIn: await hasLivePortalSession() };
 });
-ipcMain7.handle("hermes:cloud:discover", async (_event, org) => {
+ipcMain7.handle("agrippa:cloud:discover", async (_event, org) => {
   return discoverCloudAgents(typeof org === "string" && org ? org : void 0);
 });
-ipcMain7.handle("hermes:cloud:agent-sign-in", async (_event, dashboardUrl) => {
+ipcMain7.handle("agrippa:cloud:agent-sign-in", async (_event, dashboardUrl) => {
   return cloudAgentSilentSignIn(dashboardUrl);
 });
-ipcMain7.handle("hermes:connection-config:save", async (_event, payload) => {
+ipcMain7.handle("agrippa:connection-config:save", async (_event, payload) => {
   assertCanMutateManagedPrimaryRouting();
   const config = coerceDesktopConnectionConfig(payload);
   writeDesktopConnectionConfig(config);
   return sanitizeDesktopConnectionConfig(config, payload?.profile);
 });
-ipcMain7.handle("hermes:connection-config:apply", async (_event, payload) => {
+ipcMain7.handle("agrippa:connection-config:apply", async (_event, payload) => {
   assertCanMutateManagedPrimaryRouting();
   const previousConfig = readDesktopConnectionConfig();
   const previousRegistry = readDesktopConnectionsRegistry();
@@ -32012,27 +32012,27 @@ ipcMain7.handle("hermes:connection-config:apply", async (_event, payload) => {
   });
   return sanitizeDesktopConnectionConfig(config, payload?.profile);
 });
-ipcMain7.handle("hermes:profile:get", async () => ({ profile: readActiveDesktopProfile() }));
-ipcMain7.handle("hermes:profile:remember", async (_event, name) => ({
+ipcMain7.handle("agrippa:profile:get", async () => ({ profile: readActiveDesktopProfile() }));
+ipcMain7.handle("agrippa:profile:remember", async (_event, name) => ({
   profile: writeActiveDesktopProfile(name)
 }));
-ipcMain7.handle("hermes:profile:set", async (_event, name) => {
+ipcMain7.handle("agrippa:profile:set", async (_event, name) => {
   assertCanMutateManagedPrimaryRouting();
   const next = writeActiveDesktopProfile(name);
   await teardownPrimaryBackendAndWait();
   mainWindow?.reload();
   return { profile: next };
 });
-ipcMain7.on("hermes:previewShortcutActive", (_event, active) => {
+ipcMain7.on("agrippa:previewShortcutActive", (_event, active) => {
   previewShortcutActive = Boolean(active);
 });
-ipcMain7.handle("hermes:requestMicrophoneAccess", async () => {
+ipcMain7.handle("agrippa:requestMicrophoneAccess", async () => {
   if (!IS_MAC2 || typeof systemPreferences.askForMediaAccess !== "function") {
     return true;
   }
   return systemPreferences.askForMediaAccess("microphone");
 });
-ipcMain7.handle("hermes:window:readBelow", async (event) => {
+ipcMain7.handle("agrippa:window:readBelow", async (event) => {
   const win = BrowserWindow2.fromWebContents(event.sender);
   if (!win || win.isDestroyed()) {
     return null;
@@ -32275,7 +32275,7 @@ async function teardownConnectionScopedProfileBackend(connectionId, profile) {
     sshBootstrapCoordinator.cancelAndWait(key).then(() => teardownSshConnection(key))
   ]);
 }
-async function handleHermesApiRequest(request2) {
+async function handleAgrippaApiRequest(request2) {
   const registryConnectionId = apiRequestRegistryConnectionId(request2);
   if (registryConnectionId) {
     return dispatchRegistryApiRequest(request2, registryConnectionId);
@@ -32335,7 +32335,7 @@ async function handleHermesApiRequest(request2) {
   await profileRename?.complete();
   return response;
 }
-ipcMain7.handle("hermes:api", async (_event, request2) => {
+ipcMain7.handle("agrippa:api", async (_event, request2) => {
   const deletingProfile = profileNameFromDeleteRequest(request2);
   const mutatingProfile = deletingProfile || profileRenameFromRequest(request2)?.oldName || null;
   const registryConnectionId = apiRequestRegistryConnectionId(request2);
@@ -32351,15 +32351,15 @@ ipcMain7.handle("hermes:api", async (_event, request2) => {
     });
   }
   if (!mutatingProfile) {
-    return handleHermesApiRequest(request2);
+    return handleAgrippaApiRequest(request2);
   }
   const releaseProfileDeletion = profileDeletionGate.acquire(mutatingProfile);
-  return handleHermesApiRequest(request2).finally(releaseProfileDeletion);
+  return handleAgrippaApiRequest(request2).finally(releaseProfileDeletion);
 });
 var isDuplicateNotification = createEventDeduper();
 var claimedAmbientCue = createEventDeduper();
-ipcMain7.handle("hermes:ambient:claim", (_event, key) => !claimedAmbientCue(String(key ?? "")));
-ipcMain7.handle("hermes:notify", (_event, payload) => {
+ipcMain7.handle("agrippa:ambient:claim", (_event, key) => !claimedAmbientCue(String(key ?? "")));
+ipcMain7.handle("agrippa:notify", (_event, payload) => {
   if (!Notification.isSupported()) {
     return false;
   }
@@ -32369,7 +32369,7 @@ ipcMain7.handle("hermes:notify", (_event, payload) => {
   const actions = Array.isArray(payload?.actions) ? payload.actions : [];
   const icon = typeof payload?.icon === "string" && payload.icon.trim() ? payload.icon.trim() : void 0;
   const notification = new Notification({
-    title: payload?.title || "Hermes",
+    title: payload?.title || "Agrippa",
     body: payload?.body || "",
     silent: Boolean(payload?.silent),
     ...icon ? { icon } : {},
@@ -32381,10 +32381,10 @@ ipcMain7.handle("hermes:notify", (_event, payload) => {
     }
     focusWindow(mainWindow);
     if (payload?.sessionId) {
-      mainWindow.webContents.send("hermes:focus-session", payload.sessionId);
+      mainWindow.webContents.send("agrippa:focus-session", payload.sessionId);
     }
     if (payload?.activate || payload?.notifyId) {
-      mainWindow.webContents.send("hermes:notification-activate", {
+      mainWindow.webContents.send("agrippa:notification-activate", {
         activate: payload?.activate,
         notifyId: payload?.notifyId,
         tag: payload?.tag
@@ -32400,11 +32400,11 @@ ipcMain7.handle("hermes:notify", (_event, payload) => {
       return;
     }
     if (payload?.sessionId && !payload?.notifyId && !payload?.activate) {
-      mainWindow.webContents.send("hermes:notification-action", { sessionId: payload.sessionId, actionId: action.id });
+      mainWindow.webContents.send("agrippa:notification-action", { sessionId: payload.sessionId, actionId: action.id });
       return;
     }
     focusWindow(mainWindow);
-    mainWindow.webContents.send("hermes:notification-activate", {
+    mainWindow.webContents.send("agrippa:notification-activate", {
       actionId: action.id,
       activate: action.activate || payload?.activate,
       notifyId: payload?.notifyId,
@@ -32434,13 +32434,13 @@ function persistDataUrlReadMaxMb(maxMb) {
   }
   return next;
 }
-ipcMain7.handle("hermes:data-url-read-max:get", () => ({
+ipcMain7.handle("agrippa:data-url-read-max:get", () => ({
   maxMb: dataUrlReadMaxMb,
   // Keep the default bytes constant visible for tests / diagnostics.
   defaultMaxMb: DATA_URL_READ_DEFAULT_MAX_MB,
   maxBytes: dataUrlReadMaxBytesFromMb(dataUrlReadMaxMb)
 }));
-ipcMain7.handle("hermes:data-url-read-max:set", (_event, maxMb) => {
+ipcMain7.handle("agrippa:data-url-read-max:set", (_event, maxMb) => {
   const next = persistDataUrlReadMaxMb(maxMb);
   return {
     maxMb: next,
@@ -32448,21 +32448,21 @@ ipcMain7.handle("hermes:data-url-read-max:set", (_event, maxMb) => {
     maxBytes: dataUrlReadMaxBytesFromMb(next)
   };
 });
-ipcMain7.handle("hermes:readFileDataUrl", async (_event, filePath) => {
+ipcMain7.handle("agrippa:readFileDataUrl", async (_event, filePath) => {
   return readFileDataUrlForIpc(filePath, {
     maxBytes: dataUrlReadMaxBytesFromMb(dataUrlReadMaxMb),
     mimeType: mimeTypeForPath(resolveRequestedPathForIpc(filePath, { purpose: "File preview" })),
     purpose: "File preview"
   });
 });
-ipcMain7.handle("hermes:readFileDataUrlForAttach", async (_event, filePath) => {
+ipcMain7.handle("agrippa:readFileDataUrlForAttach", async (_event, filePath) => {
   return readFileDataUrlForIpc(filePath, {
     maxBytes: ATTACHMENT_UPLOAD_DEFAULT_MAX_BYTES,
     mimeType: mimeTypeForPath(resolveRequestedPathForIpc(filePath, { purpose: "Attachment upload" })),
     purpose: "Attachment upload"
   });
 });
-ipcMain7.handle("hermes:readFileText", async (_event, filePath) => {
+ipcMain7.handle("agrippa:readFileText", async (_event, filePath) => {
   const { resolvedPath, stat } = await resolveReadableFileForIpc(filePath, {
     maxBytes: TEXT_PREVIEW_SOURCE_MAX_BYTES,
     purpose: "Text preview"
@@ -32487,7 +32487,7 @@ ipcMain7.handle("hermes:readFileText", async (_event, filePath) => {
   }
 });
 var PLUGIN_SOURCE_MAX_BYTES = 16 * 1024 * 1024;
-ipcMain7.handle("hermes:readPluginSource", async (_event, filePath) => {
+ipcMain7.handle("agrippa:readPluginSource", async (_event, filePath) => {
   const { resolvedPath, stat } = await resolveReadableFileForIpc(filePath, {
     maxBytes: PLUGIN_SOURCE_MAX_BYTES,
     purpose: "Plugin source"
@@ -32499,7 +32499,7 @@ ipcMain7.handle("hermes:readPluginSource", async (_event, filePath) => {
     truncated: false
   };
 });
-ipcMain7.handle("hermes:selectPaths", async (_event, options = {}) => {
+ipcMain7.handle("agrippa:selectPaths", async (_event, options = {}) => {
   const properties = options?.directories ? ["openDirectory"] : ["openFile"];
   if (options?.multiple !== false) {
     properties.push("multiSelections");
@@ -32524,11 +32524,11 @@ ipcMain7.handle("hermes:selectPaths", async (_event, options = {}) => {
   }
   return result.filePaths;
 });
-ipcMain7.handle("hermes:writeClipboard", (_event, text) => {
+ipcMain7.handle("agrippa:writeClipboard", (_event, text) => {
   clipboard.writeText(String(text || ""));
   return true;
 });
-ipcMain7.handle("hermes:selectSavePath", async (_event, options = {}) => {
+ipcMain7.handle("agrippa:selectSavePath", async (_event, options = {}) => {
   const result = await dialog.showSaveDialog(mainWindow, {
     title: options?.title || "Save",
     defaultPath: options?.defaultPath ? String(options.defaultPath) : void 0,
@@ -32539,10 +32539,10 @@ ipcMain7.handle("hermes:selectSavePath", async (_event, options = {}) => {
   }
   return result.filePath;
 });
-ipcMain7.handle("hermes:readClipboard", () => clipboard.readText());
-ipcMain7.handle("hermes:saveGatewayFile", (_event, payload) => saveGatewayFile(payload));
-ipcMain7.handle("hermes:saveImageFromUrl", (_event, url) => saveImageFromUrl(String(url || "")));
-ipcMain7.handle("hermes:context-menu:edit", (event, command) => {
+ipcMain7.handle("agrippa:readClipboard", () => clipboard.readText());
+ipcMain7.handle("agrippa:saveGatewayFile", (_event, payload) => saveGatewayFile(payload));
+ipcMain7.handle("agrippa:saveImageFromUrl", (_event, url) => saveImageFromUrl(String(url || "")));
+ipcMain7.handle("agrippa:context-menu:edit", (event, command) => {
   const contents = event.sender;
   if (command === "copy") {
     contents.copy();
@@ -32554,13 +32554,13 @@ ipcMain7.handle("hermes:context-menu:edit", (event, command) => {
     contents.selectAll();
   }
 });
-ipcMain7.handle("hermes:context-menu:copy-image", (event) => {
+ipcMain7.handle("agrippa:context-menu:copy-image", (event) => {
   const point = lastContextMenuPoint.get(event.sender.id);
   if (point) {
     event.sender.copyImageAt(point.x, point.y);
   }
 });
-ipcMain7.handle("hermes:context-menu:spellcheck", (event, action) => {
+ipcMain7.handle("agrippa:context-menu:spellcheck", (event, action) => {
   const kind = action?.kind;
   const word = String(action?.word || "");
   if (!word) {
@@ -32572,18 +32572,18 @@ ipcMain7.handle("hermes:context-menu:spellcheck", (event, action) => {
     event.sender.session.addWordToSpellCheckerDictionary(word);
   }
 });
-ipcMain7.handle("hermes:context-menu:guest-add-word", (_event, payload) => {
+ipcMain7.handle("agrippa:context-menu:guest-add-word", (_event, payload) => {
   const word = String(payload?.word || "");
   const guest = electronWebContents.fromId(Number(payload?.webContentsId));
   if (word && guest && !guest.isDestroyed()) {
     guest.session.addWordToSpellCheckerDictionary(word);
   }
 });
-ipcMain7.handle("hermes:capturePreview", async (_event, payload) => {
+ipcMain7.handle("agrippa:capturePreview", async (_event, payload) => {
   const guest = electronWebContents.fromId(Number(payload?.webContentsId));
   return capturePreviewContents(guest, payload?.rect, payload?.viewport);
 });
-ipcMain7.handle("hermes:saveImageBuffer", async (_event, payload) => {
+ipcMain7.handle("agrippa:saveImageBuffer", async (_event, payload) => {
   const data = payload?.data;
   if (!data) {
     throw new Error("saveImageBuffer: missing data");
@@ -32591,7 +32591,7 @@ ipcMain7.handle("hermes:saveImageBuffer", async (_event, payload) => {
   const buffer = Buffer.isBuffer(data) ? data : Buffer.from(data);
   return writeComposerImage(buffer, payload?.ext || ".png", payload?.name);
 });
-ipcMain7.handle("hermes:saveClipboardImage", async () => {
+ipcMain7.handle("agrippa:saveClipboardImage", async () => {
   const image = clipboard.readImage();
   if (image && !image.isEmpty()) {
     return writeComposerImage(image.toPNG(), ".png");
@@ -32605,18 +32605,18 @@ ipcMain7.handle("hermes:saveClipboardImage", async () => {
   return "";
 });
 ipcMain7.handle(
-  "hermes:normalizePreviewTarget",
+  "agrippa:normalizePreviewTarget",
   (_event, target2, baseDir) => normalizePreviewTarget(String(target2 || ""), baseDir ? String(baseDir) : "")
 );
-ipcMain7.handle("hermes:watchPreviewFile", (_event, url) => watchPreviewFile(String(url || "")));
-ipcMain7.handle("hermes:watchDirectory", (_event, dir) => watchDirectory(String(dir || "")));
-ipcMain7.handle("hermes:stopPreviewFileWatch", (_event, id) => stopPreviewFileWatch(String(id || "")));
+ipcMain7.handle("agrippa:watchPreviewFile", (_event, url) => watchPreviewFile(String(url || "")));
+ipcMain7.handle("agrippa:watchDirectory", (_event, dir) => watchDirectory(String(dir || "")));
+ipcMain7.handle("agrippa:stopPreviewFileWatch", (_event, id) => stopPreviewFileWatch(String(id || "")));
 var activeWorkByWebContents = /* @__PURE__ */ new Map();
 var streamThrottle = createStreamThrottle();
 function updateStreamThrottleFromActiveWork() {
   streamThrottle.update(mergeActiveWork(activeWorkByWebContents.values()).count > 0);
 }
-ipcMain7.on("hermes:active-work", (event, payload) => {
+ipcMain7.on("agrippa:active-work", (event, payload) => {
   const id = event.sender.id;
   if (!activeWorkByWebContents.has(id)) {
     event.sender.once("destroyed", () => {
@@ -32627,7 +32627,7 @@ ipcMain7.on("hermes:active-work", (event, payload) => {
   activeWorkByWebContents.set(id, normalizeActiveWork(payload));
   updateStreamThrottleFromActiveWork();
 });
-ipcMain7.on("hermes:titlebar-theme", (_event, payload) => {
+ipcMain7.on("agrippa:titlebar-theme", (_event, payload) => {
   if (!payload || !isHexColor(payload.background) || !isHexColor(payload.foreground)) {
     return;
   }
@@ -32639,7 +32639,7 @@ ipcMain7.on("hermes:titlebar-theme", (_event, payload) => {
     applyTitleBarOverlay(win);
   }
 });
-ipcMain7.on("hermes:native-theme", (_event, mode) => {
+ipcMain7.on("agrippa:native-theme", (_event, mode) => {
   if (!THEME_SOURCES.has(mode)) {
     return;
   }
@@ -32668,15 +32668,15 @@ app3.on("before-quit", () => {
 app3.on("will-quit", () => {
   destroyKeepaliveAgents();
 });
-ipcMain7.on("hermes:translucency:support", (event) => {
+ipcMain7.on("agrippa:translucency:support", (event) => {
   event.returnValue = { glass: GLASS_SUPPORTED, translucency: TRANSLUCENCY_SUPPORTED };
 });
-ipcMain7.on("hermes:launch-flags", (event) => {
+ipcMain7.on("agrippa:launch-flags", (event) => {
   event.returnValue = {
     localModels: process.argv.includes("--local") || process.platform === "win32" || process.platform === "darwin"
   };
 });
-ipcMain7.on("hermes:translucency", (_event, payload) => {
+ipcMain7.on("agrippa:translucency", (_event, payload) => {
   const next = normalizeState(payload, GLASS_SUPPORTED);
   const previous = translucencyState;
   if (next.intensity === previous.intensity && next.fade === previous.fade && next.mode === previous.mode && next.material === previous.material && next.scope === previous.scope) {
@@ -32706,7 +32706,7 @@ function readPersistedKeepAwake() {
     return false;
   }
 }
-ipcMain7.on("hermes:keep-awake", (_event, on) => {
+ipcMain7.on("agrippa:keep-awake", (_event, on) => {
   const enabled = Boolean(on);
   keepAwake.set(enabled);
   try {
@@ -32716,7 +32716,7 @@ ipcMain7.on("hermes:keep-awake", (_event, on) => {
     rememberLog(`[keep-awake] write failed: ${error.message}`);
   }
 });
-ipcMain7.handle("hermes:quick-entry:settings:get", async () => {
+ipcMain7.handle("agrippa:quick-entry:settings:get", async () => {
   const settings = readQuickEntrySettings();
   const state = quickEntryShortcut.current();
   return {
@@ -32726,7 +32726,7 @@ ipcMain7.handle("hermes:quick-entry:settings:get", async () => {
     shortcut: settings.enabled ? state.shortcut : settings.shortcut
   };
 });
-ipcMain7.handle("hermes:quick-entry:settings:set", async (_event, patch) => {
+ipcMain7.handle("agrippa:quick-entry:settings:set", async (_event, patch) => {
   const current = readQuickEntrySettings();
   const next = sanitizeQuickEntrySettings({
     enabled: patch?.enabled === void 0 ? current.enabled : patch.enabled === true,
@@ -32735,7 +32735,7 @@ ipcMain7.handle("hermes:quick-entry:settings:set", async (_event, patch) => {
   writeQuickEntrySettings(next);
   return applyQuickEntrySettings(next);
 });
-ipcMain7.on("hermes:quick-entry:submit", (_event, payload) => {
+ipcMain7.on("agrippa:quick-entry:submit", (_event, payload) => {
   hideQuickEntryWindow();
   const text = typeof payload?.text === "string" ? payload.text.trim() : "";
   if (!text) {
@@ -32745,18 +32745,18 @@ ipcMain7.on("hermes:quick-entry:submit", (_event, payload) => {
     rememberLog("[quick-entry] dropped a submit: no primary window to route it to");
     return;
   }
-  mainWindow.webContents.send("hermes:quick-entry:submit", {
+  mainWindow.webContents.send("agrippa:quick-entry:submit", {
     target: typeof payload?.target === "string" && payload.target ? payload.target : "current",
     text
   });
 });
-ipcMain7.on("hermes:quick-entry:state", (_event, payload) => {
+ipcMain7.on("agrippa:quick-entry:state", (_event, payload) => {
   quickEntryLastState = payload ?? null;
   if (quickEntryWindow && !quickEntryWindow.isDestroyed()) {
-    quickEntryWindow.webContents.send("hermes:quick-entry:state", payload);
+    quickEntryWindow.webContents.send("agrippa:quick-entry:state", payload);
   }
 });
-ipcMain7.on("hermes:quick-entry:dismiss", () => hideQuickEntryWindow());
+ipcMain7.on("agrippa:quick-entry:dismiss", () => hideQuickEntryWindow());
 var DISABLE_F12_CONFIG_PATH = path29.join(app3.getPath("userData"), "disable-f12.json");
 function readPersistedDisableF12() {
   try {
@@ -32765,7 +32765,7 @@ function readPersistedDisableF12() {
     return false;
   }
 }
-ipcMain7.on("hermes:devtools:disable-f12", (_event, on) => {
+ipcMain7.on("agrippa:devtools:disable-f12", (_event, on) => {
   f12Blocked = Boolean(on);
   try {
     fs29.mkdirSync(path29.dirname(DISABLE_F12_CONFIG_PATH), { recursive: true });
@@ -32774,7 +32774,7 @@ ipcMain7.on("hermes:devtools:disable-f12", (_event, on) => {
     rememberLog(`[disable-f12] write failed: ${error.message}`);
   }
 });
-ipcMain7.handle("hermes:openExternal", (_event, url) => {
+ipcMain7.handle("agrippa:openExternal", (_event, url) => {
   if (!openExternalUrl(url)) {
     throw new Error("Invalid external URL");
   }
@@ -32791,7 +32791,7 @@ function ensureFoundInPageForwarder(sender) {
     foundInPageForwarders.delete(sender.id);
   });
 }
-ipcMain7.handle("hermes:find-in-page", async (event, query, options) => {
+ipcMain7.handle("agrippa:find-in-page", async (event, query, options) => {
   const win = BrowserWindow2.fromWebContents(event.sender);
   if (!win || win.isDestroyed()) {
     return { count: 0 };
@@ -32800,26 +32800,26 @@ ipcMain7.handle("hermes:find-in-page", async (event, query, options) => {
   await performFindAfterIndexingStarted(win.webContents, query, options);
   return { count: 0 };
 });
-ipcMain7.handle("hermes:stop-find-in-page", (event) => {
+ipcMain7.handle("agrippa:stop-find-in-page", (event) => {
   const win = BrowserWindow2.fromWebContents(event.sender);
   if (!win || win.isDestroyed()) {
     return;
   }
   stopFind(win.webContents);
 });
-ipcMain7.handle("hermes:preview:reach", async (event, url) => reachablePreviewUrl(event.sender.id, String(url || "")));
-ipcMain7.handle("hermes:openPreviewInBrowser", async (_event, url) => {
+ipcMain7.handle("agrippa:preview:reach", async (event, url) => reachablePreviewUrl(event.sender.id, String(url || "")));
+ipcMain7.handle("agrippa:openPreviewInBrowser", async (_event, url) => {
   if (!await openPreviewInBrowser(url)) {
     throw new Error("Invalid preview URL");
   }
 });
-ipcMain7.handle("hermes:setting:defaultProjectDir:get", async () => ({
+ipcMain7.handle("agrippa:setting:defaultProjectDir:get", async () => ({
   dir: readDefaultProjectDir(),
   defaultLabel: app3.getPath("home"),
-  resolvedCwd: resolveHermesCwd()
+  resolvedCwd: resolveAgrippaCwd()
 }));
-ipcMain7.handle("hermes:workspace:sanitize", async (_event, cwd) => sanitizeWorkspaceCwd(cwd));
-ipcMain7.handle("hermes:setting:defaultProjectDir:set", async (_event, dir) => {
+ipcMain7.handle("agrippa:workspace:sanitize", async (_event, cwd) => sanitizeWorkspaceCwd(cwd));
+ipcMain7.handle("agrippa:setting:defaultProjectDir:set", async (_event, dir) => {
   const next = typeof dir === "string" && dir.trim() ? dir.trim() : null;
   if (next) {
     try {
@@ -32831,7 +32831,7 @@ ipcMain7.handle("hermes:setting:defaultProjectDir:set", async (_event, dir) => {
   writeDefaultProjectDir(next);
   return { dir: next };
 });
-ipcMain7.handle("hermes:setting:defaultProjectDir:pick", async () => {
+ipcMain7.handle("agrippa:setting:defaultProjectDir:pick", async () => {
   const result = await dialog.showOpenDialog({
     title: "Choose default project directory",
     properties: ["openDirectory", "createDirectory"],
@@ -32842,9 +32842,9 @@ ipcMain7.handle("hermes:setting:defaultProjectDir:pick", async () => {
   }
   return { canceled: false, dir: result.filePaths[0] };
 });
-ipcMain7.handle("hermes:fetchLinkTitle", (_event, url) => fetchLinkTitle(url));
-ipcMain7.handle("hermes:resolveFavicon", (_event, url) => resolveFaviconCached(url));
-ipcMain7.handle("hermes:logs:reveal", async () => {
+ipcMain7.handle("agrippa:fetchLinkTitle", (_event, url) => fetchLinkTitle(url));
+ipcMain7.handle("agrippa:resolveFavicon", (_event, url) => resolveFaviconCached(url));
+ipcMain7.handle("agrippa:logs:reveal", async () => {
   try {
     await fs29.promises.mkdir(path29.dirname(DESKTOP_LOG_PATH), { recursive: true });
     if (!fileExists(DESKTOP_LOG_PATH)) {
@@ -32856,14 +32856,14 @@ ipcMain7.handle("hermes:logs:reveal", async () => {
     return { ok: false, path: DESKTOP_LOG_PATH, error: error.message };
   }
 });
-ipcMain7.handle("hermes:logs:recent", async () => ({ path: DESKTOP_LOG_PATH, lines: hermesLog.slice(-200) }));
-ipcMain7.on("hermes:logs:renderer-error", (_event, report) => {
+ipcMain7.handle("agrippa:logs:recent", async () => ({ path: DESKTOP_LOG_PATH, lines: agrippaLog.slice(-200) }));
+ipcMain7.on("agrippa:logs:renderer-error", (_event, report) => {
   const { label, boundary, message, componentStack } = report && typeof report === "object" ? report : {};
   rememberLog(formatRendererBoundaryReport(label, boundary, message, componentStack));
   flushDesktopLogBufferSync();
 });
 registerFsIpc({
-  hermesHome: HERMES_HOME,
+  agrippaHome: AGRIPPA_HOME,
   readActiveDesktopProfile,
   expandUserPath,
   resolveRequestedPathForIpc,
@@ -32882,7 +32882,7 @@ var terminalIpc = registerTerminalIpc({
 });
 var disposeTerminalSession = terminalIpc.disposeTerminalSession;
 ipcMain7.handle(
-  "hermes:updates:check",
+  "agrippa:updates:check",
   async () => checkUpdates().catch((error) => ({
     supported: true,
     branch: readDesktopUpdateConfig().branch,
@@ -32892,23 +32892,23 @@ ipcMain7.handle(
   }))
 );
 ipcMain7.handle(
-  "hermes:updates:apply",
+  "agrippa:updates:apply",
   async (_event, payload) => applyUpdates(payload || {}).catch((error) => ({
     ok: false,
     error: "apply-failed",
     message: error?.message || String(error)
   }))
 );
-ipcMain7.handle("hermes:updates:branch:get", async () => readDesktopUpdateConfig());
-ipcMain7.handle("hermes:updates:branch:set", async (_event, name) => {
+ipcMain7.handle("agrippa:updates:branch:get", async () => readDesktopUpdateConfig());
+ipcMain7.handle("agrippa:updates:branch:set", async (_event, name) => {
   const branch = typeof name === "string" && name.trim() ? name.trim() : DEFAULT_UPDATE_BRANCH;
   writeDesktopUpdateConfig({ branch });
   return { branch };
 });
-function resolveHermesVersion() {
+function resolveAgrippaVersion() {
   try {
     const root = resolveUpdateRoot();
-    const initPath = path29.join(root, "hermes_cli", "__init__.py");
+    const initPath = path29.join(root, "agrippa_cli", "__init__.py");
     if (fileExists(initPath)) {
       const raw = fs29.readFileSync(initPath, "utf8");
       const match = raw.match(/__version__\s*=\s*["']([^"']+)["']/);
@@ -32927,20 +32927,20 @@ function showAboutPanelFresh() {
   void detectRendererSkew().then((skew) => {
     app3.setAboutPanelOptions({
       applicationName: APP_NAME,
-      applicationVersion: skew.outOfSync ? `${resolveHermesVersion()} \u2014 app build out of date, update the desktop app` : resolveHermesVersion(),
+      applicationVersion: skew.outOfSync ? `${resolveAgrippaVersion()} \u2014 app build out of date, update the desktop app` : resolveAgrippaVersion(),
       copyright: "Copyright \xA9 2026 Nous Research"
     });
     app3.showAboutPanel();
   });
 }
-ipcMain7.handle("hermes:version", async () => {
+ipcMain7.handle("agrippa:version", async () => {
   const skew = await detectRendererSkew();
   return {
-    appVersion: resolveHermesVersion(),
+    appVersion: resolveAgrippaVersion(),
     electronVersion: process.versions.electron,
     nodeVersion: process.versions.node,
     platform: process.platform,
-    hermesRoot: resolveUpdateRoot(),
+    agrippaRoot: resolveUpdateRoot(),
     bundleOutOfSync: skew.outOfSync,
     bundleCommitsBehind: skew.desktopCommitsBehind,
     // True when the bundle on disk is not the one this process loaded — a
@@ -32951,7 +32951,7 @@ ipcMain7.handle("hermes:version", async () => {
     bundleSwapPending: IS_PACKAGED && detectBundleSwap(INSTALL_STAMP, loadInstallStamp())
   };
 });
-ipcMain7.handle("hermes:app:relaunch", async () => {
+ipcMain7.handle("agrippa:app:relaunch", async () => {
   rememberLog("[updates] renderer requested an app relaunch (swapped bundle pending)");
   app3.relaunch({ args: buildNoSandboxRelaunchArgs(process.argv.slice(1)) });
   void exitAfterBackendShutdown(0);
@@ -32961,10 +32961,10 @@ function uninstallVenvPython() {
 }
 async function getUninstallSummary() {
   const py = uninstallVenvPython();
-  const agentRoot = ACTIVE_HERMES_ROOT;
+  const agentRoot = ACTIVE_AGRIPPA_ROOT;
   const fallback = () => ({
-    hermes_home: HERMES_HOME,
-    agent_installed: isHermesSourceRoot(agentRoot) && fileExists(py),
+    agrippa_home: AGRIPPA_HOME,
+    agent_installed: isAgrippaSourceRoot(agentRoot) && fileExists(py),
     gui_installed: true,
     source_built_artifacts: [],
     packaged_app_paths: [],
@@ -32989,10 +32989,10 @@ async function getUninstallSummary() {
     try {
       const child = spawn6(
         py,
-        ["-m", "hermes_cli.main", "uninstall", "--gui-summary"],
+        ["-m", "agrippa_cli.main", "uninstall", "--gui-summary"],
         hiddenWindowsChildOptions({
           cwd: agentRoot,
-          env: { ...process.env, HERMES_HOME, NO_COLOR: "1" },
+          env: { ...process.env, AGRIPPA_HOME, NO_COLOR: "1" },
           stdio: ["ignore", "pipe", "ignore"]
         })
       );
@@ -33031,7 +33031,7 @@ async function runDesktopUninstall(mode) {
     return {
       ok: false,
       error: "agent-missing",
-      message: `Can't run the uninstaller: no Hermes agent venv at ${VENV_ROOT}.`
+      message: `Can't run the uninstaller: no Agrippa agent venv at ${VENV_ROOT}.`
     };
   }
   let py = venvPy;
@@ -33040,7 +33040,7 @@ async function runDesktopUninstall(mode) {
     const sysPy = findSystemPython();
     if (sysPy) {
       py = sysPy;
-      pythonPath = ACTIVE_HERMES_ROOT;
+      pythonPath = ACTIVE_AGRIPPA_ROOT;
     } else if (IS_WINDOWS3) {
       rememberLog(
         "[uninstall] no system Python found for lite/full on Windows; falling back to the venv python \u2014 venv files locked by the running interpreter may remain and need manual deletion."
@@ -33050,7 +33050,7 @@ async function runDesktopUninstall(mode) {
   const appPath = resolveRemovableAppPath(process.execPath, process.platform, process.env);
   const removeBundle = shouldRemoveAppBundle(IS_PACKAGED, appPath) ? appPath : null;
   try {
-    await releaseBackendLock(ACTIVE_HERMES_ROOT, "uninstall");
+    await releaseBackendLock(ACTIVE_AGRIPPA_ROOT, "uninstall");
   } catch (error) {
     rememberLog(`[uninstall] backend teardown errored (continuing): ${error.message}`);
   }
@@ -33058,22 +33058,22 @@ async function runDesktopUninstall(mode) {
     desktopPid: process.pid,
     pythonExe: py,
     pythonPath,
-    agentRoot: ACTIVE_HERMES_ROOT,
+    agentRoot: ACTIVE_AGRIPPA_ROOT,
     uninstallArgs,
     appPath: removeBundle,
-    hermesHome: HERMES_HOME
+    agrippaHome: AGRIPPA_HOME
   };
   let scriptPath;
   let runner;
   let runnerArgs;
   try {
     if (IS_WINDOWS3) {
-      scriptPath = path29.join(app3.getPath("temp"), `hermes-uninstall-${Date.now()}.cmd`);
+      scriptPath = path29.join(app3.getPath("temp"), `agrippa-uninstall-${Date.now()}.cmd`);
       fs29.writeFileSync(scriptPath, buildWindowsCleanupScript(scriptArgs));
       runner = process.env.ComSpec || "cmd.exe";
       runnerArgs = ["/c", scriptPath];
     } else {
-      scriptPath = path29.join(app3.getPath("temp"), `hermes-uninstall-${Date.now()}.sh`);
+      scriptPath = path29.join(app3.getPath("temp"), `agrippa-uninstall-${Date.now()}.sh`);
       fs29.writeFileSync(scriptPath, buildPosixCleanupScript(scriptArgs), { mode: 493 });
       runner = "/bin/bash";
       runnerArgs = [scriptPath];
@@ -33098,15 +33098,15 @@ async function runDesktopUninstall(mode) {
   setTimeout(() => app3.quit(), 800);
   return { ok: true, mode, willRemoveAppBundle: Boolean(removeBundle), scriptPath };
 }
-ipcMain7.handle("hermes:uninstall:summary", async () => getUninstallSummary());
-ipcMain7.handle("hermes:uninstall:run", async (_event, payload) => {
+ipcMain7.handle("agrippa:uninstall:summary", async () => getUninstallSummary());
+ipcMain7.handle("agrippa:uninstall:run", async (_event, payload) => {
   const mode = payload && typeof payload === "object" ? payload.mode : payload;
   return runDesktopUninstall(String(mode || ""));
 });
-ipcMain7.handle("hermes:vscode-theme:fetch", async (_event, id) => fetchMarketplaceThemes(String(id || "")));
-ipcMain7.handle("hermes:vscode-theme:search", async (_event, query) => searchMarketplaceThemes(String(query || ""), 20));
-var HERMES_PROTOCOL = DEV_SERVER ? "hermes-dev" : "hermes";
-var DEEPLINK_SCHEMES = DEV_SERVER ? ["hermes-dev", "hermes"] : ["hermes"];
+ipcMain7.handle("agrippa:vscode-theme:fetch", async (_event, id) => fetchMarketplaceThemes(String(id || "")));
+ipcMain7.handle("agrippa:vscode-theme:search", async (_event, query) => searchMarketplaceThemes(String(query || ""), 20));
+var AGRIPPA_PROTOCOL = DEV_SERVER ? "agrippa-dev" : "agrippa";
+var DEEPLINK_SCHEMES = DEV_SERVER ? ["agrippa-dev", "agrippa"] : ["agrippa"];
 var _pendingDeepLink = null;
 var _rendererReadyForDeepLink = false;
 function _extractDeepLink(argv) {
@@ -33147,19 +33147,19 @@ function handleDeepLink(url) {
       mainWindow.restore();
     }
     mainWindow.focus();
-    mainWindow.webContents.send("hermes:deep-link", payload);
+    mainWindow.webContents.send("agrippa:deep-link", payload);
     rememberLog(`[deeplink] delivered ${kind}/${name}`);
   } catch (err) {
     rememberLog(`[deeplink] delivery failed: ${err.message}`);
   }
 }
-ipcMain7.handle("hermes:deep-link-ready", () => {
+ipcMain7.handle("agrippa:deep-link-ready", () => {
   _rendererReadyForDeepLink = true;
   if (_pendingDeepLink) {
     const queued = _pendingDeepLink;
     _pendingDeepLink = null;
     handleDeepLink(
-      `${HERMES_PROTOCOL}://${queued.kind}/${encodeURIComponent(queued.name)}` + (Object.keys(queued.params).length ? "?" + new URLSearchParams(queued.params).toString() : "")
+      `${AGRIPPA_PROTOCOL}://${queued.kind}/${encodeURIComponent(queued.name)}` + (Object.keys(queued.params).length ? "?" + new URLSearchParams(queued.params).toString() : "")
     );
   }
   return { ok: true };
@@ -33168,11 +33168,11 @@ function registerDeepLinkProtocol() {
   try {
     if (process.defaultApp && process.argv.length >= 2) {
       const entry = path29.resolve(process.argv[1]);
-      app3.setAsDefaultProtocolClient(HERMES_PROTOCOL, process.execPath, [entry]);
+      app3.setAsDefaultProtocolClient(AGRIPPA_PROTOCOL, process.execPath, [entry]);
     } else {
-      app3.setAsDefaultProtocolClient(HERMES_PROTOCOL);
+      app3.setAsDefaultProtocolClient(AGRIPPA_PROTOCOL);
     }
-    rememberLog(`[deeplink] registered ${HERMES_PROTOCOL}:// handler`);
+    rememberLog(`[deeplink] registered ${AGRIPPA_PROTOCOL}:// handler`);
   } catch (err) {
     rememberLog(`[deeplink] protocol registration failed: ${err.message}`);
   }

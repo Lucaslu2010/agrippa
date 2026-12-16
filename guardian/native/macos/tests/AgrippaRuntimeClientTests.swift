@@ -10,7 +10,7 @@ struct AgrippaRuntimeClientTests {
     }
     static func main() throws {
         let input = try JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile()) as! [String: Any]
-        let gateway = HermesGateway()
+        let gateway = AgrippaGateway()
         let connected = DispatchSemaphore(value: 0)
         var accepted = false
         gateway.connectForTesting(port: input["port"] as! Int, token: input["token"] as! String) { result in

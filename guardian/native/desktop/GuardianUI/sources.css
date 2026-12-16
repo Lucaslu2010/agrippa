@@ -1,0 +1,29 @@
+.composer-meta:has(.source-count) { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-top:4px; }
+.source-count { display:inline-flex; align-items:center; gap:6px; color:var(--secondary); font-size:12px; padding:5px 7px; border-radius:7px; min-height:26px; flex:none; }
+.source-count svg { width:14px; height:14px; }
+.source-count:hover,.source-expand:hover,.source-option:hover { background:var(--soft); color:var(--ink); }
+.source-count.custom { color:var(--accent); background:var(--accent-soft); }
+.confirm-card:has(.source-list) { width:min(500px,100%); }
+.confirm-card:has(.source-list) h2 { margin-bottom:6px; }
+.confirm-card:has(.source-list) #dialog-body { display:flex; }
+.source-list { width:100%; min-height:0; overflow:auto; overscroll-behavior:contain; padding:0 3px 4px; }
+.source-list h3 { display:flex; align-items:center; gap:9px; margin:17px 0 6px; font-size:13px; font-weight:600; }
+.source-list h3 span { font-weight:400; color:var(--secondary); font-size:12px; }
+.source-option,.source-file { display:flex; align-items:flex-start; gap:10px; width:100%; padding:9px 8px; border-radius:8px; text-align:left; font-size:13px; line-height:1.55; }
+.source-option span+span { min-width:0; white-space:pre-wrap; overflow-wrap:anywhere; }
+.source-check { display:grid; place-items:center; flex:0 0 16px; height:16px; border:1px solid var(--secondary); border-radius:5px; margin-top:2px; }
+.source-check svg { width:12px; height:12px; }
+.source-option[aria-pressed="true"] .source-check { background:var(--accent); color:var(--accent-ink); border-color:var(--accent); }
+.source-file { align-items:center; background:var(--soft); margin-top:5px; }
+.source-file bdi { flex:1; min-width:0; overflow-wrap:anywhere; }
+.source-row+.source-row { border-top:1px solid var(--border); }
+.source-expand,.source-warning { display:inline-block; margin:0 0 5px 28px; padding:2px 6px; font-size:12px; color:var(--accent); }
+.source-warning { color:var(--warning); }
+@media (max-width:680px) {
+  .composer-meta:has(.source-count) { margin-top:1px; }
+  .composer-meta:has(.source-count) > span { display:none; }
+}
+
+.source-usage { display:flex; flex-wrap:wrap; gap:5px 9px; align-items:baseline; font-size:12px; background:var(--soft); color:var(--secondary); padding:10px; border-radius:8px; margin:12px 0; }
+.source-usage strong { color:var(--ink); font-weight:500; }
+.source-usage small { font-size:11px; margin-left:auto; }

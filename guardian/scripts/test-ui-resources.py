@@ -28,6 +28,19 @@ class ResourceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'missing'):
                 validator.check(root)
 
+    def test_runtime_loaded_assets_are_verified(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.fixture(root)
+            for source, missing in [('flow.css', 'mark.png'), ('browser.js', 'inspect-page.js'), ('terminal.js', 'xterm.js')]:
+                with self.subTest(asset=missing):
+                    tag = ('<link rel="stylesheet" href="GuardianUI/{}">' if source.endswith('.css')
+                           else '<script src="GuardianUI/{}"></script>')
+                    (root / 'GuardianUI.html').write_text(tag.format(source))
+                    (root / 'GuardianUI' / source).write_text('')
+                    with self.assertRaisesRegex(ValueError, missing):
+                        validator.check(root)
+
     def test_remote_escape_and_symlink_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

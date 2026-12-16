@@ -171,6 +171,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/companion.js", get(web::companion))
         .route("/chat.js", get(web::chat))
         .route("/mark.png", get(web::mark))
+        .route("/oauth/client-metadata.json", get(web::client_metadata))
         .route("/portrait.png", get(web::portrait))
         .route("/style.css", get(web::stylesheet))
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "not_found", "Not found") })

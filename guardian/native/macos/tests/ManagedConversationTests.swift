@@ -45,7 +45,7 @@ import Foundation
             return child
         }
         func openReply(_ id: String) {
-            requests.last!.2(["conversation_id": id, "session_id": "runtime-" + id, "stored_session_id": "stored-" + id, "status": "ready"])
+            requests.last!.2(["conversation_id": id, "session_id": "runtime-" + id, "stored_session_id": "stored-" + id, "status": "ready", "turn_actions": true])
         }
     }
     static func hatchAndReconcile() throws {
@@ -73,6 +73,35 @@ import Foundation
         f.result(f.requests.last!, conversation: child.id)
         require(f.store.sessions.count == 2 && f.store.hatchReceipts.count == 1, "Completed replay duplicated child")
         print("PASS managed hatch persists intent, freezes prefix, reconciles same ID and never submits")
+    }
+    static func nestedRequestCompletion() {
+        for cancelled in [false, true] {
+            let f = Fixture()
+            f.manager.submit("main", text: "Start a nested conversation for me")
+            f.openReply("main")
+            let intent = f.store.conversationIntents.last!
+            if cancelled { f.manager.cancel("main", operationID: intent.id) }
+            let operationID = UUID().uuidString
+            let metadata: [String:Any] = ["operation_id":intent.id,"conversation_id":"main","purpose":"normal",
+                "anchor_id":"nested-anchor","nested_conversation":["operation_id":operationID,"title":"Nested topic"]]
+            f.manager.completed(metadata, text: "Nested conversation queued")
+            if cancelled {
+                require(!f.requests.contains { $0.0 == "agrippa.conversation.hatch" }, "Cancelled turn started a child")
+                continue
+            }
+            let call = f.requests.last!
+            require(call.0 == "agrippa.conversation.hatch" && call.1["operation_id"] as? String == operationID,
+                    "Model request did not reuse the durable nested operation ID")
+            require(call.1["anchor_id"] as? String == "nested-anchor", "Nested request used the wrong completed context")
+            f.result(call)
+            require(f.store.sessions.count == 2 && f.store.sessions[1].messages.isEmpty && f.starts == 1,
+                    "Nested creation dispatched a prompt or lost the canonical child")
+            f.manager.completed(metadata, text: "Duplicate completion")
+            require(f.requests.filter { $0.0 == "agrippa.conversation.hatch" }.count == 1,
+                    "Replayed completion created another child")
+            require(f.errors.isEmpty, "Nested conversation failed: \(f.errors)")
+        }
+        print("PASS model-requested nested conversation, committed anchor, no auto-prompt, cancellation and replay")
     }
     static func guardsAndFence() {
         let f = Fixture()
@@ -108,6 +137,8 @@ import Foundation
         require(open.0 == "agrippa.conversation.open" && open.1["messages"] == nil && open.1["require_existing"] as? Bool == true, "Canonical child was reconstructed from display text")
         let intent = f.store.conversationIntents.last!
         require(f.durable?.conversationIntents.last?.id == intent.id && f.starts == 1, "Submit journal not durable before open")
+        let admitted = f.durable?.sessions.last?.messages
+        require(admitted?.first?.timestampMs != nil && admitted?.last?.timestampMs == nil, "User and placeholder timestamp boundaries were lost")
         f.openReply(child)
         let submit = f.requests.last!
         require(submit.0 == "agrippa.conversation.submit" && submit.1["operation_id"] as? String == intent.id, "Submit lost persisted operation ID")
@@ -121,7 +152,9 @@ import Foundation
         require(f.finishes == 1 && f.store.sessions[0].messages.last?.text == "Canonical completed reply", "Completion followed current selection")
         let reply = f.store.sessions[1].messages.last!
         require(reply.id == intent.messageID && reply.text == "Exact child final" && reply.canonicalAnchor?.anchorID == "child-anchor", "Final receipt not attached to stable display identity")
+        require(reply.timestampMs != nil, "Completion without deltas omitted the assistant timestamp")
         f.manager.completed(["operation_id": intent.id, "conversation_id": child, "purpose": "normal"], text: "Duplicate")
+        require(f.store.sessions[1].messages.last?.timestampMs == reply.timestampMs, "Duplicate completion changed the assistant timestamp")
         require(f.store.sessions[1].messages.last?.text == "Exact child final", "Duplicate final changed transcript")
         f.result(submit, status: "running", conversation: child)
         require(f.store.conversationIntents.last?.status == "complete", "Late admission downgraded final receipt")
@@ -139,13 +172,17 @@ import Foundation
         let attach = f.requests.last!
         require(attach.0 == "agrippa.conversation.summary.attach" && attach.1["text"] == nil && attach.1["parent_conversation_id"] as? String == "main", "Summary returned arbitrary text or wrong parent")
         f.result(attach, text: "Saved summary, not arbitrary UI text", conversation: "main")
-        require(f.store.sessions[0].messages.last?.text.contains("next parent turn (not yet consumed)") == true, "Display receipt falsely claimed consumption")
+        require(f.store.sessions[0].messages.last?.pendingSummaryID == summary.id &&
+                f.store.sessions[0].messages.last?.summaryTurnID == nil, "Returned summary must remain pending until the parent turn")
         let count = f.store.sessions[0].messages.count
         f.manager.attachSummary(childID: child, summaryID: summary.id, operationID: "return-2")
         require(f.store.sessions[0].messages.count == count && f.requests.last!.0 == attach.0, "Same summary had a second return")
+        f.store.sessions[1].title = "分支笔记"
+        f.store.sessions[1].untitled = false
         f.manager.synchronize(child, account: "synthetic-account")
         let sync = f.requests.last!
         require(sync.0 == "agrippa.conversation.sync" && sync.1["messages"] == nil, "Sync rebuilt display history")
+        require(sync.1["display_title"] as? String == "分支笔记", "The current local name must accompany sync enrollment")
         sync.2(["logical_session_id": "child-logical", "session_id": "child-sync-runtime", "status": "ready", "revision": "committed"])
         require(f.store.sessions[1].logicalSessionID == "child-logical" && f.bindings.last?.1 == "child-sync-runtime", "Canonical sync adoption not persisted/bound")
         print("PASS summary preview boundary, explicit saved-source return/dedup, next-turn receipt and canonical sync")
@@ -172,6 +209,44 @@ import Foundation
         restart.conversationIntents.removeAll()
         print("PASS restart unknown/not-found fence, no automatic resubmit and receipt/profile attribution")
     }
+    static func oneTurnSources() throws {
+        let f = Fixture()
+        f.store.memories = [
+            AgentMemory(owner:"local", id:"m", text:"Blue", createdAt:""),
+            AgentMemory(owner:"local", id:"x", text:"Green", createdAt:""),
+            AgentMemory(owner:"foreign", id:"foreign", text:"Other", createdAt:"")
+        ]
+        f.store.skills = [AgentSkill(owner:"local", id:"s", name:"Style", content:"Brief", enabled:true, usageCount:0, updatedAt:"")]
+        var side = ChatMessage(id:"side", role:"system", text:"Project notes")
+        side.handoff = true
+        var note = ChatMessage(id:"note", role:"system", text:"Branch")
+        note.pendingSummaryID = "branch"
+        f.store.sessions[0].messages += [side, note]
+        let selection = ContextSelection(memory:["m","foreign"], skills:[], summaries:[])
+        f.manager.submit("main", text:"one", contextSelection:selection)
+        f.openReply("main")
+        let request = f.requests.last!.1
+        require(request["desktop_context"] as? [String:[String]] == ["memory":["Blue"], "skills":[]], "Selection leaked other sources")
+        require(request["text"] as? String == "one" && request["summary_ids"] as? [String] == [], "Deferred notes sent")
+        let first = f.store.conversationIntents.last!.id
+        let next = ContextSelection(memory:["m"], skills:["s"], summaries:["side","branch"])
+        f.manager.enqueue("main", predecessor:first, itemID:UUID().uuidString, text:"two", contextSelection:next)
+        let saved = try DesktopStore.loading(JSONEncoder().encode(f.durable!)).value
+        require(saved.sessions[0].followUps?.items.first?.contextSelection == next, "Lost source choices on restart")
+        f.store.skills[0].enabled = false
+        f.store.memories.removeFirst()
+        f.manager.completed(["operation_id":first, "purpose":"normal", "conversation_id":"main", "anchor_id":"a"], text:"done")
+        f.openReply("main")
+        let second = f.requests.last!.1
+        require(second["desktop_context"] as? [String:[String]] == ["memory":[], "skills":[]], "Sent removed context")
+        require((second["text"] as? String)?.contains("Project notes") == true && second["summary_ids"] as? [String] == ["branch"], "Missing selected notes")
+        require(f.store.sessions[0].messages[3].summaryTurnID == f.store.conversationIntents.last?.id, "Missing delivery state")
+        f.result(f.requests.last!, status:"failed")
+        require(f.store.sessions[0].messages[3].summaryTurnID == nil, "Pre-dispatch failure discarded the summary")
+        require(ContextSelection.parse(["memory":["x","x"],"skills":[],"summaries":[]]) == nil, "Accepted duplicate entries")
+        print("PASS local source filtering, queue persistence, disabled entries and failed summary delivery")
+    }
+
     static func queueTurns() throws {
         let f = Fixture()
         f.manager.submit("main", text: "first")
@@ -189,10 +264,14 @@ import Foundation
         require(loaded.sessions[0].followUps?.after == nil && loaded.sessions[0].followUps?.items.first?.text == "revised",
                 "Restart failed to pause and preserve unsent prompts")
         let old = f.requests.last!
+        let queueAdmissionStart = Int64(Date().timeIntervalSince1970 * 1000)
         f.manager.completed(["operation_id": first, "purpose": "normal", "conversation_id": "main", "anchor_id": "good"], text: "ready")
         require(f.requests.last!.0 == "agrippa.conversation.open" && f.store.conversationIntents.last?.id == next, "Missing follow-up or unstable id")
         require(f.durable?.sessions[0].followUps?.after == next && f.durable?.sessions[0].followUps?.items.first?.id == third,
                 "Follow-up not consumed atomically")
+        let dispatched = f.durable?.sessions[0].messages.first { $0.operationID == next }
+        require(dispatched?.timestampMs.map { $0 >= queueAdmissionStart } == true,
+                "Follow-up was missing its timestamp at transcript admission")
         f.result(old, status: "running")
         f.openReply("main")
         require(f.requests.last!.1["text"] as? String == "revised", "Edited follow-up not dispatched")
@@ -226,9 +305,122 @@ import Foundation
         }
         print("PASS no replay after cancel, uncertain result, route change, pause, removal or failed write")
     }
+    static func revisionFlow() throws {
+        let f = Fixture()
+        f.manager.submit("main", text: "original second")
+        f.openReply("main")
+        let submit = f.requests.last!
+        let turn = f.store.conversationIntents.last!
+        let user = f.store.sessions[0].messages[2]
+        require(submit.1["message_id"] as? String == user.id && user.operationID == turn.id,
+                "Missing original operation or user identity")
+        f.manager.completed(["operation_id": turn.id, "conversation_id": "main", "purpose": "normal",
+                             "anchor_id": "later-answer", "can_revise": true], text: "keep original answer")
+        let source = f.store.sessions[0], op = UUID().uuidString
+        func revise(_ mode: String, _ operation: String, target: String? = nil, revision: String? = nil) {
+            f.manager.revise("main", operationID: operation, messageID: target ?? user.id,
+                             expectedRevision: revision ?? source.transcriptRevision, mode: mode, text: "new question")
+        }
+        revise("edit", UUID().uuidString, target: "user")
+        revise("edit", UUID().uuidString, revision: "stale")
+        f.busyIDs.insert("main"); revise("edit", UUID().uuidString); f.busyIDs.remove("main")
+        require(f.requests.count == 2, "Legacy, stale or busy parent reached the runtime")
+        revise("edit", op); revise("edit", op)
+        let edit = f.requests.last!
+        require(edit.0 == "agrippa.conversation.revise" && edit.1["source_operation_id"] as? String == turn.id &&
+                edit.1["source_message_id"] as? String == user.id && f.requests.count == 3, "Wrong or repeated revision")
+        f.result(edit)
+        let child = f.store.sessions[1]
+        require(child.fork?.inheritedMessages == Array(source.messages.prefix(2)) &&
+                child.messages.first?.text == "new question" && f.store.sessions[0].messages == source.messages,
+                "Revision did not preserve the source and inherit its exact prefix")
+        require(f.requests.last!.1["messages"] == nil && f.requests.last!.1["require_existing"] as? Bool == true,
+                "Revision supplied display context")
+        f.openReply(child.id)
+        require(f.requests.last!.1["text"] as? String == "new question", "Revised question was not sent")
+        f.result(f.requests.last!,text: "revised answer",conversation: child.id)
+        f.store.selectedSessionID = "main"
+        let regenerate = UUID().uuidString
+        revise("regenerate", regenerate)
+        f.requests.last!.2(["error": "lost acknowledgement"])
+        f.store = try DesktopStore.loading(JSONEncoder().encode(f.durable!)).value
+        let waiting = f.store.conversationIntents.last!
+        f.manager.reconcile(regenerate)
+        f.result(f.requests.last!, conversation: waiting.conversationID)
+        require(f.requests.last!.0 == "agrippa.conversation.operation" && f.store.sessions.last?.fork?.rewindDraft == user.text,
+                "Reconciliation executed another turn or lost the prompt")
+        f.store.selectedSessionID = "main"
+        let resend = UUID().uuidString
+        revise("resend", resend); revise("resend", resend)
+        f.openReply("main")
+        require(f.requests.last!.1["text"] as? String == user.text && f.requests.last!.1["operation_id"] as? String == resend &&
+                f.store.sessions[0].messages.count == source.messages.count + 2, "Resend modified history or did not reuse its receipt")
+        _ = try DesktopStore.loading(JSONEncoder().encode(f.durable!))
+        print("PASS revision guards, durable operation and prefix, draft-only recovery and append-only resend")
+    }
+    static func projectPanel() {
+        let f = Fixture()
+        var response: [String: Any] = [:]
+        func request(_ method: String, _ params: [String: Any] = [:]) {
+            response = [:]
+            f.manager.workspace(["sessionID":"main", "method":method, "params":params]) { response = $0 }
+        }
+        request("conversation.submit")
+        require(response["error"] as? String == "invalid", "Project panel must not dispatch arbitrary methods")
+        request("read", ["conversation_id":"other"])
+        require(response["error"] as? String == "invalid" && f.requests.isEmpty, "Cannot choose a different project")
+        request("list")
+        require(f.requests.last?.0 == "agrippa.conversation.open" && f.requests.last?.1["cwd"] as? String == "/synthetic/project", "Canonical open before listing")
+        f.requests.last!.2(["conversation_id":"main","session_id":"runtime","stored_session_id":"stored-parent","status":"ready"])
+        require(f.requests.last?.0 == "agrippa.workspace.list" && f.requests.last?.1["conversation_id"] as? String == "main", "Project request escaped its binding")
+        f.requests.last!.2(["conversation_id":"main","entries":[]])
+        require(response["entries"] != nil && f.starts == 0, "Project browsing started a turn")
+        request("read",["path":"index.html"])
+        f.profile = "another"
+        f.requests.last!.2(["conversation_id":"main","session_id":"runtime","stored_session_id":"stored-parent","text":"foreign","status":"ready"])
+        require(response["error"] as? String == "changed" && response["text"] == nil, "Project data crossed profiles")
+        print("PASS selected workspace, fixed method set, private replies and no model calls")
+    }
+
+    static func firstTurnTitle() {
+        let f = Fixture()
+        f.store.sessions[0].messages = [ChatMessage(role: "system", text: "Internal context")]
+        let file = AttachmentReference(path: "/some/private folder/plan.md", size: 2, sha256: nil)
+        let text = "\n## **整理   迁移方案**\nMore detail\n" + file.path
+        f.manager.submit("main", text: text, attachments: [file])
+        require(f.store.sessions[0].title == "整理 迁移方案", "First admitted prompt left the conversation untitled")
+        require(f.durable?.sessions[0].title == "整理 迁移方案" &&
+                f.durable?.sessions[0].messages.last(where: { $0.role == "user" })?.text == text,
+                "The local title and untouched prompt were not persisted together")
+        require(f.requests.first?.0 == "agrippa.conversation.open" && f.requests.first?.1["title"] as? String == "整理 迁移方案",
+                "Runtime open did not receive the saved title")
+
+        let failed = Fixture()
+        failed.store.sessions[0].messages = []
+        failed.failSave = true
+        failed.manager.submit("main", text: "No durable admission")
+        require(failed.store.sessions[0].title == "Untitled" && failed.store.sessions[0].messages.isEmpty &&
+                failed.requests.isEmpty, "Failed persistence exposed the new title or transcript")
+
+        let branch = Fixture()
+        branch.manager.hatch(HatchRequest(operationID: "default-branch", parentSessionID: "main", parentMessageID: "reply",
+                                          expectedRevision: branch.store.sessions[0].transcriptRevision, title: "New conversation"))
+        let operation = branch.requests.last!
+        let id = operation.1["child_conversation_id"] as! String
+        branch.result(operation)
+        branch.manager.submit(id, text: "Branch prompt")
+        require(branch.store.sessions.last?.title == "New conversation", "Submission retitled a hatched conversation")
+        print("PASS first admission saves and publishes a local title atomically while failed work and branches preserve theirs")
+    }
+
     static func main() throws {
+        firstTurnTitle()
+        projectPanel()
+        try revisionFlow()
+        nestedRequestCompletion()
         try hatchAndReconcile(); guardsAndFence(); try submitCompletionAndCancel(); summaryAndSync(); try restartUnknownAndAttribution()
+        try oneTurnSources()
         try queueTurns(); queueHolds()
-        print("Managed conversation coordinator: 7 groups passed")
+        print("Managed conversation coordinator: 11 groups passed")
     }
 }

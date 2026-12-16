@@ -99,7 +99,7 @@ small { display: block; font-size: 13px; line-height: 1.55; }
 .explain { display: grid; grid-template-columns: .85fr 1.15fr; padding: 72px 0; gap: 50px; }
 .explain > h2 { font-size: clamp(35px,4.1vw,52px); line-height: 1.22; font-weight: 500; }
 .explain article + article { border-top: 1px solid var(--line); padding-top: 25px; margin-top: 25px; }
-.explain article p, .setting-row p, .device p, .package p, .setting p, .help p, dialog p, .onboard p, .pair > p { color: var(--secondary); font-size: 15px; margin-top: 6px; }
+.explain article p, .setting-row p, .device p, .package p, .setting p, .help p, dialog p, .onboard p, .computers > p { color: var(--secondary); font-size: 15px; margin-top: 6px; }
 footer { border-top: 1px solid var(--line); padding: 28px 0 42px; font-size: 14px; }
 footer strong { margin-right: auto; font-family: Georgia,serif; font-size: 19px; }
 footer a { text-decoration: none; }
@@ -143,9 +143,19 @@ form small { margin-top: 6px; }
 .error:empty { display: none; }
 .auth .button, .setting form .button { margin-top: 22px; }
 .auth .swap { margin-top: 24px; text-align: center; color: var(--secondary); }
-.auth .swap a, .pair a { color: var(--ink); font-weight: 550; }
-.pair .row { justify-content: space-between; margin-top: 16px; }
-#pair-form { margin-top: 24px; }
+.auth .swap a, .computers a { color: var(--ink); font-weight: 550; }
+.computers .row { justify-content: space-between; margin-top: 16px; }
+#computers { margin-top: 24px; }
+.computer { display: flex; justify-content: space-between; align-items: center; gap: 16px; width: 100%;
+  text-align: start; padding: 16px 18px; margin-bottom: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); }
+.computer:hover:not(:disabled) { background: var(--active); border-color: var(--secondary); }
+.computer strong { overflow-wrap: anywhere; }
+.computer small { margin-top: 2px; }
+.connection-progress { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; }
+#connection-status { color: var(--secondary); }
+#connection-status:empty { display: none; }
+#cancel-connect { flex: none; }
+#connection-status.error { color: var(--warn); }
 .settings { display: grid; grid-template-columns: minmax(160px,24%) minmax(0,1fr); gap: 8%; max-width: 1010px; }
 .settings aside { min-width: 0; }
 .settings .user { font-size: 18px; display: block; overflow-wrap: anywhere; margin: 8px 12px 20px; }
@@ -168,7 +178,6 @@ dialog .row { margin-top: 24px; justify-content: flex-end; }
 
 body[data-page="chat"] #toast { top: max(8px, env(safe-area-inset-top)); bottom: auto; pointer-events: none; }
 
-/* Paired reader. The transcript is the only scrolling region on a phone. */
 .chat-layout { height: calc(100dvh - var(--nav)); display: grid; grid-template-columns: clamp(240px,25vw,342px) minmax(0,1fr); }
 .threads { background: var(--paper); border-right: 1px solid var(--line); padding: 16px 18px; min-height: 0; overflow-y: auto; }
 .host b, .chat-heading h1, .thread b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -190,7 +199,8 @@ body[data-page="chat"] #toast { top: max(8px, env(safe-area-inset-top)); bottom:
 .earlier { display: block; margin: 0 auto 16px; }
 .welcome { text-align: center; margin: 14dvh auto 0; color: var(--secondary); }
 .bubble { line-height: 1.75; margin-bottom: 24px; }
-.bubble header { display: flex; align-items: center; gap: 14px; font-size: 14px; margin-bottom: 3px; }
+.bubble header { display: flex; align-items: center; flex-wrap: wrap; gap: 0 10px; font-size: 14px; margin-bottom: 3px; }
+.bubble header time { color: var(--secondary); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .bubble header .copy { font-size: 12px; padding: 6px 0; }
 .bubble > div { white-space: pre-wrap; overflow-wrap: anywhere; }
 .user-line { width: fit-content; max-width: 87%; margin-left: auto; padding: 8px 17px 14px; border-radius: 13px; background: var(--paper); }

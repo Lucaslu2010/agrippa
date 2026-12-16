@@ -34,6 +34,7 @@
     pendingApprovals: [], runtimeStatuses: {},
   };
   const baseConnection = {
+    companionEnabled: true, companionActive: true,
     mode: 'connected', runtimeOwner: 'fixture-account', transition: { pending: false, busyReason: null },
     agrippa: { status: 'online', account: { id: 'fixture-account', username: 'demo-account' }, device_id: 'fixture-mac', selected_device_id: 'fixture-laptop', devices: [
       { id: 'fixture-mac', name: 'This Mac', platform: 'macOS', online: true },
@@ -41,7 +42,7 @@
       { id: 'fixture-offline', name: 'Travel laptop', platform: 'macOS', online: false },
     ] },
     guardian: { status: 'online', sessions: [
-      { logical_session_id: 'logical-fixture', title: 'Review device handoff', owner_device: 'fixture-laptop', revision: 4, status: 'recoverable', executor: 'hermes', runtime_version: 'guardian-hermes-snapshot-1' },
+      { logical_session_id: 'logical-fixture', title: 'Review device handoff', owner_device: 'fixture-laptop', revision: 4, status: 'recoverable', executor: 'agrippa', runtime_version: 'agrippa-snapshot-2' },
       { logical_session_id: 'logical-unknown', title: 'Unknown executor snapshot', owner_device: 'fixture-offline', revision: 2, status: 'pending', executor: 'unknown', runtime_version: 'unknown' },
     ], issues: [{ ticket_id: 'ticket-fixture', title: 'Extension scan needs attention', component: 'Skills', revision, status: 'blocked', summary: 'A synthetic candidate was blocked. Inspect it in an isolated repair session.' }], extensions: { status: 'incomplete', pending_revision: revision } },
   };
@@ -78,7 +79,10 @@
       : clone(vaultAuthorizationResponse);
     if (name === 'signedOut') currentConnection.agrippa = { status: 'signed_out', devices: [] };
     if (name === 'connecting') currentConnection.agrippa = { status: 'connecting', devices: [] };
-    if (name === 'offline') currentConnection.agrippa.status = 'offline';
+    if (name === 'offline') {
+      currentConnection.companionActive = false;
+      currentConnection.agrippa.status = 'offline';
+    }
     if (name === 'unknown') { currentConnection.agrippa = {}; currentConnection.guardian = {}; }
     if (name === 'busy') {
       currentConnection.transition.busyReason = 'A side task is summarizing. Wait for its handoff before changing mode.';
@@ -143,6 +147,10 @@
       case 'agrippa.login': case 'agrippa.restore':
         currentConnection = clone(baseConnection); break;
       case 'agrippa.logout': currentConnection.agrippa = { status: 'signed_out', devices: [] }; currentConnection.guardian = {}; break;
+      case 'companion.setEnabled':
+        currentConnection.companionEnabled = payload.enabled;
+        currentConnection.companionActive = payload.enabled && currentConnection.agrippa.status === 'online';
+        break;
       case 'agrippa.select': currentConnection.agrippa.selected_device_id = payload.device_id; break;
       case 'agrippa.ping': currentConnection.agrippa.last_result = { transport: 'synthetic', pending: false }; break;
       case 'agrippa.devices': currentConnection.agrippa.devices = clone(baseConnection.agrippa.devices); break;
@@ -152,7 +160,7 @@
         const created = { id: `fixture-new-${++counter}`, title: original ? original.title + ' copy' : 'New conversation', archived: false, pinned: false, messages: original ? clone(original.messages) : [] };
         currentState.sessions.push(created); currentState.selectedSessionID = created.id; currentState.openSessionIDs.push(created.id); break;
       }
-      case 'session.rename': { const target = currentState.sessions.find(item => item.id === payload.id); if (target) target.title = payload.title; break; }
+      case 'session.rename': { const target = currentState.sessions.find(item => item.id === payload.id); if (target) Object.assign(target,{title:payload.title,untitled:false}); break; }
       case 'session.pin': { const target = currentState.sessions.find(item => item.id === payload.id); if (target) target.pinned = !target.pinned; break; }
       case 'session.archive': { const target = currentState.sessions.find(item => item.id === payload.id); if (target) target.archived = !target.archived; break; }
       case 'session.delete': currentState.sessions = currentState.sessions.filter(item => item.id !== payload.id); currentState.sideTasks = currentState.sideTasks.filter(item => item.sessionID !== payload.id); currentState.openSessionIDs = currentState.openSessionIDs.filter(id => id !== payload.id); if (currentState.selectedSessionID === payload.id) currentState.selectedSessionID = currentState.sessions.find(item => !item.archived)?.id; break;
@@ -207,6 +215,12 @@
         currentState.preferences.singleModelMode = payload.single;
         if (payload.single) currentState.preferences.singleModel = payload.model || currentState.preferences.singleModel || currentState.modelHierarchy[0];
         break;
+      case 'model.effort': {
+        const efforts = currentState.preferences.modelEfforts ||= {};
+        if (payload.effort === 'default') delete efforts[payload.model];
+        else efforts[payload.model] = payload.effort;
+        break;
+      }
       case 'model.enable': if (!currentState.modelHierarchy.includes(payload.model)) currentState.modelHierarchy.splice(payload.index ?? currentState.modelHierarchy.length, 0, payload.model); break;
       case 'model.disable': currentState.modelHierarchy = currentState.modelHierarchy.filter(model => model !== payload.model); break;
       case 'model.reorder': { const [item] = currentState.modelHierarchy.splice(payload.from, 1); currentState.modelHierarchy.splice(payload.to, 0, item); break; }

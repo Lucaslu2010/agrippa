@@ -54,6 +54,12 @@ pub async fn mark() -> impl IntoResponse {
         &include_bytes!("../web/mark.png")[..],
     )
 }
+pub async fn client_metadata() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        include_str!("../web/client-metadata.json"),
+    )
+}
 pub async fn portrait() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "image/png")],

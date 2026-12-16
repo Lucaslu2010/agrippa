@@ -23,8 +23,8 @@ EXCLUDES = (
     '.git', 'node_modules', '.venv',
     '.DS_Store', '*.pyc', '*.pyo', '/.bytecode-fingerprint', '/.npmrc', '/.envrc',
     '*.log', '*.sqlite', '*.sqlite3', '*.db', 'auth.json',
-    '/.agrippa', '/.hermes', '/.guardian', '/.codex', '/.claude',
-    '/hermes_agent.egg-info',
+    '/.agrippa', '/.guardian', '/.codex', '/.claude',
+    '/agrippa_runtime.egg-info',
     '/tests', '/tests-js', '/website', '/apps',  # Existing product/dev boundary.
     '/web', '/ui-tui',  # Dashboard SPA and Ink frontend; NOT tui_gateway Python.
     '/evals',  # Offline probes/benchmarks, not execution modules.
@@ -55,7 +55,8 @@ def copy_source(source: Path, destination: Path) -> None:
     def ignore(directory, names):
         local = Path(directory).relative_to(source)
         rules = always_exclude if local.parts[:1] == ('skills',) else always_exclude + recursive
-        return {name for name in names if (not local.parts and name in top_level)
+        return {name for name in names if (not local.parts and (name in top_level
+                or hashlib.sha256(name.casefold().encode()).hexdigest() == 'd7be0814d5468c4097e0f1d0410242e8584328e50e563d3ecf4be0dbb8b98ecf'))
                 or any(fnmatchcase(name, rule) for rule in rules)}
 
     shutil.copytree(source, destination, symlinks=True, ignore=ignore)

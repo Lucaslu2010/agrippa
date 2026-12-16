@@ -21,6 +21,157 @@ struct ProviderConfig: Codable, Identifiable {
     var authURL: String?
     // Nonsecret routing metadata; legacy stores omit it.
     var hasCredential: Bool? = nil
+    var reasoningLevels: [String: [String]]? = nil
+
+    // Older Macs saved Ollama's server root. All current desktops can use
+    // the same OpenAI-compatible route that runs this account locally.
+    var chatEndpoint: String {
+        guard adapter == "ollama" else { return endpoint }
+        var base = endpoint
+        while base.hasSuffix("/") { base.removeLast() }
+        return base.hasSuffix("/v1") ? base : base + "/v1"
+    }
+    var chatAdapter: String { adapter == "ollama" ? "openai_compatible" : adapter }
+
+    func supportsEffort(_ effort: String, for model: String) -> Bool {
+        guard let value = ModelEffort(rawValue: effort) else { return false }
+        if let levels = reasoningLevels?[model] { return levels.contains(effort) }
+        return ModelEffort.fallback(adapter: adapter, model: model).contains(value)
+    }
+}
+
+extension ProviderConfig {
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        kind = try values.decode(String.self, forKey: .kind)
+        adapter = try values.decode(String.self, forKey: .adapter)
+        title = try values.decode(String.self, forKey: .title)
+        endpoint = try values.decode(String.self, forKey: .endpoint)
+        paused = try values.decode(Bool.self, forKey: .paused)
+        models = try values.decode([String].self, forKey: .models)
+        lastRefresh = try values.decode(String.self, forKey: .lastRefresh)
+        authCode = try values.decodeIfPresent(String.self, forKey: .authCode)
+        authURL = try values.decodeIfPresent(String.self, forKey: .authURL)
+        hasCredential = try values.decodeIfPresent(Bool.self, forKey: .hasCredential)
+        if let levels = try? values.decode([String: [String]].self, forKey: .reasoningLevels) {
+            let names = Set(models)
+            let available = levels.filter { names.contains($0.key) }.mapValues(ModelEffort.ordered)
+            if !available.isEmpty { reasoningLevels = available }
+        }
+    }
+}
+
+/// This value never enters DesktopStore, renderer state, logs or an action
+/// payload. The device helper independently validates the typed wire schema.
+enum ModelSyncPackage {
+    enum Issue: String, Error {
+        case invalid = "model_invalid", changed = "model_changed", large = "model_large"
+        case endpoint = "model_endpoint", vault = "model_vault"
+    }
+    struct Plan {
+        var providers = [ProviderConfig]()
+        var secrets = [String: String]()
+        var skipped = 0
+    }
+    private static let tokenKeys: Set<String> = [
+        "access_token", "refresh_token", "id_token", "expires_in", "expires_at", "token_type", "scope", "last_refresh"
+    ]
+
+    private static func oauth(_ secret: String?) throws -> [String: Any] {
+        guard let secret, let object = try? JSONSerialization.jsonObject(with: Data(secret.utf8)) as? [String: Any],
+              let access = object["access_token"] as? String, !access.isEmpty,
+              let refresh = object["refresh_token"] as? String, !refresh.isEmpty else { throw Issue.vault }
+        return object.filter { tokenKeys.contains($0.key) && ($0.value is String || $0.value is NSNumber) }
+    }
+
+    static func export(_ sources: [ProviderConfig], ids: [String], read: (String) throws -> String?) throws -> [String: Any] {
+        guard !ids.isEmpty, ids.count <= 128, Set(ids).count == ids.count else { throw Issue.invalid }
+        var items = [[String: Any]]()
+        for id in ids {
+            guard let p = sources.first(where: { $0.id == id }), p.authCode == nil else { throw Issue.changed }
+            var item: [String: Any] = ["title": p.title, "adapter": p.chatAdapter, "endpoint": p.chatEndpoint,
+                                       "models": p.models, "paused": p.paused]
+            if let levels = p.reasoningLevels { item["reasoningLevels"] = levels }
+            let secret = try read(p.id)
+            if p.adapter == "openai_codex" { item["tokens"] = try oauth(secret) }
+            else if let secret, !secret.isEmpty { item["apiKey"] = secret }
+            else if p.hasCredential == true { throw Issue.vault }
+            items.append(item)
+        }
+        let package: [String: Any] = ["version": 1, "providers": items]
+        guard try JSONSerialization.data(withJSONObject: package, options: [.withoutEscapingSlashes]).count <= 1_048_576 else { throw Issue.large }
+        return package
+    }
+
+    private static func normalized(_ endpoint: String) -> String {
+        var url = endpoint
+        while url.hasSuffix("/") { url.removeLast() }
+        return url
+    }
+
+    static func plan(_ package: [String: Any], existing: [ProviderConfig], read: (String) throws -> String?) throws -> Plan {
+        guard package["version"] as? Int == 1, let items = package["providers"] as? [[String: Any]],
+              (1...128).contains(items.count) else { throw Issue.invalid }
+        var result = Plan()
+        var names = Set(existing.map(\.title))
+        var saved = [String: String]()
+        var loaded = Set<String>()
+        for item in items {
+            guard let adapter = item["adapter"] as? String, ["openai_compatible", "anthropic", "openai_codex"].contains(adapter),
+                  let title = item["title"] as? String, !title.isEmpty, title.utf16.count <= 160,
+                  let url = item["endpoint"] as? String, let parts = URLComponents(string: url),
+                  let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+                  parts.scheme == "https" || (parts.scheme == "http" && ["localhost", "127.0.0.1", "[::1]", "::1"].contains(host)),
+                  let paused = item["paused"] as? Bool, let models = item["models"] as? [String],
+                  models.count <= 12_000, models.allSatisfy({ !$0.isEmpty && $0.utf16.count <= 512 }) else { throw Issue.invalid }
+            let subscription = adapter == "openai_codex"
+            let endpoint = normalized(url)
+            var secret: String?
+            var tokens: [String: Any]?
+            if subscription {
+                guard endpoint == "https://chatgpt.com/backend-api/codex", item["apiKey"] == nil,
+                      let value = item["tokens"] as? [String: Any] else { throw Issue.endpoint }
+                let filtered = try oauth(String(decoding: JSONSerialization.data(withJSONObject: value), as: UTF8.self))
+                tokens = filtered
+                secret = String(decoding: try JSONSerialization.data(withJSONObject: filtered, options: [.withoutEscapingSlashes]), as: UTF8.self)
+            } else {
+                guard item["tokens"] == nil else { throw Issue.invalid }
+                secret = item["apiKey"] as? String
+            }
+            var duplicate = false
+            for prior in existing + result.providers where prior.chatAdapter == adapter && normalized(prior.chatEndpoint) == endpoint {
+                if loaded.insert(prior.id).inserted {
+                    if let value = result.secrets[prior.id] { saved[prior.id] = value }
+                    else { saved[prior.id] = try read(prior.id) }
+                }
+                if subscription, let old = try? oauth(saved[prior.id]) {
+                    duplicate = old["access_token"] as? String == tokens?["access_token"] as? String ||
+                                old["refresh_token"] as? String == tokens?["refresh_token"] as? String
+                } else if !subscription {
+                    duplicate = saved[prior.id] == secret && (secret != nil || prior.hasCredential != true)
+                }
+                if duplicate { break }
+            }
+            if duplicate { result.skipped += 1; continue }
+            var name = title, i = 2
+            while names.contains(name) {
+                let suffix = " (\(i))"
+                var prefix = title
+                while prefix.utf16.count + suffix.utf16.count > 160 { prefix.removeLast() }
+                name = prefix + suffix
+                i += 1
+            }
+            names.insert(name)
+            let id = UUID().uuidString.lowercased()
+            result.secrets[id] = secret
+            let levels = (item["reasoningLevels"] as? [String: [String]])?.mapValues(ModelEffort.ordered)
+            result.providers.append(ProviderConfig(id: id, kind: subscription ? "subscription" : "api", adapter: adapter,
+                title: name, endpoint: endpoint, paused: paused, models: models, lastRefresh: "Not refreshed",
+                hasCredential: secret != nil, reasoningLevels: levels))
+        }
+        return result
+    }
 }
 
 struct PendingCommandApproval: Codable, Identifiable {
@@ -77,6 +228,7 @@ struct ModelRuntimeStatus: Codable {
     var updatedAt: String
     var startedAt: String? = nil
     var steps: [ModelProcessStep]? = nil
+    var subject: String? = nil
 }
 
 struct ModelProcessStep: Codable, Identifiable {
@@ -85,6 +237,7 @@ struct ModelProcessStep: Codable, Identifiable {
     var detail: String
     var active: Bool
     var createdAt: String
+    var subject: String? = nil
 }
 
 struct DesktopStore: Codable {
@@ -145,7 +298,16 @@ struct DesktopStore: Codable {
         if !archive.permitsIdentityMigration, sideTasks.contains(where: { $0.transcript.contains(where: \.needsMigration) }) {
             throw ConversationStoreError.invalidData
         }
+        pruneModelEfforts()
         try validateTaskIdentities()
+    }
+
+    mutating func pruneModelEfforts() {
+        preferences.modelEfforts = preferences.modelEfforts.filter { key, effort in
+            guard let slash = key.firstIndex(of: "/"), slash != key.startIndex, key.index(after: slash) != key.endIndex,
+                  let provider = providers.first(where: { $0.id == key[..<slash] }) else { return false }
+            return provider.supportsEffort(effort, for: String(key[key.index(after: slash)...]))
+        }
     }
     private func validateTaskIdentities() throws {
         let taskIDs = sideTasks.map(\.id)
@@ -176,13 +338,22 @@ struct DesktopStore: Codable {
         let migration = value.needsConversationMigration
         if migration { value = try JSONDecoder().decode(DesktopStore.self, from: JSONEncoder().encode(value)) }
         let recovery = value.recoverAfterRestart()
-        return (value, migration || recovery)
+        let syntheticUserIDs = Set(value.conversationIntents.compactMap { intent in
+            intent.kind == .submit && intent.purpose == "summary" ? intent.userMessageID : nil
+        })
+        var titled = false
+        for index in value.sessions.indices {
+            if value.sessions[index].fillDefaultTitle(excluding: syntheticUserIDs) { titled = true }
+        }
+        return (value, migration || recovery || titled)
     }
 
     @discardableResult mutating func recoverAfterRestart() -> Bool {
         var changed = !pendingApprovals.isEmpty || runtimeStatuses.values.contains(where: \.active)
         for index in conversationIntents.indices where conversationIntents[index].unresolved && conversationIntents[index].status != "unknown" {
-            conversationIntents[index].status = "unknown"; changed = true
+            conversationIntents[index].status = "unknown"
+            conversationIntents[index].settleSteers([:], terminal: true)
+            changed = true
         }
         for index in sessions.indices {
             let id = sessions[index].id

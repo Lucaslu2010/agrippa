@@ -5,7 +5,10 @@
 let openMenu = null;
 let menuPoint = { x: 8, y: 8 };
 let sidebarOpen = false;
+let sidebarFolded = false;
 let sessionSearch = '';
+const expandedConversations = new Set();
+let revealedConversation = null;
 let messageTarget = null;
 let pendingSideSend = null;
 let pendingTaskStart = null;
@@ -28,6 +31,9 @@ let continueHereSessionID = null;
 function operationID() { return crypto.randomUUID(); }
 let renderDeferred = false;
 const draftNodes = new Map();
+const draftFiles = new WeakMap();
+const fileWarnings = new WeakMap();
+const fileLimit = 8;
 const scrollPositions = new Map();
 
 function sessionBadge(session) {
@@ -36,10 +42,43 @@ function sessionBadge(session) {
 }
 // These paths are fixed UI symbols. No conversation text is used as SVG markup.
 const symbols = {
+  pencil: 'm15 5 4 4M4 20l4.5-1L20 7.5a2.8 2.8 0 0 0-4-4L4.5 15 4 20Z',
+  lock:'M5 10h14v11H5zM8 10V7a4 4 0 1 1 8 0v3M12 14v3',
+  shortcuts:'M2 5h20v14H2zM6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8',
+  browser:'M3 4h18v16H3ZM3 9h18M6 6.5h.1M9 6.5h.1',
+  narrow:'M6 2h12v20H6zM11 19h2',
+  external:'M14 3h7v7M21 3 10 14M10 5H4v15h15v-6',
+  aim:'M3 3l7 18 2-8 8-3zM19 1v4M17 3h4',
+  terminal:'M3 4h18v16H3zM6 9l3.5 3L6 15m6 0h5',
+  plus:'M12 5v14M5 12h14',
+  copy:'M9 8h11v13H9zM6 16H4V3h11v2',
+  interrupt:'M5 5h14v14H5z',
+  clear:'M3 16 14 4l7 7-9 9H7zm5-5 8 5M9 20h12',
+  panel:'M3 4h18v16H3zM14 4v16',
+  sidebar:'M3 4h18v16H3zM10 4v16',
+  changes:'M5 3h14v18H5zM9 9h6m-3-3v6m-3 4h6',
+  outputs:'m3 7 9-4 9 4-9 4-9-4Zm0 5 9 4 9-4M3 17l9 4 9-4',
+  history:'M3 11a9 9 0 1 1 3 7M3 5v6h6M12 7v5l3 2',
+  close:'M6 6l12 12M6 18 18 6',
+  back:'M19 12H5m7 7-7-7 7-7',
+  refresh:'M20 10a8 8 0 1 0 0 5M20 4v6h-6',
+  quote:'M4 6h6v7l-4 5H4l3-5H4zM14 6h6v7l-4 5h-2l3-5h-3z',
+  edit:'M4 17l-1 4 4-1L21 6l-3-3L4 17Zm11-11 3 3M4 17l3 3',
+  repeat:'M2 12c0-4 3-7 7-7h11m-4-4 4 4-4 4M22 12c0 4-3 7-7 7H4m4-4-4 4 4 4',
+  rewind:'M4 5v6h6M4 11a8 8 0 1 1 2 7M12 8v5l3 2',
+  chevronUp:'M6 15l6-6 6 6',
+  question:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM9 9a3 3 0 0 1 6 0c0 2-3 2.5-3 4M12 17h.01',
+  check:'m5 12 4 4L19 6',
+  next:'M4 12h16m-7-7 7 7-7 7',
   compose: 'M12 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7 M10 14l1-4L19 2l3 3-8 8-4 1Z',
   search: 'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0ZM15 15l6 6',
   settings: 'M3 7h9m4 0h5M3 17h4m4 0h10M16 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM11 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z',
   folder: 'M3 6a1 1 0 0 1 1-1h6l2 2h8a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1ZM3 10h18',
+  file: 'M6 3h8l5 5v13H5V3ZM14 3v6h5M9 13h6M9 17h4',
+  photo: 'M3 4h18v16H3zM3 17l5-5 3 3 5-6 5 6M10 8a1.5 1.5 0 1 1-3 0 1.5 1.5 0 1 1 3 0',
+  sheet: 'M3 4h18v16H3zM3 9h18M3 14h18M9 9v11M15 9v11',
+  archive: 'M4 8h16v13H4zM3 3h18v5H3zM10 12h4',
+  codeFile: 'M8 7l-5 5 5 5m8-10 5 5-5 5M14 4l-4 16',
   branch: 'M6 3v18M6 15c0-7 12 0 12-9M15 6a3 3 0 1 0 6 0 3 3 0 1 0-6 0Z',
   down: 'M6 9l6 6 6-6',
   up: 'M12 20V4m-7 7 7-7 7 7',
@@ -50,23 +89,32 @@ function icon(name) {
   return `<svg class="icon" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="${symbols[name]}"></path></svg>`;
 }
 function conversationTitle(session) {
-  const title = session.title;
-  return !title || ['Untitled', 'New session', 'New conversation'].includes(title) ? tr("New conversation") : title;
+  const number = revisionGroups.get(session)?.number;
+  const title = baseConversationTitle(session);
+  return number ? `V${number} · ${title}` : title;
 }
-function sessionRow(session) {
+function editableTitle(session) {
+  const title = session.title || '';
+  if (session.untitled === false) return title;
+  return /^(?:untitled|new session|new conversation|新对话|新建对话)$/i.test(title.trim()) ? '' : title;
+}
+function baseConversationTitle(session) { return editableTitle(session) || tr("New conversation"); }
+function sessionRow(session, branch = null) {
   const selected = view === 'chat' && !session.archived && session.id === state.selectedSessionID;
   const title = esc(conversationTitle(session));
   const approval = list(state.pendingApprovals).some(item => item.gatewaySessionID === session.id);
-  const status = approval ? tr("Approval needed") : state.runtimeStatuses?.[session.id]?.active ? tr("Working…") : sessionBadge(session);
+  const status = questionFor(session.id) ? localText('Waiting for you','等你回答') : approval ? tr("Approval needed") : state.runtimeStatuses?.[session.id]?.active ? tr("Working…") : sessionBadge(session);
   const label = session.archived
     ? `<div class="session archived" title="${title}"><span class="name">${title}</span></div>${uiButton(tr("Restore"), 'sessionMenuAction', ['session.archive', session.id], 'restore', tip(`${tr("Restore")} ${session.title || 'conversation'}`))}`
     : `<button type="button" class="session ${selected ? 'selected' : ''}" title="${title}" aria-current="${selected ? 'page' : 'false'}" ${actionAttrs('session.select', { id: session.id })}><span class="name">${title}</span>${status === tr("Local") ? '' : `<span class="session-state">${status}</span>`}</button>`;
-  return `<div class="session-row" data-session-id="${esc(session.id)}">${label}${uiButton('…', 'openSessionMenu', [session.id], 'ellipsis', `${tip(tr("Conversation actions"))} aria-haspopup="menu" aria-expanded="${openMenu === session.id}"`)}</div>`;
+  const disclosure = branch?.count ? uiButton(icon('down'), 'toggleConversationChildren', [session.id],
+    'session-branch-toggle', `aria-expanded="${branch.open}" ${branch.open ? `aria-controls="children-${esc(session.id)}"` : ''} ${tip(`${branch.open ? localText('Collapse nested conversations','折叠子对话') : localText('Expand nested conversations','展开子对话')} · ${conversationTitle(session)} (${branch.count})`)}`) : '';
+  return `<div class="session-row" data-session-id="${esc(session.id)}">${disclosure}${label}${uiButton('…', 'openSessionMenu', [session.id], 'ellipsis', `${tip(tr("Conversation actions"))} aria-haspopup="menu" aria-expanded="${openMenu === session.id}"`)}</div>`;
 }
 function taskRow(item, parent) {
   const selected = view === 'chat' && item.id === task()?.id;
-  const status = list(state.pendingApprovals).some(approval => approval.gatewaySessionID === item.id) ? tr("Approval needed") : tr(item.state);
-  return `<button type="button" class="session ${selected ? 'selected' : ''}" title="${esc(item.title)}" ${actionAttrs('task.select', { id: item.id })}><span class="name">${esc(item.title)}</span><span class="session-state">${esc(status)} · ${esc(parent.title)}</span></button>`;
+  const status = questionFor(item.id) ? localText('Waiting for you','等你回答') : list(state.pendingApprovals).some(approval => approval.gatewaySessionID === item.id) ? tr("Approval needed") : tr(item.state);
+  return `<button type="button" class="session ${selected ? 'selected' : ''}" title="${esc(item.title)}" ${actionAttrs('task.select', { id: item.id })}><span class="name">${esc(item.title)}</span><span class="session-state">${esc(status)} · ${esc(conversationTitle(parent))}</span></button>`;
 }
 function messageMatches(parents, query) {
   if (!query) return '';
@@ -77,7 +125,7 @@ function messageMatches(parents, query) {
       const text = String(message.text || ''), start = text.toLocaleLowerCase().indexOf(query);
       if (start < 0) return;
       const snippet = (start > 20 ? '…' : '') + text.slice(Math.max(0, start - 20), start + query.length + 50);
-      hits.push(uiButton(`<span class="name">${esc(owner.title)}</span><span class="snippet">${esc(snippet)}</span>`,
+      hits.push(uiButton(`<span class="name">${esc(conversationTitle(owner))}</span><span class="snippet">${esc(snippet)}</span>`,
         'locateMessage', [owner.id, side, message.id || '', index], 'session hit'));
     });
   };
@@ -104,30 +152,91 @@ function revealMatch() {
     messageTarget.reveal = false;
   }
 }
+function toggleConversationChildren(id) {
+  if (!expandedConversations.delete(id)) expandedConversations.add(id);
+  render();
+}
+function conversationRows(sessions, query, matches) {
+  const parent = new Map(), children = new Map();
+  for (const row of sessions.values()) {
+    const id = row.fork?.parentSessionID || row.canonicalParentID;
+    if (sessions.has(id)) parent.set(row.id, id);
+  }
+  // A stale parent or a corrupt cycle must never make a conversation unreachable.
+  const visited = new Set();
+  for (const id of parent.keys()) {
+    const path = new Set();
+    for (let node = id; parent.has(node) && !visited.has(node); node = parent.get(node)) {
+      if (path.has(node)) {
+        let member = node;
+        do {
+          const next = parent.get(member);
+          parent.delete(member);
+          member = next;
+        } while (member !== node);
+        break;
+      }
+      path.add(node);
+    }
+    for (const item of path) visited.add(item);
+  }
+  if (revealedConversation !== state.selectedSessionID) {
+    revealedConversation = state.selectedSessionID;
+    for (let id = parent.get(revealedConversation); id; id = parent.get(id)) expandedConversations.add(id);
+  }
+  const visible = new Set(), pinned = new Set();
+  const includePath = (set, id) => {
+    for (; id && !set.has(id); id = parent.get(id)) set.add(id);
+  };
+  for (const row of sessions.values()) {
+    if (row.pinned) includePath(pinned, row.id);
+    if (matches(row)) includePath(visible, row.id);
+  }
+  const roots = [];
+  for (const row of sessions.values()) {
+    if (!visible.has(row.id)) continue;
+    const id = parent.get(row.id);
+    if (!id) { roots.push(row); continue; }
+    if (!children.has(id)) children.set(id, []);
+    children.get(id).push(row);
+  }
+  const node = row => {
+    const items = children.get(row.id) || [];
+    const open = items.length > 0 && (!!query || expandedConversations.has(row.id));
+    const content = sessionRow(row, query ? null : {open, count:items.length});
+    const group = open ? `<div class="session-children" id="children-${esc(row.id)}">${items.map(node).join('')}</div>` : '';
+    return `<div data-conversation-node="${esc(row.id)}"${query && matches(row) ? ' data-title-match' : ''}>${content}${group}</div>`;
+  };
+  return {pinned:roots.filter(row=>pinned.has(row.id)).map(node), other:roots.filter(row=>!pinned.has(row.id)).map(node)};
+}
 function sidebar() {
   const query = sessionSearch.trim().toLocaleLowerCase();
   const matches = item => !query || conversationTitle(item).toLocaleLowerCase().includes(query);
   const parents = new Map(state.sessions.filter(item => !item.archived).map(item => [item.id, item]));
-  const visible = [...parents.values()].filter(matches);
+  const visible = conversationRows(parents, query, matches);
   const archived = state.sessions.filter(session => session.archived && matches(session));
   const tasks = state.sideTasks.filter(item => parents.has(item.sessionID) && matches(item));
   const group = (label, rows) => rows.length ? `<h2 class="list-heading">${label}</h2>${rows.join('')}` : '';
-  const groups = group(icon('pin') + tr("Pinned"), visible.filter(item => item.pinned).map(sessionRow)) +
-    group(tr("Conversations"), visible.filter(item => !item.pinned).map(sessionRow)) +
+  const groups = group(icon('pin') + tr("Pinned"), visible.pinned) +
+    group(tr("Conversations"), visible.other) +
     group(tr("Side tasks"), tasks.map(item => taskRow(item, parents.get(item.sessionID)))) +
     messageMatches(parents, query) + group(tr("Archived"), archived.map(sessionRow));
-  return `<aside class="sidebar" aria-label="${tr("Conversations")}"><div class="brand"><strong>Agrippa</strong>${uiButton(tr("Close"), 'toggleSidebar', [], 'secondary mobile-only')}</div>
+  return `<aside class="sidebar" aria-label="${tr("Conversations")}"><div class="brand"><strong>Agrippa</strong>${sidebarToggle(true)}</div>
     ${button(icon('compose') + tr('New chat') + (window.agrippaDesktop ? '<kbd>Ctrl+N</kbd>' : '<kbd>⌘N</kbd>'), 'session.new', {}, { className: 'new', reason: transitionPending() ? tr("Wait for the mode change.") : '' })}
     <label class="search-label" for="session-search">${icon('search')}<span class="sr-only">${tr("Search conversations and side tasks")}</span><input class="search" id="session-search" type="search" data-draft="session-search" placeholder="${tr("Search chats and tasks")}" value="${esc(sessionSearch)}"></label>
-    <div class="session-list" data-scroll-key="sidebar">${groups || `<p class="sidebar-empty">${query ? tr("No results") : tr("No conversations yet")}</p>`}</div>
+    <div class="session-list" data-scroll-key="sidebar">${query ? '' : taskCenter(parents,tasks)}${groups || `<p class="sidebar-empty">${query ? tr("No results") : tr("No conversations yet")}</p>`}</div>
     <footer class="sidebar-footer">
       ${uiButton(icon('settings') + tr('Settings'), 'openView', ['settings', 'connection'], 'navbtn', view === 'settings' ? 'aria-current="page"' : '')}
       <button type="button" class="connection-summary" ${tip(tr("Connection settings"))} ${callAttrs('openView', ['settings', 'connection'])}>${icon('device')}${isConnectedMode() ? tr("Connected") : tr("Local only")}<span>${transitionPending() ? tr("Switching…") : isConnectedMode() ? connectionStatus().label : tr("This computer")}</span></button>
     </footer>
   </aside>`;
 }
-function sidebarToggle() { return uiButton(tr("Conversations"), 'toggleSidebar', [], 'secondary mobile-only', tip(tr('Open conversation sidebar'))); }
+function sidebarToggle(close=false) {
+  const label=close ? localText('Hide conversations','收起对话列表') : tr('Open conversation sidebar');
+  return uiButton(icon('sidebar'),'toggleSidebar',[],'secondary sidebar-switch',tip(label));
+}
 function executionBlockReason() {
+  if (active()?.syncAccountID && centralUpgradeReason()) return centralUpgradeReason();
   if (transitionPending()) return tr("Wait for the mode transition before starting work.");
   if (isConnectedMode() && !connection.agrippa?.account?.id) return tr("Sign in to Agrippa, or switch to Local only, before starting work in this mode.");
   return '';
@@ -157,12 +266,13 @@ function conversationOperations(session) {
 }
 function operationUnresolved(item) { return !['complete', 'failed'].includes(item.status); }
 function conversationBusy(session) {
-  return !!state.runtimeStatuses?.[session?.id]?.active || conversationOperations(session).some(operationUnresolved) ||
+  return !!questionFor(session?.id) || !!state.runtimeStatuses?.[session?.id]?.active || conversationOperations(session).some(operationUnresolved) ||
     list(state.pendingApprovals).some(item => item.gatewaySessionID === session?.id) ||
     state.sideTasks.some(item => item.sessionID === session?.id && ['running', 'intervened', 'ending', 'summarizing'].includes(item.state));
 }
 function conversationContext(session) {
   if (!session) return '';
+  if (session.fork?.revisionMode) return revisionContext(session);
   const inherited = session.fork ? `<details class="inherited-context" data-detail-key="inherited:${esc(session.id)}"><summary>${tr("Inherited context · frozen at the selected parent reply")}</summary><p class="caption">${tr("Display provenance only. The runtime keeps the canonical model and tool history separately. Workspace files are shared, not isolated.")}</p>${messages(session.fork.inheritedMessages, null)}</details><div class="row-actions">${button(tr("Back to parent"), 'session.select', { id: session.fork.parentSessionID })}${session.canonicalBinding ? button(tr("Generate return summary"), 'conversation.summary.generate', { sessionID: session.id }, { reason: conversationBusy(session) ? tr("Wait for saved operations and running work to finish.") : executionBlockReason() }) : `<span class="disabled-reason">${tr("Legacy display-only hatch: execution is unavailable.")}</span>`}</div>` : '';
   const remoteParent = !session.fork && session.canonicalParentID ? `<div class="notice"><p>${tr("Recovered canonical child. Its inherited display prefix is not available on this device.")}</p>${state.sessions.some(item => item.id === session.canonicalParentID) ? button(tr("Back to parent"), 'session.select', { id: session.canonicalParentID }) : `<p class="caption">${tr("The immediate parent is not available in this profile on this device.")}</p>`}${button(tr("Generate return summary"), 'conversation.summary.generate', { sessionID: session.id }, { reason: conversationBusy(session) ? tr("Wait for current operations.") : '' })}</div>` : '';
   return inherited + remoteParent;
@@ -173,6 +283,7 @@ function conversationUpdates(session) {
   const pending = operations.filter(operationUnresolved).map(item => {
     const canceling = item.status === 'cancel_requested';
     const active = ['pending', 'running'].includes(item.status);
+    if (item.kind === 'submit' && active && (questionFor(session.id) || (state.runtimeStatuses?.[session.id]?.active && !pendingCommand(session.id)))) return '';
     const inProgress = item.kind === 'hatch' ? tr('Creating a branch…') :
       item.kind === 'summaryAttach' ? tr('Returning the summary…') :
       item.purpose === 'summary' ? tr('Writing a summary…') :
@@ -211,6 +322,7 @@ function queuedPrompts(session) {
     <header><span role="status">${paused ? tr("Queue paused") : tr("After this reply")} · ${items.length}</span>${control}</header>
     <ol data-scroll-key="queue:${esc(session.id)}">${items.map((item, index) => `<li>
       <span class="queued-text" title="${esc(item.text)}">${index + 1}. ${esc(item.text)}</span>
+      ${queueOrder(item,index,session)}
       ${uiButton(tr("Edit"),'editQueued',[item.id],'secondary',`aria-label="${tr("Edit queued message")} ${index+1}"`)}
       ${button(tr("Remove"),'queue.remove',payload(item),{label:tr("Remove queued message") + ' ' + (index+1)})}
     </li>`).join('')}</ol>
@@ -230,6 +342,8 @@ function modelSignInReason() {
   return provider.title + ' · ' + (provider.kind === 'subscription' ? tr("Sign in again to send messages.") : tr("Re-enter your API key to send messages."));
 }
 function mainSendBlockReason(session = active()) {
+  if (pendingSteers.has(session?.id)) return localText('Waiting for this turn to receive your note.','等待本轮接收补充。');
+  if (questionFor(session?.id)) return localText('Finish the question before sending.','回答后可发送新消息。');
   return executionBlockReason() ||
     (!session ? tr("Start a conversation first.") : '') ||
     (!currentModel() ? tr("Choose an available model before sending.") : '') ||
@@ -253,9 +367,11 @@ function emptyThread(session, blocked) {
   return `<div class="empty"><h1>${session.fork ? tr("Continue from the selected reply") : tr("What are we working on?")}</h1></div>`;
 }
 function composerNotice(session, blocked, reason) {
+  if (questionFor(session?.id)) return '';
   if (!reason) return '';
   const approvals = list(state.pendingApprovals).some(item => item.gatewaySessionID === session?.id);
-  const pending = conversationOperations(session).some(operationUnresolved);
+  const pending = conversationOperations(session).some(item => operationUnresolved(item) &&
+    !(item.kind === 'submit' && state.runtimeStatuses?.[session?.id]?.active && item.status !== 'cancel_requested'));
   const side = state.sideTasks.find(item => item.sessionID === session?.id && ['running', 'intervened', 'ending', 'summarizing'].includes(item.state));
   if (approvals || pending) return `<div class="composer-block">${uiButton(approvals ? tr("Review pending command") : tr("View turn controls"), 'showTurn')}</div>`;
   if (side) return `<div class="composer-block">${button(tr("View running side task"), 'task.select', { id: side.id })}</div>`;
@@ -264,28 +380,205 @@ function composerNotice(session, blocked, reason) {
   return `<div class="composer-block" role="status"><span>${esc(reason)}</span>${blocked ? uiButton(tr("Connection settings"), 'openView', ['settings', 'connection']) : !currentModel() ? modelSetup() : ''}</div>`;
 }
 function showTurn() {
-  const node = document.querySelector('.thread .command-approval') || document.querySelector('.turn-updates');
-  node?.scrollIntoView({ block: 'center' });
-  node?.focus({ preventScroll: true });
+  const node = document.querySelector('.thread .command-approval') || document.querySelector('.thread .turn-progress.active') || document.querySelector('.turn-updates');
+  node?.scrollIntoView?.({ block: 'center' });
+  (node?.querySelector('summary') || node)?.focus({ preventScroll: true });
 }
-function chat() {
+
+function fileSize(bytes) {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let unit = 0;
+  while (bytes >= 1024 && unit < units.length - 1) { bytes /= 1024; unit++; }
+  return Math.round(bytes * 10) / 10 + ' ' + units[unit];
+}
+function previewPending(files) { return files.some(item => !item.path); }
+function previewFiles(field) { return active()?.textOnly ? [] : draftFiles.get(field) || []; }
+function fileIcon(type) {
+  if (/^(PNG|JPE?G|HEI[FC]|GIF|WEBP|BMP|TIFF?|AVIF|SVG)$/.test(type)) return 'photo';
+  if (/^(XLSX?|CSV|TSV|ODS|NUMBERS)$/.test(type)) return 'sheet';
+  if (/^(ZIP|RAR|TAR|GZ|7Z|XZ)$/.test(type)) return 'archive';
+  if (/^(JSX?|TSX?|PY|HTML|CSS|JSON|SWIFT|GO|RS|CPP|JAVA)$/.test(type)) return 'codeFile';
+  return 'file';
+}
+function fileCard(file, id, index) {
+  const name = file.name || file.path.split(/[\\/]/).at(-1);
+  const type = name.match(/^.+\.([a-z0-9]{1,10})$/i)?.[1].toUpperCase();
+  const image = id && /^data:image\/(png|jpeg);base64,[a-zA-Z0-9+/]+=*$/.test(file.thumbnail)
+    ? `<img src="${esc(file.thumbnail)}" alt="">` : '';
+  return `<div class="${id ? 'composer-file' : 'message-file'}" role="listitem" title="${esc(file.path)}">
+    <span class="file-preview">${icon(fileIcon(type))}${image}</span>
+    <span class="file-detail"><bdi class="name">${esc(name)}</bdi><span>${esc(type || tr('File'))} · ${fileSize(file.size)}</span></span>
+    ${id ? uiButton('×', 'removePastedFile', [id,index], 'file-remove', tip(tr('Remove file') + ' ' + name)) : ''}
+  </div>`;
+}
+function userMessage(message) {
+  const files = list(message.attachments);
+  if (!files.length) return esc(message.text).replace(/\n/g, '<br>');
+  return `${esc(originalText(message)).replace(/\n/g, '<br>')}<div class="message-files" role="list" aria-label="${tr('Local files')}">
+    ${files.map(file => fileCard(file)).join('')}
+  </div>`;
+}
+function filePreviews(id, files) {
+  const issue = fileWarnings.get(files);
+  const warning = issue ? `<div class="file-warning" role="status"><span>${esc(tr(issue))}</span>${uiButton('×','dismissFileWarning',[id],'file-remove',tip(tr('Dismiss')))}</div>` : '';
+  if (!files.length) return warning;
+  const key = id === 'prompt' ? active()?.id : task()?.id;
+  return `${warning}<div class="composer-files" role="list" aria-label="${tr('Local files')}" data-scroll-key="files:${id}:${esc(key)}">
+    ${files.map((file, index) => file.path ? fileCard(file, id, index)
+      : `<span class="caption" role="status">${icon('file')} ${tr("Preparing preview…")}</span>`).join('')}
+  </div>`;
+}
+function dismissFileWarning(id) {
+  const field = document.getElementById(id);
+  if (!field) return;
+  fileWarnings.delete(draftFiles.get(field));
+  render();
+  field.focus({ preventScroll: true });
+}
+function removePastedFile(id, index) {
+  const field = document.getElementById(id), files = draftFiles.get(field);
+  if (!files?.[index]?.path) return;
+  files.splice(index, 1);
+  dismissFileWarning(id);
+}
+function pasteAsText(field, ticket, text, later = []) {
+  text = text.replace(/\r\n?/g, '\n');
+  const start = Math.min(ticket.start, field.value.length);
+  const end = field.value.slice(start, ticket.end) === ticket.selected ? ticket.end : start;
+  const offset = position => position < start ? position : start + text.length + Math.max(0, position - end);
+  const selection = [offset(field.selectionStart), offset(field.selectionEnd), field.selectionDirection];
+  field.value = field.value.slice(0, start) + text + field.value.slice(end);
+  field.setSelectionRange(...selection);
+  for (const next of later) if (!next.path) {
+    next.start = offset(next.start);
+    next.end = offset(next.end);
+  }
+}
+function canAttach(field) {
+  const session = active();
+  return session && !session.textOnly && field && !field.disabled && !field.readOnly &&
+    ['prompt', 'taskprompt', 'revision-prompt'].includes(field.id) &&
+    (!document.querySelector('.confirm-card') || field.id === 'revision-prompt');
+}
+function carriesFiles(data) {
+  return data.files?.length || Array.from(data.types || []).includes('Files') ||
+    Array.from(data.items || []).some(item => item.kind === 'file');
+}
+function pasteFiles(event) {
+  const field = event.target, data = event.clipboardData;
+  if (!data || !canAttach(field)) return;
+  const desktop = window.agrippaDesktop, web = window.webkit?.messageHandlers?.pastedFiles;
+  if (!desktop?.pastedFiles && !web?.postMessage) return;
+  const text = data.getData('text/plain');
+  const types = Array.from(data.types || []);
+  const hasFiles = carriesFiles(data) || types.some(type => type.startsWith('image/') || type === 'x-special/gnome-copied-files') ||
+    (types.includes('text/uri-list') && /(?:^|\n)[ \t]*file:\/\//i.test(data.getData('text/uri-list')));
+  const path = /^\s*["']?(?:\/(?!\/)|~\/|file:\/\/(?:localhost)?\/|[a-z]:[\\/])/i;
+  if (!hasFiles) {
+    if (text && !text.trim().split(/\r?\n/).every(line => path.test(line))) return;
+    // A native paste can be opaque to WebKit. Do not intercept HTML or plain text.
+    if (!text && (types.length || !web)) return;
+  }
+  event.preventDefault();
+  attachFiles(field, data, hasFiles ? '' : text, () => {
+    if (desktop?.pastedFiles) return desktop.pastedFiles(text);
+    // Names let the host detect a changed Finder selection. Only native URLs confer access.
+    return web.postMessage(hasFiles ? Array.from(data.files || [], file => file.name) : text);
+  });
+}
+function clearFileDrop() {
+  document.querySelector('[data-file-drop]')?.removeAttribute('data-file-drop');
+}
+function fileDrag(event) {
+  const data = event.dataTransfer;
+  if (!data || !carriesFiles(data)) return false;
+  // Always stop the web view from navigating to a file or inserting its raw path.
+  event.preventDefault();
+  const desktop = window.agrippaDesktop, web = window.webkit?.messageHandlers?.droppedFiles;
+  const panel = event.target.closest?.('.chat, .side, .revision-dialog');
+  const field = panel?.querySelector('#prompt, #taskprompt, #revision-prompt');
+  const allowed = canAttach(field) && (desktop?.droppedFiles || web?.postMessage);
+  data.dropEffect = allowed ? 'copy' : 'none';
+  if (event.type === 'drop') {
+    clearFileDrop();
+    if (allowed) {
+      field.focus({ preventScroll: true });
+      attachFiles(field, data, '', () => desktop?.droppedFiles ? desktop.droppedFiles() : web.postMessage(null));
+    }
+  } else if (!allowed || !panel.hasAttribute('data-file-drop')) {
+    clearFileDrop();
+    if (allowed) panel.setAttribute('data-file-drop', tr('Drop to attach files'));
+  }
+  return true;
+}
+async function attachFiles(field, data, fallback, read) {
+  const files = draftFiles.get(field) || [];
+  draftFiles.set(field, files);
+  fileWarnings.delete(files);
+  const start = field.selectionStart, end = field.selectionEnd;
+  const ticket = { start, end, selected: field.value.slice(start, end) };
+  const limitMessage = 'You can preview up to 8 files per message.';
+  if (files.length + (data.files?.length || 1) > fileLimit) {
+    if (fallback) pasteAsText(field, ticket, fallback);
+    fileWarnings.set(files, limitMessage);
+    render();
+    return;
+  }
+  files.push(ticket);
+  let response;
+  try {
+    // Consume this native gesture synchronously, before rebuilding the composer.
+    const pending = read();
+    render();
+    response = await pending;
+  } catch { response = []; }
+  if (draftFiles.get(field) !== files) return;
+  const index = files.indexOf(ticket);
+  if (index < 0) return;
+  const results = list(response);
+  const overflow = response?.error === 'tooMany' || files.length - 1 + results.length > fileLimit;
+  if (!overflow && results.length && results.every(item => typeof item?.path === 'string' && item.path &&
+      typeof item.name === 'string' && item.name && Number.isFinite(item.size) && item.size >= 0)) {
+    files.splice(index, 1, ...results.map(file => ({ ...file })));
+  } else {
+    files.splice(index, 1);
+    if (fallback) pasteAsText(field, ticket, fallback, files.slice(index));
+    if (overflow) fileWarnings.set(files, limitMessage);
+    else if (response?.error === 'folder') fileWarnings.set(files, 'Select files inside the folder, then try again.');
+    else if (response?.error === 'changed') fileWarnings.set(files, 'The clipboard changed. Copy the files again or drop them here.');
+    else if (!fallback && response?.error !== 'empty') fileWarnings.set(files, 'No files added. Check that the files are downloaded and readable, then try again.');
+  }
+  if (document.getElementById(field.id) === field) render();
+}
+function chat(frame) {
   const session = active(), side = task(), blocked = executionBlockReason();
-  const sendBlocked = mainSendBlockReason(session), queueing = queuePredecessor(session);
+  const panel = bench(session);
+  const asking = !!questionFor(session?.id);
+  const sendBlocked = mainSendBlockReason(session), queueing = !asking && queuePredecessor(session);
+  const files = previewFiles(draftNodes.get('prompt:' + session?.id));
+  const sendReason = sendBlocked || (previewPending(files) ? tr("Preparing preview…") : '');
   const open = list(state.openSessionIDs).map(id => state.sessions.find(item => item.id === id && !item.archived)).filter(Boolean);
   if (session && !open.includes(session)) open.push(session);
-  const tabs = open.map(item => `<div class="tab ${item === session ? 'active' : ''}"><button type="button" class="tab-label" title="${esc(conversationTitle(item))}" ${actionAttrs('session.select', { id: item.id })} ${item === session ? 'aria-current="page"' : ''}>${esc(conversationTitle(item))}</button>${button('×', 'session.closeTab', { id: item.id }, { className: 'tab-close', label: `${tr("Close tab")} · ${item.title || tr("Conversation")}` })}</div>`).join('');
+  const tabs = open.map(item => {
+    const title = conversationTitle(item), current = item === session;
+    return `<div class="tab ${current ? 'active' : ''}">
+      <button type="button" class="tab-label" title="${esc(title)}" ${actionAttrs('session.select', { id: item.id })} ${current ? 'aria-current="page"' : ''}>${esc(title)}</button>
+      ${current ? uiButton(icon('pencil'), 'renameSession', [item.id], 'tab-rename', tip(tr("Rename conversation"))) : ''}
+      ${button('×', 'session.closeTab', { id: item.id }, { className: 'tab-close', label: `${tr("Close tab")} · ${title}` })}</div>`;
+  }).join('');
   const taskBlock = blocked || modelSignInReason() || (!session || session.fork ? tr("Use Continue on a completed reply to start a new branch.") : '');
   const starting = pendingTaskStart?.sessionID === session?.id && !!pendingTaskStart;
   const draft = sideTaskDraftOpen ? `<div class="side-task-draft"><label for="side-task-title">${tr("New side task")}</label><input id="side-task-title" data-draft="task-title:${esc(session?.id)}" placeholder="${tr("What should this task investigate?")}"><div class="row-actions"><span class="caption">${tr("Only the summary returns to this chat when you merge.")}</span>${uiButton(tr("Cancel"), 'cancelTaskDraft')}${uiButton(starting ? tr("Sending…") : tr("Start task"), 'createSideTask', [], 'primary', taskBlock || starting ? 'disabled' : '')}</div></div>` : '';
   const approvals = list(state.pendingApprovals).filter(item => item.gatewaySessionID === session?.id).map(safetyApprovalCard).join('');
-  const updates = conversationUpdates(session) + approvals;
-  const empty = !session?.messages?.length && !updates;
+  const updates = conversationUpdates(session) + approvals + steeringSummary(session);
+  const empty = !session?.messages?.length && !updates && !asking && !session?.fork?.revisionMode;
   const key = currentModel(), model = key ? modelLabel(key) : tr("Models");
   return `<main class="workspace">
-    <header class="workspace-header tabs">${sidebarToggle()}<nav class="tab-strip" data-scroll-key="tabs" aria-label="${tr("Open conversations")}">${tabs}</nav>${sessionSyncSummary(session)}</header>
-    <div class="content ${side ? 'has-side' : ''}">
+    <header class="workspace-header tabs">${sidebarToggle()}<nav class="tab-strip" data-scroll-key="tabs" aria-label="${tr("Open conversations")}">${tabs}</nav>${versionPicker(session)}${sessionSyncSummary(session)}${quickButton(session)}${benchToggle(session)}</header>
+    <div class="content ${side ? 'has-side' : ''} ${benchContainer(panel)}" style="--bench-width:${panel?benchWidth(panel):0}px">
       <section class="chat ${empty ? 'fresh' : ''}" aria-label="${tr("Conversation")}">
-        <div class="thread" data-scroll-key="thread:${esc(session?.id || 'new')}" data-follow="true">${conversationContext(session)}${empty ? emptyThread(session, blocked) : messages(session?.messages, session?.id)}${updates ? `<div class="turn-updates" tabindex="-1">${updates}</div>` : ''}</div>
+        <div class="thread" data-scroll-key="thread:${esc(session?.id || 'new')}" data-follow="true">${conversationContext(session)}${empty ? emptyThread(session, blocked) : messages(session?.messages, session?.id, frame)}${updates ? `<div class="turn-updates" tabindex="-1">${updates}</div>` : ''}</div>
+        ${followTurn(session?.id)}
         <div class="composer-wrap">
           ${hierarchyPopoverOpen ? hierarchyPreview() : ''}
           ${composerNotice(session, blocked, sendBlocked || (queueing && approvals ? tr("Review pending command") : ''))}
@@ -293,17 +586,22 @@ function chat() {
           ${queuedPrompts(session)}
           <div class="composer">
             ${draft}
-            <label class="sr-only" for="prompt">${tr("Message Agrippa")}</label><textarea id="prompt" data-draft="prompt:${esc(session?.id || 'new')}" rows="2" placeholder="${tr("Message Agrippa")}"></textarea>
+            ${filePreviews('prompt', files)}
+            <label class="sr-only" for="prompt">${tr("Message Agrippa")}</label><textarea id="prompt" data-draft="prompt:${esc(session?.id || 'new')}" rows="2" placeholder="${asking ? localText('Write a draft while you decide…','可以先写草稿，回答后再发送…') : tr("Message Agrippa")}"></textarea>
             <div class="composer-actions">
-              ${uiButton(`<span>${esc(key ? key.slice(key.indexOf('/') + 1) : tr("Models"))}</span>${icon('down')}`, 'toggleHierarchyPreview', [], 'secondary model-toggle', `aria-expanded="${hierarchyPopoverOpen}" ${tip(model)}`)}
+              <div class="composer-model">
+                ${uiButton(`<span>${esc(key ? key.slice(key.indexOf('/') + 1) : tr("Models"))}</span>${icon('down')}`, 'toggleHierarchyPreview', [], 'secondary model-toggle', `aria-expanded="${hierarchyPopoverOpen}" ${tip(model)}`)}
+                ${effortSetting(key, true)}
+              </div>
               ${uiButton(icon('settings') + tr("Agent"), 'openView', ['settings', 'agent'], 'secondary', tip(tr("Global agent settings")))}
               ${session?.textOnly ? '' : uiButton(icon('branch') + tr("Side task"), 'startTask', [], 'secondary', taskBlock ? `disabled title="${esc(taskBlock)}"` : '')}
-              ${uiButton((queueing ? tr("Queue") : tr("Send")) + icon('up'), 'sendMain', [], 'primary send', sendBlocked ? `disabled title="${esc(sendBlocked)}"` : '')}
+              ${queueing ? steerButton(session) : ''}
+              ${uiButton((queueing ? localText('Queue','下轮再做') : tr("Send")) + icon('up'), 'sendMain', [], 'primary send', sendReason ? `disabled title="${esc(sendReason)}"` : '')}
             </div>
           </div>
-          <div class="composer-meta"><span>${queueing ? session.followUps?.items?.length && !session.followUps.after ? tr("Enter to queue · Paused until you resume") : tr("Enter to queue · Sends after a successful reply") : tr("Enter to send · Shift+Enter for a new line")}</span></div>
+          <div class="composer-meta">${sourceCount(session,files)}<span>${asking ? localText('Your draft stays here while you answer','回答问题时，草稿会保留') : queueing ? session.followUps?.items?.length && !session.followUps.after ? tr("Enter to queue · Paused until you resume") : tr("Enter to queue · Sends after a successful reply") : tr("Enter to send · Shift+Enter for a new line")}</span></div>
         </div>
-      </section>${side ? sidePane(side) : ''}
+      </section>${side ? sidePane(side) : benchMarkup(panel)}
     </div>
   </main>`;
 }
@@ -312,8 +610,10 @@ function sidePane(item) {
   const canEnd = ['running', 'intervened', 'completed'].includes(item.state);
   const blocked = executionBlockReason();
   const waiting = pendingSideSend?.id === item.id;
+  const files = previewFiles(draftNodes.get('taskprompt:' + item.id));
   const needsModel = item.state === 'needs model' && !currentModel();
   const reason = blocked || modelSignInReason() || (waiting ? tr("Sending…") : needsModel ? tr("Choose an available model before sending.") : '') || (locked ? tr("Wait for this task to finish before sending another message.") : '');
+  const sendReason = reason || (previewPending(files) ? tr("Preparing preview…") : '');
   const label = { ending: tr("Finishing reply…"), summarizing: tr("Summarizing…"), merged: tr("Merged") }[item.state] || tr("End & merge");
   const visible = list(item.transcript).filter(message => message.role !== 'system');
   return `<aside class="side" aria-label="${tr("Side task")}"><header class="sidehead"><div><strong>${tr("Side task")}</strong><span class="badge">${esc(tr(item.state))}</span></div>${button(tr("Back to conversation"), 'task.closePane', {}, { label: tr("Hide side task") })}</header>
@@ -321,19 +621,33 @@ function sidePane(item) {
     <div class="side-composer-wrap">
       ${item.state === 'merged' ? `<p>${tr('The summary is in the parent conversation.')}</p>${button(tr('Back to conversation'), 'task.closePane')}` : `
       ${needsModel ? modelSetup() : ''}
-      <label class="sr-only" for="taskprompt">${tr("Message side task")}</label><textarea id="taskprompt" data-draft="taskprompt:${esc(item.id)}" placeholder="${tr('Message side task')}" rows="2" ${reason && !waiting ? `disabled title="${esc(reason)}"` : ''}></textarea><div class="side-tools">${uiButton(tr("Send"), 'sendTask', [], 'primary', reason ? `disabled title="${esc(reason)}"` : '')}${item.state === 'running' ? button(tr("Intervene"), 'task.intervene', { id: item.id }, { reason: blocked, label: tr("Mark this task as intervened. This does not stop it.") }) : ''}${button(label, 'task.end', { id: item.id }, { reason: canEnd ? blocked : tr("This task cannot be ended again.") })}</div><p class="caption">${tr("Context from this conversation. End & merge waits for the reply, then summarizes into the parent.")}</p>`}</div>
+      ${filePreviews('taskprompt', files)}
+      <label class="sr-only" for="taskprompt">${tr("Message side task")}</label><textarea id="taskprompt" data-draft="taskprompt:${esc(item.id)}" placeholder="${tr('Message side task')}" rows="2" ${reason && !waiting ? `disabled title="${esc(reason)}"` : ''}></textarea><div class="side-tools">${uiButton(tr("Send"), 'sendTask', [], 'primary', sendReason ? `disabled title="${esc(sendReason)}"` : '')}${item.state === 'running' ? button(tr("Intervene"), 'task.intervene', { id: item.id }, { reason: blocked, label: tr("Mark this task as intervened. This does not stop it.") }) : ''}${button(label, 'task.end', { id: item.id }, { reason: canEnd ? blocked : tr("This task cannot be ended again.") })}</div><p class="caption">${tr("Context from this conversation. End & merge waits for the reply, then summarizes into the parent.")}</p>`}</div>
   </aside>`;
 }
-function messages(items, owner) {
+function messages(items, owner, frame) {
   const xs = list(items);
+  const session = state.sessions.find(item => item.id === owner);
+  const busy = session && conversationBusy(session);
+  const disabled = session && revisionBlock(session,'edit');
+  const rewindDisabled = session && revisionBlock(session,'rewind');
   const markup = xs.map((message, index) => {
     const role = ['assistant', 'user', 'system'].includes(message.role) ? message.role : 'system';
-    const content = role === 'assistant' ? renderModelText(message.text) : esc(message.text).replace(/\n/g, '<br>');
-    const session = state.sessions.find(item => item.id === owner);
+    if (role === 'assistant' && !message.text?.trim() && state.runtimeStatuses?.[owner]?.active) return '';
+    const content = role === 'assistant' ? (frame ? frame.markdown(index,message.text) : renderModelText(message.text)) :
+      role === 'user' ? userMessage(message) : esc(message.text).replace(/\n/g, '<br>');
     const canHatch = session && message.canonicalAnchor?.conversationID === owner && message.completion === 'complete' && role === 'assistant' && message.text?.trim();
-    const hatch = canHatch ? uiButton(tr("Continue…"), 'chooseContinuation', [owner, message.id], 'secondary', conversationBusy(session) ? `disabled title="${tr('Wait for this conversation to become idle.')}"` : '') : '';
+    const hatch = canHatch ? uiButton(tr("Continue…"), 'chooseContinuation', [owner, message.id], 'secondary', busy ? `disabled title="${tr('Wait for this conversation to become idle.')}"` : '') : '';
+    const revise = role === 'assistant' && message.text?.trim() ? regenerateAction(session,xs,index,disabled) : '';
+    const actions = role === 'user' ? messageActions(session,message,index,disabled,rewindDisabled) : '';
+    const source = xs[index-1];
+    const review = role==='assistant' && session?.workspacePath && benchEligible(session) && source?.role==='user' && source.operationID ?
+      uiButton(localText('View changes','查看改动'),'turnChanges',[source.operationID],'secondary',tip(localText('Changes in this turn','只看这轮的文件变更'))) : '';
     const copy = message.text && role === 'assistant' ? uiButton(tr("Copy reply"), 'copyReply', [owner, index], 'copy-reply') : '';
-    return `<div tabindex="-1" data-owner="${esc(owner)}" data-index="${index}" class="message ${role}" data-message-id="${esc(message.id || '')}"><span class="message-role">${role === 'assistant' ? 'Agrippa' : role === 'user' ? tr("You") : tr('System')}</span>${content}${hatch || copy ? `<div class="row-actions">${copy}${hatch}</div>` : ''}</div>`;
+    const author = role === 'assistant' ? 'Agrippa' : role === 'user' ? tr("You") : tr('System') + sourceReceipt(message);
+    const time = role === 'system' ? '' : messageTime(message.timestampMs);
+    const html = `<div tabindex="-1" data-owner="${esc(owner)}" data-index="${index}" class="message ${role}" data-message-id="${esc(message.id || '')}"><span class="message-role">${author}${time}</span>${content}${hatch || copy || revise || review ? `<div class="row-actions">${copy}${review}${revise}${hatch}</div>` : ''}</div>${actions}`;
+    return frame ? frame.message(index,html) : html;
   }).join('');
   return markup + (owner ? runtimeStatusMarkup(owner) : '');
 }
@@ -345,14 +659,6 @@ function processElapsed(iso) {
   if (!Number.isFinite(date)) return '—';
   const seconds = Math.max(0, Math.floor((Date.now() - date) / 1000));
   return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
-}
-function runtimeStatusMarkup(id) {
-  const status = state.runtimeStatuses?.[id];
-  if (!status) return '';
-  const phase = String(status.phase || 'thinking');
-  const steps = list(status.steps).length ? status.steps : [{ phase, detail: status.detail, active: status.active }];
-  const rows = steps.map(step => `<div class="trace-step ${step.active ? 'active' : ''}"><strong>${esc(processLabel(step.phase || 'tool'))}</strong>${step.detail ? `<span class="trace-detail">${esc(tr(step.detail))}</span>` : ''}</div>`).join('');
-  return `<details class="process-trace ${['error', 'waiting'].includes(phase) ? phase : ''}" data-detail-key="trace:${esc(id)}:${status.active ? 'progress' : 'result'}" ${status.active ? 'open' : ''}><summary>${esc(processLabel(phase))}${status.active ? ` <span class="process-elapsed" data-started="${esc(status.startedAt || status.updatedAt || '')}">${processElapsed(status.startedAt || status.updatedAt)}</span>` : ''}</summary><div class="trace-steps">${rows}</div></details>`;
 }
 function safetyApprovalCard(approval) {
   return `<section tabindex="-1" class="command-approval ${approval.reviewerFailure ? 'review-failed' : ''}"><div class="section-heading"><strong>${approval.reviewerFailure ? tr("Review failed — approval required") : tr("Command approval required")}</strong></div><pre>${esc(approval.command)}</pre><p>${esc(approval.reason)}</p>${approval.reviewerFailure ? `<p><strong>${tr("Reviewer unavailable:")}</strong> ${esc(approval.reviewerFailure)}</p>` : ''}<details data-detail-key="approval:${esc(approval.id)}"><summary>${tr("Why does Agrippa want this?")}</summary><p>${esc(approval.context || tr("No additional context."))}</p></details><div class="row-actions">${button(tr("Reject"), 'command.reject', { id: approval.id })}${button(tr("Approve command"), 'command.approve', { id: approval.id }, { className: 'primary' })}</div></section>`;
@@ -395,6 +701,25 @@ function createSideTask() {
   pendingTaskStart = { sessionID: parent.id, field, value: field.value, prior: new Set(state.sideTasks.map(item => item.id)) };
   send('task.start', { title, sessionID: parent.id });
 }
+function messageDraft(id) {
+  const field = document.getElementById(id);
+  if (!field) return null;
+  const files = previewFiles(field);
+  if (previewPending(files)) return null;
+  const text = [field.value.trim(), ...files.map(item => item.path)].filter(Boolean).join('\n');
+  if (!text) { field.focus(); return null; }
+  return { field, value: field.value, files: files.slice(), text };
+}
+function clearSubmittedDraft({ field, value, files }) {
+  if (field.value === value) field.value = '';
+  const current = draftFiles.get(field);
+  if (!current) return;
+  fileWarnings.delete(current);
+  for (const file of files) {
+    const index = current.indexOf(file);
+    if (index !== -1) current.splice(index, 1);
+  }
+}
 function acknowledgeSideWork() {
   const start = pendingTaskStart;
   if (start) {
@@ -409,20 +734,20 @@ function acknowledgeSideWork() {
   if (!pending) return;
   const side = state.sideTasks.find(item => item.id === pending.id);
   if (!side) { pendingSideSend = null; return; }
-  const accepted = list(side.transcript).slice(pending.count).some(item => item.role === 'user' && item.text === pending.value.trim());
+  const accepted = list(side.transcript).slice(pending.count).some(item => item.role === 'user' && item.text === pending.text);
   if (!accepted) return;
-  if (pending.field.value === pending.value) pending.field.value = '';
+  clearSubmittedDraft(pending);
   pendingSideSend = null;
 }
 function sendMain() {
-  const field = document.getElementById('prompt'), text = field?.value.trim(), session = active();
-  if (!text) { field?.focus(); return; }
-  if (mainSendBlockReason(session)) return;
+  const draft = messageDraft('prompt'), session = active();
+  if (!draft || mainSendBlockReason(session)) return;
+  const { text } = draft;
   const after = queuePredecessor(session), itemID = after ? operationID() : null;
-  pendingMainSend = { owner: connection.runtimeOwner, sessionID: session?.id, field, value: field.value, itemID,
+  pendingMainSend = { ...draft, owner: connection.runtimeOwner, sessionID: session?.id, itemID,
     count: list(session?.messages).length, messageIDs: new Set(list(session?.messages).map(item => item.id).filter(Boolean)) };
-  const posted = after ? send('message.queue', { text, sessionID:session.id, after, itemID }) :
-    send('message.send', { text, sessionID: session?.id });
+  const payload = {text, sessionID:session?.id, ...attachmentPayload(draft.files), ...sourcePayload(session,after)};
+  const posted = after ? send('message.queue', { ...payload, after, itemID }) : send('message.send', payload);
   if (!posted) { pendingMainSend = null; render(); }
 }
 function acknowledgeMainSend() {
@@ -434,26 +759,26 @@ function acknowledgeMainSend() {
   // Native's published user row confirms admission, not model success. An
   // unknown/failed runtime intent still keeps its own fence.
   const accepted = pending.itemID ?
-    list(session.followUps?.items).some(item => item.id === pending.itemID && item.text === pending.value.trim()) ||
+    list(session.followUps?.items).some(item => item.id === pending.itemID && item.text === pending.text) ||
     list(state.conversationIntents).some(item => item.id === pending.itemID && item.conversationID === session.id) :
     list(session?.messages).slice(pending.count).some(item => item.role === 'user' &&
-    String(item.text).trim() === pending.value.trim() && (!item.id || !pending.messageIDs.has(item.id)));
+    String(item.text).trim() === pending.text && (!item.id || !pending.messageIDs.has(item.id)));
   if (!accepted) return;
   // The user may already be writing a different draft, even in another tab.
-  if (pending.field.value === pending.value) pending.field.value = '';
+  clearSubmittedDraft(pending);
+  draftSources.delete(pending.sessionID);
   pendingMainSend = null;
 }
 function sendTask() {
-  const item = task(), field = document.getElementById('taskprompt'), text = field?.value.trim();
-  if (!text) { field?.focus(); return; }
-  if (!item || field.disabled || executionBlockReason() || pendingSideSend) return;
-  pendingSideSend = { id: item.id, count: list(item.transcript).length, field, value: field.value };
-  send('task.message', { id: item.id, text });
+  const item = task(), draft = messageDraft('taskprompt');
+  if (!item || !draft || draft.field.disabled || executionBlockReason() || pendingSideSend) return;
+  pendingSideSend = { ...draft, id: item.id, count: list(item.transcript).length };
+  send('task.message', { id: item.id, text: draft.text });
 }
 function openView(next, tab) {
   const nextTab = tab === 'agrippa' ? 'connection' : tab || settingTab;
   const enteringModels = next === 'settings' && nextTab === 'models' && (view !== 'settings' || settingTab !== 'models');
-  if (next !== view || nextTab !== settingTab) clearVisibleSecrets();
+  if (next !== view || nextTab !== settingTab) { clearModelSync(); clearVisibleSecrets(); }
   if (next !== 'settings' || nextTab !== 'providers') providerForm = null;
   if (enteringModels) { modelSearch = ''; discardDrafts('model-search'); }
   view = next;
@@ -469,7 +794,14 @@ function openView(next, tab) {
     if (field && !field.disabled) field.focus({ preventScroll: true });
   }
 }
-function toggleSidebar() { sidebarOpen = !sidebarOpen; render(); }
+function toggleSidebar() {
+  const mobile = innerWidth<=620;
+  if (mobile) sidebarOpen = !sidebarOpen;
+  else sidebarFolded = !sidebarFolded;
+  render();
+  const shown = mobile ? sidebarOpen : !sidebarFolded;
+  document.querySelector(shown ? '.sidebar .sidebar-switch' : '.workspace-header .sidebar-switch')?.focus({preventScroll:true});
+}
 
 function focusIdentity(node = document.activeElement) {
   if (!node) return null;
@@ -524,14 +856,31 @@ function openEditor(kind, title, values, id) {
   if (!openMenu) rememberFocus();
   openMenu = null; editor = { kind, title, values, id }; render(); document.getElementById('editor-title')?.focus();
 }
-function renameSession(id) { const item = state.sessions.find(session => session.id === id); if (item) openEditor('session', tr("Rename conversation"), { title: item.title }, id); }
+function renameSession(id) {
+  const item = state.sessions.find(session => session.id === id);
+  if (!item) return;
+  const title = editableTitle(item);
+  openEditor('session', tr("Rename conversation"), { title }, id);
+  document.getElementById('editor-title')?.setSelectionRange(0, title.length);
+}
 function renameProvider(id) { const item = state.providers.find(provider => provider.id === id); if (item) openEditor('provider', tr("Rename provider"), { title: item.title }, id); }
 function addMemory() { openEditor('memory', tr("Add memory"), { title: '' }); }
 function editMemory(id) { const item = list(state.memories).find(memory => memory.id === id); if (item) openEditor('memory', tr("Edit memory"), { title: item.text }, id); }
 function addSkill() { openEditor('skill', tr("Create skill"), { title: '', content: '' }); }
 function editSkill(id) { const item = list(state.skills).find(skill => skill.id === id); if (item) openEditor('skill', tr("Edit skill"), { title: item.name, content: item.content }, id); }
 function saveEditor() {
-  const title = document.getElementById('editor-title')?.value.trim();
+  const input = document.getElementById('editor-title');
+  const title = input?.value.trim();
+  if (editor?.kind === 'session' && input) {
+    const error = !title ? tr("Enter a conversation name.") :
+      new TextEncoder().encode(title).length > 1000 ? tr("Choose a shorter conversation name.") : '';
+    input.setCustomValidity?.(error);
+    if (error) {
+      input.focus();
+      input.reportValidity?.();
+      return;
+    }
+  }
   if (!title || !editor) return;
   const { kind, id } = editor;
   const content = document.getElementById('editor-content')?.value.trim();
@@ -605,6 +954,11 @@ function confirmSummaryReturn() {
   send('conversation.summary.attach', { sessionID, summaryOperationID, operationID, parentID, targetRevision });
 }
 function closeDialog() {
+  if (recoveryBusy()) return;
+  clearModelSync();
+  quick=null;
+  projectDialogClosed();
+  clearRevision();
   hatchChoice = null; summaryPreview = null;
   pendingDeleteSessionID = null;
   confirmProviderID = null;
@@ -614,6 +968,12 @@ function closeDialog() {
   render(); restoreFocus();
 }
 function menu() {
+  if (modelSyncDialog) return modelSyncMarkup();
+  if (quick) return quickMarkup();
+  if (projectDialog?.kind==='sources') return sourceDialog();
+  if (projectDialog) return projectModalMarkup();
+  if (revisionDialog?.mode==='rewind') return rewindMarkup();
+  if (revisionDialog) return revisionMarkup();
   if (hatchChoice) {
     const pending = list(state.conversationIntents).find(item => item.id === hatchChoice.operationID);
     const session = state.sessions.find(item => item.id === hatchChoice.parentSessionID);
@@ -632,7 +992,7 @@ function menu() {
   }
   if (pendingDeleteSessionID) {
     const session = state.sessions.find(item => item.id === pendingDeleteSessionID);
-    return dialogMarkup(tr("Delete conversation?"), `<p>“${esc(session?.title || tr("This conversation"))}${tr("” and its side tasks will be permanently deleted. This cannot be undone.")}</p>${session?.followUps?.items.length ? `<p>${tr("Unsent messages will also be deleted.")}</p>` : ''}`, `${uiButton(tr("Cancel"), 'cancelSessionDelete')}${uiButton(tr("Delete"), 'confirmSessionDelete', [], 'primary confirm-delete')}`, true);
+    return dialogMarkup(tr("Delete conversation?"), `<p>“${esc(session ? conversationTitle(session) : tr("This conversation"))}${tr("” and its side tasks will be permanently deleted. This cannot be undone.")}</p>${session?.followUps?.items.length ? `<p>${tr("Unsent messages will also be deleted.")}</p>` : ''}`, `${uiButton(tr("Cancel"), 'cancelSessionDelete')}${uiButton(tr("Delete"), 'confirmSessionDelete', [], 'primary confirm-delete')}`, true);
   }
   if (confirmProviderID) return dialogMarkup(tr("Delete provider?"), `<p>${tr("This removes the provider and its execution routes. You can add it again later.")}</p>`, `${uiButton(tr("Cancel"), 'closeDialog')}${uiButton(tr("Delete provider"), 'deleteProviderConfirmed', [], 'primary confirm-delete')}`, true);
   if (editor?.kind === 'queue') return dialogMarkup(editor.title,
@@ -650,14 +1010,26 @@ function clearVisibleSecrets(group) {
   document.querySelectorAll('[data-secret]').forEach(node => { if (!group || node.dataset.secret === group) node.value = ''; });
 }
 function discardDrafts(prefix) {
-  for (const key of draftNodes.keys()) if (key.startsWith(prefix)) { draftNodes.get(key).value = ''; draftNodes.delete(key); }
+  for (const [key, node] of draftNodes) if (key.startsWith(prefix)) {
+    draftFiles.delete(node);
+    node.value = '';
+    draftNodes.delete(key);
+  }
   // A form may still be mounted until the next render. Do not recapture its
   // discarded controls and let an old value override the next editor's defaults.
   document.querySelectorAll('[data-draft]').forEach(node => {
-    if (node.dataset.draft.startsWith(prefix)) { node.value = ''; node.removeAttribute('data-draft'); }
+    if (node.dataset.draft.startsWith(prefix)) { draftFiles.delete(node); node.value = ''; node.removeAttribute('data-draft'); }
   });
 }
 function resetPrivateSurface() {
+  clearModelSync();
+  quick=null;
+  draftSources.clear();
+  answerDrafts.clear();
+  chosenLabels.clear();
+  resetRevisions();
+  resetBench();
+  projectDialogClosed();
   if (pendingMainSend) pendingMainSend.field.value = '';
   pendingMainSend = null; continueHereSessionID = null;
   pendingSideSend = null; pendingTaskStart = null; lastNavigation = '';
@@ -669,6 +1041,7 @@ function resetPrivateSurface() {
   editor = null; confirmProviderID = null; pendingDeleteSessionID = null; openMenu = null;
   hatchChoice = null; summaryPreview = null;
   providerForm = null; sideTaskDraftOpen = false; sessionSearch = '';
+  expandedConversations.clear(); revealedConversation = null;
   modelSearch = ''; messageTarget = null; hierarchyPopoverOpen = false;
 }
 function noticeMarkup() {
@@ -695,7 +1068,9 @@ function render() {
     top: node.scrollTop, left: node.scrollLeft,
     follow: node.dataset.follow === 'true' && node.scrollHeight - node.scrollTop - node.clientHeight < 40,
   }));
-  root.innerHTML = `<div class="app-shell">${noticeMarkup()}<div class="app ${sidebarOpen ? 'sidebar-open' : ''}">${sidebar()}${view === 'settings' ? settings() : chat()}</div></div>${menu()}`;
+  const frame = transcriptFrame();
+  root.innerHTML = `<div class="app-shell">${noticeMarkup()}<div class="app ${sidebarOpen ? 'sidebar-open' : ''} ${sidebarFolded?'sidebar-folded':''}">${sidebar()}${view === 'settings' ? settings() : chat(frame)}</div></div>${menu()}`;
+  frame.restore();
   document.querySelectorAll('[data-draft]').forEach(placeholder => {
     const existing = draftNodes.get(placeholder.dataset.draft);
     if (!existing) return;
@@ -707,6 +1082,7 @@ function render() {
     }
     placeholder.replaceWith(existing);
   });
+  seedRewind();
   fitPrompt(document.getElementById('prompt'));
   // Reused draft nodes need explicit automatic-version updates.
   document.querySelectorAll('[data-input="model-comparison-version"]').forEach(reconcileModelComparisonVersion);
@@ -718,7 +1094,7 @@ function render() {
     else existing.value = '';
   });
   document.querySelectorAll('[data-detail-key]').forEach(node => { if (details.has(node.dataset.detailKey)) node.open = details.get(node.dataset.detailKey); });
-  if (pendingDeleteSessionID || confirmProviderID || editor || hatchChoice || summaryPreview) document.querySelector('.app-shell')?.setAttribute('inert', '');
+  if (modelSyncDialog || pendingDeleteSessionID || confirmProviderID || editor || hatchChoice || summaryPreview || revisionDialog || projectDialog || quick) document.querySelector('.app-shell')?.setAttribute('inert', '');
   const focus = findFocus(identity);
   if (focus && !focus.disabled) {
     focus.focus({ preventScroll: true });
@@ -726,6 +1102,7 @@ function render() {
   } else if (identity && !pendingDeleteSessionID && !confirmProviderID && !editor && !continueHereSessionID) {
     fallbackFocus()?.focus({ preventScroll: true });
   }
+  frame.restoreReading();
   document.querySelectorAll('[data-scroll-key]').forEach(node => {
     const prior = scrollPositions.get(node.dataset.scrollKey);
     if (prior) { node.scrollTop = prior.follow ? node.scrollHeight : prior.top; node.scrollLeft = prior.left; }
@@ -738,6 +1115,8 @@ function render() {
   }
   fitModelPicker();
   revealMatch();
+  updateTurnJump();
+  syncBench();
   if (continueHereSessionID && continueHereSessionID === active()?.id && view === 'chat') {
     const thread = document.querySelector('.thread');
     if (thread) thread.scrollTop = thread.scrollHeight;
@@ -805,10 +1184,11 @@ function dropHierarchy(event, index) {
 }
 
 const uiHandlers = {
+  showQuick, runQuick, ...sourceHandlers, ...flowHandlers, ...revisionHandlers, ...benchHandlers, ...browserHandlers, ...terminalHandlers, ...projectHandlers, ...recoveryHandlers,
   locateMessage, copyReply, editQueued, showTurn, chooseContinuation, continueHere, continueHatched, previewSummary, confirmSummaryReturn,
-  openView, toggleSidebar, requestMode, showProviderForm, showProviderCredentials, createCodexProvider, authorizeCredentialVault,
+  openView, openModelSync, toggleSidebar, toggleConversationChildren, requestMode, showProviderForm, showProviderCredentials, createCodexProvider, authorizeCredentialVault,
   copyProviderCode, copySetupCommand, compareProviderModels, renameProvider, confirmDeleteProvider,
-  toggleHierarchyPreview, startTask, cancelTaskDraft, createSideTask, sendMain, sendTask,
+  toggleHierarchyPreview, startTask, cancelTaskDraft, createSideTask, sendMain, sendTask, removePastedFile, dismissFileWarning,
   openSessionMenu, sessionMenuAction, duplicateSession, deleteSession, cancelSessionDelete,
   confirmSessionDelete, closeDialog, deleteProviderConfirmed, renameSession,
   addMemory, editMemory, addSkill, editSkill, dismissNotice,
@@ -820,15 +1200,26 @@ document.addEventListener('click', event => {
     document.querySelector('.hierarchy-popover')?.remove();
     document.querySelector('.model-toggle')?.setAttribute('aria-expanded', 'false');
   }
+  const picker = document.querySelector('.versions');
+  if (picker && !picker.contains(event.target)) picker.open = false;
   const sync = document.querySelector('.session-sync');
   if (sync && !sync.contains(event.target)) sync.open = false;
+  if (openMenu && control?.dataset.call !== 'openSessionMenu' &&
+      (!event.target.closest?.('.menu') || control?.dataset.action === 'session.export')) {
+    openMenu = null;
+    document.querySelector('.menu')?.remove();
+    document.querySelectorAll('.ellipsis').forEach(node => node.setAttribute('aria-expanded', 'false'));
+    syncBench();
+  }
   if (control && !control.disabled) {
+    if (control.dataset.call === 'selectFileLine' && event.shiftKey) {
+      selectFileLine(...JSON.parse(control.dataset.args),true);
+      return;
+    }
     if (control.dataset.call === 'copyCode') {
       copyText(control.closest('.code-block').querySelector('code').textContent);
       return;
     }
-    if (openMenu && !control.closest('.menu') && control.dataset.call !== 'openSessionMenu') openMenu = null;
-    if (control.dataset.action === 'session.export') openMenu = null;
     if (control.dataset.action === 'session.new') {
       sessionSearch = '';
       discardDrafts('session-search');
@@ -839,24 +1230,41 @@ document.addEventListener('click', event => {
     else uiHandlers[control.dataset.call]?.(...JSON.parse(control.dataset.args || '[]'));
     return;
   }
-  if (openMenu && !event.target.closest?.('.menu')) {
-    openMenu = null;
-    document.querySelector('.menu')?.remove();
-    document.querySelectorAll('.ellipsis').forEach(node => node.setAttribute('aria-expanded', 'false'));
-  }
 });
 document.addEventListener('submit', event => {
   const kind = event.target.dataset.submit;
   if (!kind) return;
   event.preventDefault();
-  ({ agrippa: () => submitAgrippa(), endpoint: submitEndpoint, 'provider-credentials': submitProviderCredentials, editor: saveEditor })[kind]?.();
+  ({ agrippa: () => submitAgrippa(), 'sync-models': submitModelSync, endpoint: submitEndpoint, 'provider-credentials': submitProviderCredentials, editor: saveEditor })[kind]?.();
 });
 document.addEventListener('change', event => {
   const node = event.target;
+  if (node.dataset.change === 'sync-provider' && modelSyncDialog && !modelSyncDialog.request) {
+    if (node.checked) modelSyncDialog.selected.add(node.value);
+    else modelSyncDialog.selected.delete(node.value);
+    render();
+    return;
+  }
+  if (node.dataset.change === 'model-effort') {
+    const model = node.dataset.model, effort = node.value;
+    // Keep both selectors on the host-confirmed value if a route change is rejected.
+    node.value = node.dataset.current;
+    if (!node.disabled && effort !== node.value && state.preferences.singleModelMode &&
+        model === currentModel() && !routeBusyReason()) send('model.effort', {model, effort});
+    return;
+  }
   if (node.dataset.preference) send('preference.update', { [node.dataset.preference]: node.type === 'checkbox' ? node.checked : node.value });
   if (node.dataset.change === 'reviewer' && node.value) { const model = node.value; node.value = ''; send('approvalReviewer.enable', { model }); }
 });
+document.addEventListener('paste', pasteFiles);
+document.addEventListener('error', event => {
+  const image = event.target;
+  if (image.tagName === 'IMG' && image.closest('.file-preview')) image.remove();
+}, true);
 document.addEventListener('input', event => {
+  if (event.target.id === 'editor-title') event.target.setCustomValidity?.('');
+  answerInput(event.target);
+  projectInput(event.target);
   if (event.target.id === 'prompt') fitPrompt(event.target);
   if (event.target.dataset.input === 'model-comparison-version') event.target.dataset.versionManaged = 'manual';
   if (event.target.id === 'session-search') {
@@ -875,22 +1283,34 @@ document.addEventListener('compositionstart', () => { composing = true; });
 document.addEventListener('compositionend', () => { composing = false; if (renderDeferred) { renderDeferred = false; render(); } });
 document.addEventListener('keydown', event => {
   if (event.isComposing || composing || event.keyCode === 229) return;
+  if (event.target.closest?.('.terminal-island')) return;
+  if (quickKeyboard(event) || benchKeyboard(event)) { event.preventDefault(); return; }
+  if (event.target?.id === 'revision-prompt' && event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+    event.preventDefault(); commitRevision(); return;
+  }
+  if (event.target?.dataset?.question && event.key === 'Enter' && !event.shiftKey) {
+    event.preventDefault();
+    submitQuestion(event.target.dataset.question,event.target.dataset.qid);
+    return;
+  }
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f' && !document.querySelector('.confirm-card')) {
     event.preventDefault();
     const models = document.getElementById('model-search');
-    if (!models && innerWidth <= 620 && !sidebarOpen) toggleSidebar();
+    if (!models && (innerWidth <= 620 ? !sidebarOpen : sidebarFolded)) toggleSidebar();
     const search = models || document.getElementById('session-search');
     search?.focus(); search?.select?.();
     return;
   }
   if (event.key === 'Escape') {
+    const picker = document.querySelector('.versions');
+    if (picker?.open) { picker.open=false; picker.querySelector('summary')?.focus(); return; }
     const sync = document.querySelector('.session-sync');
     if (sync?.open) { sync.open = false; sync.querySelector('summary')?.focus(); return; }
-    if (pendingDeleteSessionID || confirmProviderID || editor || hatchChoice || summaryPreview || openMenu) { event.preventDefault(); closeDialog(); }
+    if (modelSyncDialog || pendingDeleteSessionID || confirmProviderID || editor || hatchChoice || summaryPreview || revisionDialog || projectDialog || quick || openMenu) { event.preventDefault(); closeDialog(); }
     else if (providerForm) { event.preventDefault(); showProviderForm(null); }
     else if (hierarchyPopoverOpen) { event.preventDefault(); toggleHierarchyPreview(); }
     else if (sideTaskDraftOpen) { event.preventDefault(); cancelTaskDraft(); }
-    else if (sidebarOpen) { event.preventDefault(); toggleSidebar(); }
+    else if (innerWidth<=620 && sidebarOpen) { event.preventDefault(); toggleSidebar(); }
     return;
   }
   const dialog = document.querySelector('.confirm-card');
@@ -909,7 +1329,7 @@ document.addEventListener('keydown', event => {
   }
   if (event.key === 'Enter' && event.target.id === 'session-search' && sessionSearch.trim()) {
     event.preventDefault();
-    document.querySelector('.session-list button.session')?.click();
+    (document.querySelector('[data-title-match] button.session') || document.querySelector('.session-list button.session'))?.click();
     return;
   }
   if (event.key === 'Enter' && !event.shiftKey && ['prompt', 'taskprompt', 'side-task-title'].includes(event.target.id)) {
@@ -924,17 +1344,24 @@ document.addEventListener('dragstart', event => {
   if (row.dataset.dragKind === 'catalog') catalogDragStart(event, row.dataset.model);
   else hierarchyDragStart(event, Number(row.dataset.hierarchyIndex));
 });
+document.addEventListener('dragenter', fileDrag);
+document.addEventListener('dragleave', event => {
+  if (!event.relatedTarget?.closest?.('[data-file-drop]')) clearFileDrop();
+});
+window.addEventListener?.('blur', clearFileDrop);
 document.addEventListener('dragover', event => {
+  if (fileDrag(event)) return;
   const row = event.target.closest?.('[data-hierarchy-index], [data-drop-tail]');
   if (!row) return;
   const proxy = { preventDefault: () => event.preventDefault(), dataTransfer: event.dataTransfer, currentTarget: row, clientY: event.clientY };
   if (row.dataset.dropTail) hierarchyTailDragOver(proxy); else hierarchyDragOver(proxy, Number(row.dataset.hierarchyIndex));
 });
 document.addEventListener('drop', event => {
+  if (fileDrag(event)) return;
   const row = event.target.closest?.('[data-hierarchy-index], [data-drop-tail]');
   if (row) dropHierarchy(event, row.dataset.dropTail ? state.modelHierarchy.length : Number(row.dataset.hierarchyIndex));
 });
-document.addEventListener('dragend', () => { clearHierarchyPreview(); hierarchyDrag = null; });
+document.addEventListener('dragend', () => { clearFileDrop(); clearHierarchyPreview(); hierarchyDrag = null; });
 window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', applyAppearance);
 window.matchMedia?.('(prefers-reduced-motion: reduce)').addEventListener?.('change', applyAppearance);
 setInterval(() => document.querySelectorAll('.process-elapsed').forEach(node => { node.textContent = processElapsed(node.dataset.started); }), 1000);

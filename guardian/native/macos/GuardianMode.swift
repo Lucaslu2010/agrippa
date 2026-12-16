@@ -5,6 +5,37 @@ enum GuardianMode: String, Codable {
     case localOnly, connected
 }
 
+enum ModelEffort: String {
+    case none, minimal, low, medium, high, xhigh, max
+
+    /// Keep fallback choices in step with GuardianUI/effort.js when the
+    /// provider omits its catalog. An explicit catalog always takes priority.
+    static func fallback(adapter: String, model: String) -> Set<ModelEffort> {
+        let name = (model.components(separatedBy: "/").last ?? model).lowercased()
+        func matches(_ pattern: String) -> Bool {
+            name.range(of: pattern, options: .regularExpression) != nil
+        }
+        let basic: Set<ModelEffort> = [.low, .medium, .high]
+        if adapter == "anthropic" {
+            if name.contains("haiku") { return [] }
+            if matches(#"^claude-(opus|sonnet)-4[.-]6\b"#) { return basic.union([.max]) }
+            if matches(#"^claude-(?:opus|sonnet)-(?:4[.-][7-9]|[5-9])|^claude-fable"#) {
+                return basic.union([.xhigh, .max])
+            }
+            return basic.union([.xhigh])
+        }
+        if matches(#"^(?:gpt-4(?:o|\b)|gpt-3[.]5|text-embedding-|whisper-|dall-e-)"#) { return [] }
+        if matches(#"^(?:gpt-5\.6|gpt-6-astra|gpt-daybreak-blue-latest)\b"#) { return basic.union([.xhigh, .max]) }
+        if adapter == "openai_codex" || matches(#"^gpt-[56]"#) { return basic.union([.xhigh]) }
+        return basic
+    }
+
+    static func ordered(_ values: [String]) -> [String] {
+        var seen = Set<String>()
+        return values.filter { ModelEffort(rawValue: $0) != nil && seen.insert($0).inserted }
+    }
+}
+
 struct AppPreferences: Codable {
     var appearance = "system"
     var language = "System"
@@ -15,16 +46,18 @@ struct AppPreferences: Codable {
     // Keep the two choices independent. Older stores keep their ranked routes.
     var singleModelMode = false
     var singleModel: String?
+    var modelEfforts: [String: String] = [:]
     var usesChinese: Bool {
         language == "Chinese" || (language == "System" && Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") == true)
     }
     var approvalReviewerHierarchy: [String] = []
     var commandReviewerModel: String?
+    var companionDisabledAccounts: Set<String> = []
     var connectionMode: GuardianMode = .localOnly
 
     private enum CodingKeys: String, CodingKey {
         case appearance, language, density, reducedMotion, notifications, autoMode
-        case approvalReviewerHierarchy, commandReviewerModel, connectionMode, singleModelMode, singleModel
+        case approvalReviewerHierarchy, commandReviewerModel, connectionMode, singleModelMode, singleModel, modelEfforts, companionDisabledAccounts
     }
     init() {}
     init(from decoder: Decoder) throws {
@@ -37,9 +70,11 @@ struct AppPreferences: Codable {
         autoMode = try values.decodeIfPresent(Bool.self, forKey: .autoMode) ?? autoMode
         singleModelMode = try values.decodeIfPresent(Bool.self, forKey: .singleModelMode) ?? false
         singleModel = try values.decodeIfPresent(String.self, forKey: .singleModel)
+        modelEfforts = (try? values.decode([String: String].self, forKey: .modelEfforts)) ?? [:]
         approvalReviewerHierarchy = try values.decodeIfPresent([String].self, forKey: .approvalReviewerHierarchy) ?? []
         commandReviewerModel = try values.decodeIfPresent(String.self, forKey: .commandReviewerModel)
         // Old, unknown, and malformed mode values must not discard the enclosing store.
+        companionDisabledAccounts = try values.decodeIfPresent(Set<String>.self, forKey: .companionDisabledAccounts) ?? []
         let raw = try? values.decode(String.self, forKey: .connectionMode)
         connectionMode = raw.flatMap(GuardianMode.init(rawValue:)) ?? .localOnly
     }

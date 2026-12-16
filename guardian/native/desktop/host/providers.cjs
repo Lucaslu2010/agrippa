@@ -2,7 +2,7 @@
 
 const {randomUUID} = require('node:crypto');
 const {setTimeout:wait} = require('node:timers/promises');
-const {demand, fault} = require('./storage.cjs');
+const {demand,fault,orderedEfforts,supportsEffort,modelEfforts} = require('./storage.cjs');
 
 const CODEX = 'https://chatgpt.com/backend-api/codex';
 const SIGN_IN = 'https://auth.openai.com';
@@ -21,12 +21,19 @@ function endpoint(input) {
   return url.toString().replace(/\/+$/,'');
 }
 function resolveRoute(data,key) {
-  if (!key) return;
+  if (typeof key !== 'string') return;
   const slash = key.indexOf('/');
+  if (slash < 1) return;
   const provider = data.providers.find(p => p.id === key.slice(0,slash) && !p.paused);
   const model = key.slice(slash+1);
   if (!provider?.models.includes(model)) return;
   return {provider,model,key};
+}
+
+function executionEffort(data, route) {
+  if (!data.preferences.singleModelMode || !route) return;
+  const effort = data.preferences.modelEfforts?.[route.key];
+  if (supportsEffort(route.provider,route.model,effort)) return effort;
 }
 function routes(data) {
   const selected = data.preferences.singleModelMode ? [data.preferences.singleModel] : data.modelHierarchy;
@@ -55,13 +62,16 @@ function launchConfig(data, vault) {
     if (credential?.apiKey) secrets[key] = credential.apiKey;
     const result = {...entry, provider:'custom', base_url:base, key_env:key};
     if (p.adapter === 'anthropic') result.api_mode = 'anthropic_messages';
-    if (!credential && loopback(new URL(base))) result.agrippa_local = true;
+    if (!credential) result[loopback(new URL(base)) ? 'agrippa_local' : 'agrippa_no_auth'] = true;
     return result;
   }
+  const primary = execution.length ? route(execution[0],true) : {default:'',provider:'auto'};
+  const effort = executionEffort(data,execution[0]);
+  if (effort !== undefined) primary.agrippa_reasoning_effort = effort;
   const proposal = {
-    toolsets:['hermes-cli'],agrippa_capabilities:data.capabilities,
+    toolsets:['agrippa-cli'],agrippa_capabilities:data.capabilities,
     approvals:{mode:data.preferences.autoMode && approval.length ? 'smart':'manual'},
-    model:execution.length ? route(execution[0],true) : {default:'',provider:'auto'},
+    model:primary,
     fallback_providers:execution.slice(1).map(item => route(item)),
     auxiliary:{title_generation:{enabled:false},approval:{...(approval.length ? route(approval[0]) : {model:'',provider:'auto'}),
       timeout:30, fallback_chain:approval.slice(1).map(item => route(item))}},
@@ -72,6 +82,17 @@ function launchConfig(data, vault) {
 function editRoutes(data, action, payload) {
   const pref = data.preferences;
   const key = payload.model;
+  if (action === 'model.effort') {
+    const route = pref.singleModelMode && key === pref.singleModel && resolveRoute(data,key);
+    demand(route,'model');
+    const {effort} = payload;
+    if (effort === 'default') delete pref.modelEfforts[key];
+    else {
+      demand(supportsEffort(route.provider,route.model,effort),'model');
+      pref.modelEfforts[key] = effort;
+    }
+    return;
+  }
   if (action === 'model.select') {
     demand(typeof payload.single === 'boolean');
     if (payload.single) {
@@ -137,10 +158,19 @@ async function catalog(provider, credential, version, request = responseJSON) {
   const reply = await request(url,{headers});
   const entries = codex ? reply.models : reply.data;
   demand(Array.isArray(entries) && entries.length <= 12000, 'catalog');
-  const names = entries.filter(item => !codex || !['hide','hidden'].includes(String(item.visibility).trim().toLowerCase()))
-    .map(item => codex ? item.slug : item.id);
-  demand(names.every(n => clean(n,512)), 'catalog');
-  return [...new Set(names)];
+  const models = new Set(), reasoningLevels = [];
+  for (const item of entries) {
+    if (codex && ['hide','hidden'].includes(String(item?.visibility).trim().toLowerCase())) continue;
+    const model = codex ? item?.slug : item?.id;
+    demand(clean(model,512),'catalog');
+    if (models.has(model)) continue;
+    models.add(model);
+    const levels = Array.isArray(item.supported_reasoning_levels) ? item.supported_reasoning_levels : item.supported_reasoning_efforts;
+    if (Array.isArray(levels)) {
+      reasoningLevels.push([model,orderedEfforts(levels.map(level => typeof level === 'string' ? level : level?.effort))]);
+    }
+  }
+  return {models:[...models],reasoningLevels:reasoningLevels.length ? Object.fromEntries(reasoningLevels) : undefined};
 }
 
 class Providers {
@@ -200,19 +230,24 @@ class Providers {
       const version = p.adapter === 'openai_codex' ? await this.version() : null;
       const credential = p.hasCredential ? this.vault.get(p.id) : null;
       demand(!p.hasCredential || credential,'vault');
-      const models = await catalog(p, credential, version, this.request);
+      const catalogData = await catalog(p, credential, version, this.request);
       if (!current()) return;
-      demand(models.length > 0,'catalog');
-      const previous = routes(this.data).execution.map(r => r.key);
-      const candidate = {...this.data,providers:this.data.providers.map(v => v === p ? {...p,models} : v)};
-      const changed = JSON.stringify(previous) !== JSON.stringify(routes(candidate).execution.map(r => r.key)) ||
-        JSON.stringify(routes(this.data).approval) !== JSON.stringify(routes(candidate).approval);
+      demand(catalogData.models.length > 0,'catalog');
+      const update = {...catalogData,lastRefresh:new Date().toISOString()};
+      const providers = this.data.providers.map(v => v === p ? {...p,...update} : v);
+      const preferences = {...this.data.preferences,modelEfforts:modelEfforts(this.data.preferences.modelEfforts,providers)};
+      const candidate = {...this.data,providers,preferences};
+      const previous = routes(this.data), next = routes(candidate);
+      const keys = routes => JSON.stringify(routes.map(route => route.key));
+      const changed = keys(previous.execution) !== keys(next.execution) || keys(previous.approval) !== keys(next.approval) ||
+        executionEffort(this.data,previous.execution[0]) !== executionEffort(candidate,next.execution[0]);
       if (changed) this.idle();
-      p.models = models;
-      p.lastRefresh = new Date().toISOString();
-      this.ui.modelRefresh[p.id] = {status:'success',message:'Catalog received.'};
-      this.commit();
-      if (changed) this.restart();
+      Object.assign(pending,{status:'success',message:'Catalog received.'});
+      this.commit(candidate,changed,() => {
+        Object.assign(p,update);
+        if (!p.reasoningLevels) delete p.reasoningLevels;
+        this.data.preferences = preferences;
+      });
     } catch (e) {
       if (current()) {
         this.ui.modelRefresh[p.id] = {status:'error',message:e.code === 'busy'
@@ -230,7 +265,7 @@ class Providers {
       await Promise.all([['baseline',baseline],['candidate',version]].map(async ([side,v]) => {
         result[side] = {status:'pending',version:v};
         try {
-          const models = await catalog(p, this.vault.get(p.id), v, this.request);
+          const {models} = await catalog(p, this.vault.get(p.id), v, this.request);
           result[side] = {status:'success',models,version:v,message:'Catalog received.'};
         } catch { result[side] = {status:'error',version:v,message:'Could not fetch models.'}; }
         this.publish();
@@ -335,6 +370,7 @@ class Providers {
       data.modelHierarchy = data.modelHierarchy.filter(keep);
       const pref = data.preferences;
       pref.approvalReviewerHierarchy = pref.approvalReviewerHierarchy.filter(keep);
+      pref.modelEfforts = Object.fromEntries(Object.entries(pref.modelEfforts).filter(([key]) => keep(key)));
       if (!keep(pref.singleModel)) pref.singleModel = null;
       delete this.ui.modelComparison[p.id];
     } else throw fault('invalid');
@@ -343,4 +379,4 @@ class Providers {
     if (action === 'provider.credentials') await this.refresh(p);
   }
 }
-module.exports = {Providers,editRoutes,launchConfig,routes,resolveRoute,catalog,endpoint};
+module.exports = {Providers,editRoutes,executionEffort,launchConfig,routes,resolveRoute,catalog,endpoint};

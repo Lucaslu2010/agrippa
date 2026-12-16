@@ -8,11 +8,18 @@ const {demand,fault,session} = require('./storage.cjs');
 const {chooseWorkspace,select} = require('./library.cjs');
 const {message} = require('./errors.cjs');
 const {complete,revision,visible} = require('./conversations.cjs');
+const {assignAutomaticTitle} = require('./titles.cjs');
+
+function recoveredTime(item) {
+  if (Number.isSafeInteger(item.timestampMs) && item.timestampMs > 0) return item.timestampMs;
+  const ms = Number.isFinite(item.timestamp) && Math.round(item.timestamp * 1000);
+  if (Number.isSafeInteger(ms) && ms > 0) return ms;
+}
 
 function recoveredTranscript(messages) {
   demand(Array.isArray(messages),'history');
   return messages.filter(item=>['user','assistant'].includes(item?.role) &&
-    typeof item.text === 'string' && item.text.trim()).map(item=>complete(item.role,item.text));
+    typeof item.text === 'string' && item.text.trim()).map(item=>complete(item.role,item.text,recoveredTime(item)));
 }
 
 function fields(item,keys) {
@@ -106,6 +113,7 @@ class WorkspaceSync {
     await app.turns.open(engine,row,row.messages);
     const result = await engine.call('agrippa.conversation.sync',{
       conversation_id:row.id,workspace_id:row.workspaceID || randomUUID(),
+      ...(row.untitled !== true && row.title && Buffer.byteLength(row.title) <= 1000 ? {display_title:row.title} : {}),
     });
     demand(result.logical_session_id === row.id && app.engine === engine,'sync');
     app.turns.bind(row.id,result.session_id);
@@ -132,7 +140,11 @@ class WorkspaceSync {
     app.publish();
     const result = await engine.call('guardian.takeover',{logical_session_id:id,cwd,expected_revision:preview.revision});
     demand(app.engine === engine && result.logical_session_id === id && result.session_id,'recovery');
-    const row = old || session(meta.title || app.t('Recovered conversation','已恢复的对话'),id);
+    const row = old || session(meta.title || app.untitled(),id);
+    if (old?.untitled !== false && typeof result.title === 'string' && result.title.trim()) {
+      row.title = result.title.trim();
+      row.untitled = false;
+    }
     Object.assign(row,{workspacePath:cwd,workspaceID:meta.workspace_id,logicalSessionID:id,archived:false,
       syncAccountID:app.account.account_id,canonicalBinding:{},canonicalParentID:result.parent_conversation_id});
     if (old) select(app.history,id);
@@ -149,8 +161,14 @@ class WorkspaceSync {
         // Never discard a local transcript to reconstruct a different projection.
         throw fault('history');
       }
-      row.messages.push(...restored.slice(previous.length));
-      revision(row);
+      previous.forEach((item,i)=>{
+        if (item.timestampMs == null && restored[i].timestampMs != null) item.timestampMs = restored[i].timestampMs;
+      });
+      if (restored.length > previous.length) {
+        row.messages.push(...restored.slice(previous.length));
+        revision(row);
+      }
+      assignAutomaticTitle(row);
       app.commit();
     } catch {
       app.report('guardian.takeover',fault('history'));

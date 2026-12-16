@@ -1,13 +1,6 @@
-//! Terminal reader for the same opt-in text protocol used on iOS and the web.
 use crate::client::{Api, DEFAULT_SERVER};
-use aes_gcm::{
-    Aes256Gcm, KeyInit, Nonce,
-    aead::{Aead, Payload},
-};
-use agrippa_protocol::Credentials;
+use agrippa_protocol::{Credentials, companion::DesktopKey};
 use anyhow::{Result, anyhow, bail, ensure};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use rand::{RngCore, rngs::OsRng};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -16,6 +9,8 @@ use std::{
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
+
+mod clock;
 
 #[derive(Deserialize)]
 struct Thread {
@@ -31,6 +26,8 @@ struct Line {
     role: String,
     text: String,
     state: String,
+    #[serde(rename = "timestampMs")]
+    timestamp_ms: Option<i64>,
 }
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -43,71 +40,9 @@ struct Reply {
     before: Option<String>,
 }
 
-struct Pair {
-    device: String,
-    aes: Aes256Gcm,
-}
-impl Pair {
-    fn new(device: String, code: &str) -> Result<Self> {
-        let compact = Zeroizing::new(
-            code.chars()
-                .filter(|c| !c.is_whitespace() && *c != '-')
-                .collect::<String>(),
-        );
-        ensure!(
-            compact.len() == 64 && compact.bytes().all(|c| c.is_ascii_hexdigit()),
-            "Enter the 64-digit hexadecimal pairing code. If your computer shows a shorter code, update the desktop app and restart sharing. / 请输入 64 位十六进制配对码。如果电脑显示旧的短码，请更新桌面端并重新开启共享。"
-        );
-        let mut key = Zeroizing::new([0u8; 32]);
-        for (i, byte) in key.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&compact[2 * i..2 * i + 2], 16)?;
-        }
-        Ok(Self {
-            device,
-            aes: Aes256Gcm::new((&*key).into()),
-        })
-    }
-    fn aad(&self, id: &str, direction: &str) -> String {
-        format!("agrippa-companion-v2\n{direction}\n{}\n{id}", self.device)
-    }
-    fn seal(&self, id: &str, data: &[u8], direction: &str) -> Result<String> {
-        ensure!(
-            data.len() <= 46000,
-            "Shorten the message / 消息过长，请分段发送"
-        );
-        let mut nonce = [0; 12];
-        OsRng.fill_bytes(&mut nonce);
-        let binding = self.aad(id, direction);
-        let payload = Payload {
-            msg: data,
-            aad: binding.as_bytes(),
-        };
-        let encrypted = self
-            .aes
-            .encrypt(Nonce::from_slice(&nonce), payload)
-            .map_err(|_| anyhow!("Encryption failed"))?;
-        Ok(B64.encode([nonce.as_slice(), &encrypted].concat()))
-    }
-    fn open(&self, id: &str, payload: &str) -> Result<Reply> {
-        ensure!(payload.len() <= 61440, "Invalid reply");
-        let sealed = B64.decode(payload).map_err(|_| anyhow!("Invalid reply"))?;
-        ensure!(sealed.len() >= 28, "Incomplete reply");
-        let data = self
-            .aes
-            .decrypt(
-                Nonce::from_slice(&sealed[..12]),
-                Payload {
-                    msg: &sealed[12..],
-                    aad: self.aad(id, "reply").as_bytes(),
-                },
-            )
-            .map_err(|_| anyhow!("Check your pairing code / 请检查配对码"))?;
-        serde_json::from_slice(&data).map_err(|_| anyhow!("Invalid reply"))
-    }
-}
-
 struct Reader<'a> {
-    pair: Pair,
+    device: &'a str,
+    desktop: DesktopKey,
     api: &'a Api,
     token: &'a str,
     zh: bool,
@@ -148,19 +83,20 @@ impl Reader<'_> {
     async fn call(&self, mut message: Value) -> Result<Reply> {
         let id = Uuid::new_v4().to_string();
         message["issued"] = json!(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64);
-        let payload = self
-            .pair
-            .seal(&id, &serde_json::to_vec(&message)?, "request")?;
+        let (payload, reply_key) =
+            self.desktop
+                .seal(self.device, &id, &serde_json::to_vec(&message)?)?;
         let result = self
             .api
-            .paired_text(
+            .companion_text(
                 self.token,
                 json!({
-                    "device_id":self.pair.device,"request_id":id,"payload":payload
+                    "device_id":self.device,"request_id":id,"payload":payload
                 }),
             )
             .await?;
-        let reply = self.pair.open(&id, &result)?;
+        let reply: Reply = serde_json::from_slice(&reply_key.open(&result)?)
+            .map_err(|_| anyhow!("Invalid reply"))?;
         if let Some(error) = &reply.error {
             let text = match error.as_str() {
                 "clock" => localized(
@@ -306,7 +242,12 @@ impl Reader<'_> {
                         "assistant" => "Agrippa",
                         _ => continue,
                     };
-                    println!("\n{name}\n{}", safe(&line.text));
+                    let time = line
+                        .timestamp_ms
+                        .and_then(clock::local_time)
+                        .map(|time| format!(" · {}", safe(&time)))
+                        .unwrap_or_default();
+                    println!("\n{name}{time}\n{}", safe(&line.text));
                     if line.state == "interrupted" {
                         println!("{}", localized(self.zh, "[已中断]", "[interrupted]"));
                     }
@@ -418,6 +359,7 @@ fn join_older(history: &mut Vec<Line>, mut older: Vec<Line>) {
         && tail.role == head.role
     {
         tail.text.push_str(&head.text);
+        tail.timestamp_ms = tail.timestamp_ms.or(head.timestamp_ms);
         history.remove(0);
     }
     older.append(history);
@@ -425,61 +367,58 @@ fn join_older(history: &mut Vec<Line>, mut older: Vec<Line>) {
 }
 
 async fn connect(api: &Api, token: &str, zh: bool) -> Result<()> {
+    let mut auto_open = true;
     loop {
         let devices = api
             .devices(token)
             .await?
             .into_iter()
             .filter(|d| d.online && d.chat_available)
+            .filter_map(|d| {
+                let desktop = DesktopKey::parse(d.chat_public_key.as_deref()?).ok()?;
+                Some((d, desktop))
+            })
             .collect::<Vec<_>>();
-        println!(
-            "\n{}",
-            localized(
+        let selected = if auto_open && devices.len() == 1 {
+            0
+        } else {
+            if devices.is_empty() {
+                println!(
+                    "{}",
+                    localized(
+                        zh,
+                        "暂无可用电脑。请在电脑上登录同一账号，并在「设置 → 连接」中检查共享。",
+                        "No desktops available. Sign in on your computer with the same account and check sharing in Settings → Connection.",
+                    )
+                );
+            }
+            for (index, (d, _)) in devices.iter().enumerate() {
+                println!("  {}  {}", index + 1, safe(&d.name).replace('\n', " "));
+            }
+            let choice = input(localized(
                 zh,
-                "在电脑上打开 Agrippa → 设置 → 连接 → 配对设备，开启共享。",
-                "On your computer, open Agrippa → Settings → Connection → Pair a device and enable sharing."
-            )
-        );
-        for (index, d) in devices.iter().enumerate() {
-            println!("  {}  {}", index + 1, safe(&d.name).replace('\n', " "));
-        }
-        if devices.is_empty() {
-            println!(
-                "{}",
-                localized(zh, "暂无可用设备", "No devices sharing yet")
-            );
-        }
-        let selected = input(localized(
-            zh,
-            "设备编号 · 回车刷新 · q 退出 > ",
-            "Device number · Enter refresh · q quit > ",
-        ))?;
-        if selected == "q" {
-            return Ok(());
-        }
-        let Some(device) = selected
-            .parse::<usize>()
-            .ok()
-            .and_then(|v| v.checked_sub(1))
-            .and_then(|i| devices.get(i))
-        else {
-            continue;
-        };
-        let code = Zeroizing::new(hidden_input(localized(
-            zh,
-            "配对码（隐藏输入）> ",
-            "Pairing code (hidden) > ",
-        ))?);
-        let pair = match Pair::new(device.id.clone(), &code) {
-            Ok(pair) => pair,
-            Err(error) => {
-                println!("{error}");
+                "设备编号 · 回车刷新 · q 退出 > ",
+                "Device number · Enter refresh · q quit > ",
+            ))?;
+            if choice == "q" {
+                return Ok(());
+            }
+            if choice.is_empty() {
+                auto_open = true;
                 continue;
             }
+            let Some(index) = choice.parse::<usize>().ok().and_then(|v| v.checked_sub(1)) else {
+                continue;
+            };
+            index
         };
-        drop(code);
+        let Some((device, desktop)) = devices.into_iter().nth(selected) else {
+            continue;
+        };
+        println!("\n{}", safe(&device.name).replace('\n', " "));
         let reader = Reader {
-            pair,
+            device: &device.id,
+            desktop,
             api,
             token,
             zh,
@@ -487,13 +426,14 @@ async fn connect(api: &Api, token: &str, zh: bool) -> Result<()> {
         match reader.choose().await {
             Ok(()) => return Ok(()),
             Err(error) => {
+                auto_open = false;
                 println!("{error}");
                 println!(
                     "{}",
                     localized(
                         zh,
-                        "请检查电脑的连接和配对码。",
-                        "Check the connection and pairing code on your computer."
+                        "请检查电脑是否在线并允许共享。",
+                        "Check that your computer is online and sharing.",
                     )
                 );
             }
@@ -519,7 +459,7 @@ pub async fn run() -> Result<()> {
             }
             "-h" | "--help" => {
                 println!(
-                    "Agrippa chat [--zh | --en] [--server HTTPS_ORIGIN]\nRead and chat with an online desktop. Sign up on the web. Password and pairing code are prompted privately."
+                    "Agrippa chat [--zh | --en] [--server HTTPS_ORIGIN]\nRead and chat with an online desktop. Sign in with the same account as your desktop. Your password is prompted privately."
                 );
                 return Ok(());
             }
@@ -579,53 +519,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_accept_replies_to_the_current_device_and_request() -> Result<()> {
-        let code =
-            "0001-0203-0405-0607-0809-0a0b-0C0d-0E0f-1011-1213-1415-1617-1819-1a1b-1c1d-1e1f";
-        let peer = Pair::new("host".into(), code)?;
-        let reader = Pair::new("host".into(), &code.replace('-', " ").to_ascii_uppercase())?;
-        let vector_id = "a26cbf89-fc7d-44d6-9632-0aabd0849928";
-        let aes256_v2_aad =
-            "ECEyQ1RldoeYqbrLPS0T1KiDMkUs7_4agyFlVL8HIslpBnW2QT9Q-tb0uof-FlJ-MDnhO1V_";
-        let aes256_v1_aad =
-            "ECEyQ1RldoeYqbrLPS0T1KiDMkUs7_4agyFlVL8HIslpBnW2QT8D5ygEnIZ6fR8SMXjncImO";
-        assert!(reader.open(vector_id, aes256_v2_aad)?.more);
-        assert!(reader.open(vector_id, aes256_v1_aad).is_err());
-
-        let id = Uuid::new_v4().to_string();
-        let data = br#"{"threads":[],"more":true}"#;
-        let request = peer.seal(&id, data, "request")?;
-        let response = peer.seal(&id, data, "reply")?;
-        assert!(reader.open(&id, &response)?.more);
-        assert!(reader.open(&id, &request).is_err());
-        assert!(reader.open("other", &response).is_err());
-        assert!(
-            Pair::new("other".into(), code)?
-                .open(&id, &response)
-                .is_err()
-        );
-        for invalid in ["abc", &"a".repeat(32), &"g".repeat(64), &"f".repeat(65)] {
-            assert!(Pair::new("host".into(), invalid).is_err());
-        }
-        assert!(reader.open(&id, "short").is_err());
-        Ok(())
-    }
-
-    #[test]
     fn handles_message_fragments_and_displays_plain_text() {
         let line = |id: &str, text: &str| Line {
             id: id.into(),
             role: "assistant".into(),
             text: text.into(),
             state: "complete".into(),
+            timestamp_ms: None,
         };
         let mut messages = vec![line("one", "个片段"), line("two", "done")];
+        messages[0].timestamp_ms = Some(1_800_000_000_000);
         join_older(
             &mut messages,
             vec![line("zero", "first"), line("one", "第一")],
         );
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[1].text, "第一个片段");
+        assert_eq!(messages[1].timestamp_ms, Some(1_800_000_000_000));
+        assert_eq!(messages[2].timestamp_ms, None);
         assert_eq!(safe("one\u{001B}two\u{202E}\nline"), "onetwo\nline");
     }
 }

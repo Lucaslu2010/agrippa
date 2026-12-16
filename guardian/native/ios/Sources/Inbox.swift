@@ -58,10 +58,10 @@ struct Inbox: View {
                 Spacer(minLength: 4)
                 Button(words("断开", "Disconnect")) { disconnecting = true }
                     .frame(minHeight: 44).accessibilityIdentifier("disconnect")
-                    .confirmationDialog(words("断开后需要重新配对，未发送的草稿会被清除。",
-                                              "Disconnecting clears drafts. You will need to pair again."),
+                    .confirmationDialog(words("断开后会清除未发送的草稿，返回电脑列表。",
+                                              "Disconnecting clears unsent drafts and returns to your computers."),
                                         isPresented: $disconnecting, titleVisibility: .visible) {
-                        Button(words("断开连接", "Disconnect"), role: .destructive) { model.disconnect() }
+                        Button(words("断开连接", "Disconnect"), role: .destructive) { model.disconnect(); Task { await model.findDevices() } }
                         Button(words("取消", "Cancel"), role: .cancel) {}
                     }
             }.font(.subheadline).padding(.horizontal, 18)
@@ -245,6 +245,13 @@ private struct MessageRow: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 10) {
                 Text(user ? words("你", "You") : "Agrippa").font(.subheadline.weight(.semibold))
+                if let ms = line.timestampMs, ms > 0, ms <= 8_640_000_000_000_000 {
+                    let instant = Date(timeIntervalSince1970: Double(ms) / 1000)
+                    Text(instant, style: .time)
+                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                        .accessibilityLabel(instant.formatted(date: .abbreviated, time: .standard))
+                        .accessibilityIdentifier("message-time-" + line.id)
+                }
                 if !line.text.isEmpty {
                     Button {
                         UIPasteboard.general.setItems([["public.utf8-plain-text": line.text]], options: [.localOnly: true])

@@ -44,10 +44,6 @@ def exercise(binary, data, zh):
         enter(data['username'])
         wait('账户密码（隐藏输入）> ' if zh else 'password (hidden) > ')
         enter(data['password'])
-        wait('设备编号 · 回车刷新 · q 退出 > ' if zh else 'q quit > ')
-        enter('1')
-        wait('配对码（隐藏输入）> ' if zh else 'code (hidden) > ')
-        enter(data['code'])
         wait('周五的产品演示')
         wait(menu)
         enter('1')
@@ -93,9 +89,11 @@ def exercise(binary, data, zh):
         assert pid is None
         screen = visible_text(transcript)
         assert data['password'].encode() not in screen
-        assert data['code'].encode() not in screen
         assert b'NOT_FOR_COMPANION' not in screen
-        print('PASS terminal prompts, pairing, read, older, refresh, continue, reply, list and exit',
+        output = screen.decode('utf-8', errors='replace').replace('\r', '')
+        for author in ('你' if zh else 'You', 'Agrippa'):
+            assert re.search(rf'\n{author}\s*· [^\n]*\d[^\n]*\n', output), f'Missing local time for {author}'
+        print('PASS terminal sign-in, automatic desktop selection, read, older, refresh, continue, reply, list and exit',
               'zh' if zh else 'en')
     finally:
         if fd is not None:

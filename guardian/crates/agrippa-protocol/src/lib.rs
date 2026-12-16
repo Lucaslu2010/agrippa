@@ -14,11 +14,13 @@ use serde_json::Value;
 use sha2::Sha256;
 use x25519_dalek::{PublicKey, StaticSecret};
 
+pub mod companion;
 pub mod sync;
 pub use sync::{SyncRequest, sync_signing_bytes};
 
 pub const MAX_PAYLOAD_BYTES: usize = 16 * 1024;
 pub const MAX_WIRE_BYTES: usize = 64 * 1024;
+pub const DESKTOP_PROTOCOL: u16 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -60,9 +62,10 @@ pub struct Device {
     pub platform: String,
     pub public_key: String,
     pub online: bool,
-    /// Ephemeral, advertised only while this connection accepts paired text requests.
     #[serde(default)]
     pub chat_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_public_key: Option<String>,
     pub last_seen_ms: u64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,7 +105,7 @@ pub enum ClientFrame {
         envelope: Envelope,
     },
     CompanionMode {
-        enabled: bool,
+        public_key: Option<String>,
     },
     CompanionReply {
         request_id: String,
@@ -133,6 +136,8 @@ pub enum ServerFrame {
         account: Account,
         device_id: String,
         stun_urls: Vec<String>,
+        #[serde(default)]
+        desktop_protocol: u16,
     },
     Presence {
         devices: Vec<Device>,

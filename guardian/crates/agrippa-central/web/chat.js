@@ -7,11 +7,11 @@ class AgrippaChat {
     this.drafts = new Map();
     this.unsure = new Map();
     this.epoch = 0;
-    this.onReconnect = () => this.refresh();
+    this.onReconnect = () => this.connected ? this.refresh() : this.node('find')?.click();
   }
   get deviceID() { return this.client?.device.id; }
   get key() { return this.current?.id || ''; }
-  get connected() { return this.client && !this.abort.signal.aborted; }
+  get connected() { return this.client && !this.abort.signal.aborted && this.node('chat-layout'); }
   node(id) { return this.page.querySelector('#' + id); }
   leave() {
     this.epoch++;
@@ -22,24 +22,22 @@ class AgrippaChat {
   }
   destroy() {
     this.leave();
+    this.clearDesktop();
+  }
+  clearDesktop() {
     this.client = this.current = this.before = null;
     this.threads = [];
     this.lines = [];
     this.drafts.clear();
     this.unsure.clear();
   }
-  mount(preferred) {
-    if (preferred && this.deviceID !== preferred) this.destroy();
-    this.abort = new AbortController();
+  mount(preferred, autoOpen = preferred ? true : this.autoOpen ?? true) {
     window.addEventListener('online', this.onReconnect);
-    if (this.client) this.workspace();
-    else this.pair(preferred);
+    this.chooseDesktop(preferred ?? this.deviceID, autoOpen);
   }
   failure(error) {
     const {t} = this;
     return ({
-      pairing_code_format: t('请输入 64 位十六进制配对码。如果电脑显示旧的短码，请更新桌面端并重新开启共享。','Enter the 64-digit hexadecimal pairing code. If your computer shows a shorter code, update the desktop app and restart sharing.'),
-      pairing_required: t('配对码无效或已过期。请在电脑上重新查看配对码。','Invalid or expired code. Check the code on your computer.'),
       clock: t('设备时间不同步，请检查日期和时间。','Check the date and time on both devices.'),
       offline: t('电脑没有响应，请确认它仍在线。','Your computer did not respond. Check that it is online.'),
       busy: t('对话正在处理其他请求，请稍后重试。','This conversation is busy. Try again shortly.'),
@@ -49,72 +47,77 @@ class AgrippaChat {
       invalid_text: t('单条消息不能超过 16 KB。','Each message must be 16 KB or less.'),
       model: t('请先在电脑上配置可用的模型。','Set up a model on your computer first.'),
       storage: t('电脑无法保存这条消息，请检查本机存储。','Your computer could not save this message. Check its storage.'),
-      browser: t('请使用新版浏览器和 HTTPS 进行配对。','Open this page over HTTPS in a current browser to pair.')
+      browser: t('请使用新版浏览器通过 HTTPS 打开对话。','Open chat over HTTPS in a current browser.')
     })[error.message] || this.errorMessage(error);
   }
-  async pair(preferred) {
+  async chooseDesktop(preferred, autoOpen = true) {
     const {t,esc} = this;
     const epoch = ++this.epoch;
-    this.page.innerHTML = `<section class="auth content pair">
-      <h1>${t('连接你的电脑','Connect to your computer')}</h1>
-      <p>${t('在电脑上打开 Agrippa，进入「设置 → 连接 → 配对设备」，开启共享并复制配对码。','On your computer, open Agrippa → Settings → Connection → Pair a device. Enable sharing and copy the code.')}</p>
-      <div id="pair-form" aria-live="polite">${t('正在查找可配对的设备…','Looking for available devices…')}</div>
-      <div class="row"><button id="find" class="link">${t('重新查找','Refresh devices')}</button><a href="#devices">${t('管理设备','Manage devices')}</a></div></section>`;
-    this.node('find').onclick = () => this.pair(preferred);
-    const box = this.node('pair-form');
+    this.abort?.abort();
+    this.abort = new AbortController();
+    this.autoOpen = autoOpen;
+    this.page.innerHTML = `<section class="auth content computers">
+      <h1>${t('选择电脑','Choose a computer')}</h1>
+      <p>${t('打开在线电脑上的对话。此浏览器与电脑之间的对话内容会加密传输。','Open chats on an online computer. Messages are encrypted between this browser and your computer.')}</p>
+      <div id="computers" aria-live="polite">${t('正在查找电脑…','Looking for computers…')}</div>
+      <div class="connection-progress"><p id="connection-status" role="status"></p>
+        <button hidden id="cancel-connect" class="link">${t('取消','Cancel')}</button></div>
+      <div class="row"><button id="find" class="link">${t('刷新列表','Refresh devices')}</button><a href="#devices">${t('管理设备','Manage devices')}</a></div></section>`;
+    this.node('find').onclick = () => this.chooseDesktop(preferred, autoOpen);
+    const box = this.node('computers');
+    const status = this.node('connection-status');
     try {
       const {devices} = await this.api('/v1/devices','GET',undefined,this.abort.signal);
       if (epoch !== this.epoch) return;
-      const available = devices.filter(d => d.chat_available && d.online);
+      const available = devices.filter(AgrippaCompanion.available);
+      if (this.client && !available.some(d => d.id === this.deviceID && d.chat_public_key === this.client.device.chat_public_key)) this.clearDesktop();
       if (!available.length) {
-        box.innerHTML = `<div class="onboard"><h2>${t('还没有可配对的电脑','No computer is sharing yet')}</h2>
-          <p>${devices.length ? t('请保持电脑在线，开启共享后点击「重新查找」。','Keep your computer online. Enable sharing, then refresh devices.')
-          : t('先在电脑上登录同一账户，再开启共享。','Sign in to the same account on your computer first.')}</p>
-          ${!devices.length ? `<a href="#download">${t('下载桌面端','Download the desktop app')} →</a>` : ''}</div>`;
+        box.innerHTML = `<div class="onboard"><h2>${t('暂无可用电脑','No computers available')}</h2>
+          <p>${devices.length ? t('请保持电脑在线。如果你已关闭对话共享，可在桌面端「设置 → 连接」中重新打开。','Keep your computer online. If you turned off chat sharing, turn it on in Settings → Connection on that computer.')
+          : t('在电脑上打开 Agrippa，在「设置 → 连接」中选择联网模式，用此账户登录。','Open Agrippa on your computer, choose Connected in Settings → Connection and sign in with this account.')}</p>
+          ${!devices.length ? `<a href="#download">${t('下载桌面应用','Download the desktop app')} →</a>` : ''}</div>`;
         return;
       }
-      box.innerHTML = `<form id="pair-device">
-        <label for="host">${t('在线设备','Online device')}</label>
-        <select id="host">${available.map((d,i) => `<option value="${i}" ${preferred === d.id ? 'selected' : ''}>${esc(d.name)}</option>`).join('')}</select>
-        <label for="code">${t('配对码','Pairing code')}</label>
-        <input id="code" type="password" autocomplete="off" spellcheck="false" placeholder="${t('从电脑粘贴配对码','Paste the code from your computer')}" required>
-        <small>${t('仅当前页面使用。刷新后需要重新配对。','The key stays in this page. Refreshing it will require pairing again.')}</small>
-        <p id="pair-error" role="alert" class="error"></p>
-        <button type="submit" class="button full">${t('连接并查看对话','Connect and view chats')}</button></form>`;
-      const form = this.node('pair-device'), code = this.node('code'), submit = form.querySelector('button');
-      form.onsubmit = async event => {
-        event.preventDefault();
-        if (submit.disabled) return;
-        const device = available[Number(this.node('host').value)];
-        submit.disabled = true;
-        submit.textContent = t('正在连接…','Connecting…');
-        this.node('pair-error').textContent = '';
-        try {
-          const client = await AgrippaCompanion.pair(device,code.value,this.api);
-          if (epoch !== this.epoch) return;
-          const result = await client.call({action:'list'},this.abort.signal);
-          if (epoch !== this.epoch) return;
-          this.client = client;
-          this.threads = result.threads;
-          this.more = result.more;
-          this.workspace();
-        } catch (error) {
-          if (epoch === this.epoch) this.node('pair-error').textContent = this.failure(error);
-        } finally {
-          code.value = '';
-          submit.disabled = false;
-          submit.textContent = t('连接并查看对话','Connect and view chats');
-        }
-      };
+      box.innerHTML = available.map((device,i) => `<button type="button" class="computer" data-computer="${i}">
+        <span><strong>${esc(device.name)}</strong><small>${esc(device.platform)}</small></span>
+        <span aria-hidden="true">→</span></button>`).join('');
+      const buttons = Array.from(box.querySelectorAll('[data-computer]'));
+      buttons.forEach((button,i) => { button.onclick = () => this.chooseDesktop(available[i].id); });
+      const device = preferred ? available.find(d => d.id === preferred) : available.length === 1 ? available[0] : null;
+      if (preferred && !device) status.textContent = t('刚才选择的电脑已不可用。','The computer you selected is no longer available.');
+      if (!device || !autoOpen) return;
+      const button = buttons[available.indexOf(device)], cancel = this.node('cancel-connect');
+      button.disabled = true;
+      cancel.hidden = false;
+      cancel.onclick = () => this.chooseDesktop(undefined,false);
+      status.textContent = t(`正在连接「${device.name}」…`,`Connecting to ${device.name}…`);
+      try {
+        const client = await AgrippaCompanion.connect(device,this.api);
+        if (epoch !== this.epoch) return;
+        const result = await client.call({action:'list'},this.abort.signal);
+        if (epoch !== this.epoch) return;
+        if (this.deviceID !== device.id) this.clearDesktop();
+        this.client = client;
+        this.threads = result.threads;
+        this.more = result.more;
+        this.current = this.threads.find(thread => thread.id === this.key) ?? null;
+        this.workspace();
+      } finally {
+        button.disabled = false;
+        cancel.hidden = true;
+      }
     } catch (error) {
-      if (epoch === this.epoch) box.textContent = this.failure(error);
+      if (epoch !== this.epoch || error.name === 'AbortError') return;
+      if (!box.querySelector('button')) box.replaceChildren();
+      status.className = 'error';
+      status.textContent = this.failure(error);
     }
   }
   workspace() {
     const {t,esc} = this;
     this.page.innerHTML = `<section class="chat-layout" id="chat-layout">
       <aside class="threads">
-        <div class="host"><span class="dot"></span><b>${esc(this.client.device.name)}</b><button class="link" id="disconnect">${t('断开','Disconnect')}</button></div>
+        <div class="host"><span class="dot"></span><b>${esc(this.client.device.name)}</b><button class="link" id="disconnect">${t('切换电脑','Switch computer')}</button></div>
         <button class="button secondary full" id="new-chat">＋ ${t('新对话','New chat')}</button>
         <div class="row"><h2>${t('对话','Conversations')}</h2><button class="link" id="reload">${t('刷新','Refresh')}</button></div>
         <div id="thread-list"></div><p class="error" role="status" id="rail-status"></p>
@@ -128,7 +131,7 @@ class AgrippaChat {
             <button type="submit" id="send" class="button">${t('发送','Send')}</button></form>
         </div>
       </div></section>`;
-    this.node('disconnect').onclick = () => { this.destroy(); this.mount(); };
+    this.node('disconnect').onclick = () => { this.destroy(); this.mount(undefined,false); };
     this.node('back').onclick = () => { this.node('chat-layout').classList.remove('reading'); this.refresh(); };
     this.node('new-chat').onclick = () => this.select(null);
     this.node('reload').onclick = () => this.refresh();
@@ -147,7 +150,6 @@ class AgrippaChat {
       }
     };
     this.node('composer').onsubmit = event => { event.preventDefault(); this.send(); };
-    this.list();
     this.select(this.current ?? null,false);
   }
   list() {
@@ -184,7 +186,8 @@ class AgrippaChat {
     this.list();
     this.display();
     this.composerState();
-    this.refresh();
+    if (show || thread) this.refresh();
+    else this.schedule();
     if (show && !thread) this.node('draft').focus();
   }
 
@@ -225,6 +228,8 @@ class AgrippaChat {
       earlier.onclick = () => this.earlier();
       view.append(earlier);
     }
+    const clock = new Intl.DateTimeFormat(undefined,{hour:'numeric',minute:'2-digit'});
+    const full = new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'medium'});
     for (const line of this.lines) {
       const item = document.createElement('article');
       const user = line.role === 'user';
@@ -233,6 +238,15 @@ class AgrippaChat {
       const author = document.createElement('strong');
       author.textContent = user ? this.t('你', 'You') : 'Agrippa';
       header.append(author);
+      if (Number.isSafeInteger(line.timestampMs) && line.timestampMs > 0 && line.timestampMs <= 8640000000000000) {
+        const instant = new Date(line.timestampMs);
+        const time = document.createElement('time');
+        time.dateTime = instant.toISOString();
+        time.textContent = clock.format(instant);
+        time.title = full.format(instant);
+        time.setAttribute('aria-label',time.title);
+        header.append(time);
+      }
       if (line.text && navigator.clipboard) {
         const copy = document.createElement('button');
         copy.className = 'link copy';
@@ -279,9 +293,10 @@ class AgrippaChat {
     const message = this.failure(error);
     this.node('chat-error').textContent = message;
     this.node('rail-status').textContent = message;
-    if (error.message === 'pairing_required') {
-      this.destroy();
-      this.mount();
+    if (['offline','unavailable','network'].includes(error.message)) {
+      const previous = this.deviceID;
+      this.leave();
+      this.mount(previous,false);
       this.notice(message);
     }
   }

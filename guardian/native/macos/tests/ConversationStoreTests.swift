@@ -33,6 +33,14 @@ import Foundation
     static let legacy = Data(#"{"sessions":[{"id":"parent","title":"Legacy title","pinned":true,"archived":false,"messages":[{"role":"user","text":"same"},{"role":"assistant","text":"same"}]}],"selectedSessionID":"parent","openSessionIDs":["parent"],"sideTasks":[{"id":"task","sessionID":"parent","title":"Existing task","state":"completed","transcript":[{"role":"assistant","text":"Legacy task reply"}]}],"providers":[{"id":"fixture","kind":"local","adapter":"openai_compatible","title":"Synthetic provider","endpoint":"http://invalid.example","paused":false,"models":["model"],"lastRefresh":"fixture"}],"modelHierarchy":["fixture/model"],"preferences":{"appearance":"dark","commandReviewerModel":"fixture/reviewer"},"memories":[{"id":"memory","text":"preserve me","createdAt":"fixture"}],"skills":[{"id":"skill","name":"fixture","content":"preserve instructions","enabled":true,"usageCount":3,"updatedAt":"fixture"}]}"#.utf8)
 
     static func main() throws {
+        try check("Attachment names preserve joined emoji without admitting controls or direction overrides") {
+            let file = AttachmentReference(path: "/tmp/实验报告 👩‍💻.txt", size: 2, sha256: nil)
+            try require(file.valid, "Joined emoji filename was rejected at send time")
+            for bad in ["\n", "\r", "\u{0}", "\u{202e}"] {
+                let invalid = AttachmentReference(path: "/tmp/wrong\(bad)file", size: 0, sha256: nil)
+                try require(!invalid.valid, "Unsafe character in attachment path")
+            }
+        }
         if CommandLine.arguments.count == 3 {
             let mode = CommandLine.arguments[1], file = URL(fileURLWithPath: CommandLine.arguments[2])
             if mode == "--restart-write" {
@@ -52,6 +60,61 @@ import Foundation
                 print(id); return
             }
             throw Failure(message: "Unknown test mode")
+        }
+        try check("load fills only old defaults from safe, admitted user text and retains identities") {
+            var value = fixture()
+            value.sessions[0].title = " 新对话 "
+            value.sessions[0].messages.insert(ChatMessage(role: "system", text: "Internal note"), at: 0)
+            let path = "/private/folder/attachment notes.txt"
+            var fileMessage = ChatMessage(role: "user", text: "- **" + path + "**")
+            fileMessage.attachments = [AttachmentReference(path: path, size: 2, sha256: nil)]
+            var sensitive = ChatMessage(role: "user", text: "/private/.env\n/private/token.pem")
+            sensitive.attachments = sensitive.text.split(separator: "\n").map {
+                AttachmentReference(path: String($0), size: 2, sha256: nil)
+            }
+            let longTitle = String(repeating: "👩🏽‍💻", count: 51)
+            let bareToken = "sk-proj-" + String(repeating: "x", count: 48)
+            let rows: [(String, String, [ChatMessage])] = [
+                ("attachment", "", [fileMessage]),
+                ("protected", "Untitled", [sensitive, ChatMessage(role: "user", text: "Review configuration")]),
+                ("key", "Untitled", [ChatMessage(role: "user", text: "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture-only\n-----END OPENSSH PRIVATE KEY-----")]),
+                ("unicode", "NEW SESSION", [ChatMessage(role: "user", text: longTitle)]),
+                ("skip-path-and-credential", "Untitled", [
+                    ChatMessage(role: "user", text: bareToken),
+                    ChatMessage(role: "user", text: "/private/secret/only-path.txt\n./private.txt\nrepo/relative.txt\n- **Safe topic**")]),
+                ("only-internal", "New conversation", [ChatMessage(role: "assistant", text: "Assistant output")]),
+                ("manual", "Untitled", [ChatMessage(role: "user", text: "Do not use")]),
+                ("custom", "Project title", [ChatMessage(role: "user", text: "Do not use")])
+            ]
+            value.sessions += rows.map { id, title, messages in
+                Session(id: id, title: title, pinned: false, archived: false, messages: messages)
+            }
+            let queueItem = FollowUpQueue.Item(id: UUID().uuidString, text: "Unsent draft")
+            value.sessions[value.sessions.firstIndex { $0.id == "only-internal" }!].followUps = FollowUpQueue(items: [queueItem])
+            let child = try value.hatch(request(value, title: "新建对话"), owner: "local") { _ in }
+            var raw = try JSONSerialization.jsonObject(with: encoded(value)) as! [String: Any]
+            var rowsWithFlags = raw["sessions"] as! [[String: Any]]
+            let manual = rowsWithFlags.firstIndex { $0["id"] as? String == "manual" }!
+            rowsWithFlags[manual]["untitled"] = false
+            raw["sessions"] = rowsWithFlags
+
+            let loaded = try DesktopStore.loading(JSONSerialization.data(withJSONObject: raw))
+            let titles = Dictionary(uniqueKeysWithValues: loaded.value.sessions.map { ($0.id, $0.title) })
+            try require(loaded.requiresWriteback && titles["parent"] == "Synthetic question",
+                        "Old ordinary conversation did not receive its first user prompt title")
+            try require(titles["attachment"] == "attachment notes.txt" &&
+                        titles["protected"] == "Review configuration" && titles["key"] == "Untitled" &&
+                        titles["unicode"] == String(repeating: "👩🏽‍💻", count: 49) + "…" &&
+                        titles["skip-path-and-credential"] == "Safe topic", "Title leaked a path/credential or split a grapheme")
+            try require(titles["only-internal"] == "New conversation" && titles["manual"] == "Untitled" &&
+                        titles["custom"] == "Project title" && titles[child] == "新建对话",
+                        "Load renamed an unsent, manually named or inherited conversation")
+            for (old, new) in zip(value.sessions, loaded.value.sessions) {
+                try require(old.id == new.id && old.messages == new.messages &&
+                            old.transcriptRevision == new.transcriptRevision && old.fork == new.fork &&
+                            old.followUps == new.followUps, "Title migration modified conversation data")
+            }
+            try require(!DesktopStore.loading(encoded(loaded.value)).requiresWriteback, "Title migration repeats after save")
         }
         try check("historical unversioned store migrates without losing other settings") {
             let result = try DesktopStore.loading(legacy), value = result.value
@@ -100,6 +163,65 @@ import Foundation
             let message = ChatMessage(role: "assistant", text: "Fixture")
             value.sideTasks = [SideTask(id: "task", sessionID: "parent", title: "Task", state: "completed", transcript: [message, message])]
             try rejects { _ = try encoded(value) }
+        }
+        try check("assistant timestamps record first visible text and survive completion and reload") {
+            func time(_ row: ChatMessage) throws -> Int64? {
+                let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(row)) as! [String: Any]
+                return object["timestampMs"] as? Int64
+            }
+            var value = fixture()
+            try require(try time(value.sessions[0].messages[0]) == nil, "An old message acquired a timestamp")
+            value.sessions[0].messages.append(ChatMessage(role: "assistant", text: "", completion: .streaming))
+            DesktopTranscript.receive(&value.sessions[0].messages, text: "  ", delta: true)
+            try require(try time(value.sessions[0].messages.last!) == nil, "Empty placeholder acquired a timestamp")
+            let before = Int64(Date().timeIntervalSince1970 * 1000)
+            DesktopTranscript.receive(&value.sessions[0].messages, text: "First visible text", delta: true)
+            let stamp = try time(value.sessions[0].messages.last!)
+            let after = Int64(Date().timeIntervalSince1970 * 1000)
+            try require(stamp.map { before...after ~= $0 } == true, "Visible reply is missing its system clock timestamp")
+            let reloaded = try DesktopStore.loading(encoded(value)).value
+            try require(try time(reloaded.sessions[0].messages.last!) == stamp, "Reload lost the interrupted reply timestamp")
+            Thread.sleep(forTimeInterval: 0.005)
+            DesktopTranscript.receive(&value.sessions[0].messages, text: "More text", delta: true)
+            DesktopTranscript.receive(&value.sessions[0].messages, text: "Final text", delta: false)
+            try require(try time(value.sessions[0].messages.last!) == stamp, "Completion replaced the first visible timestamp")
+        }
+        try check("matched runtime history restores known times and preserves transcript identity") {
+            var value = fixture()
+            value.sessions[0].title = "Untitled"
+            value.sessions[0].messages[1].timestampMs = 1_700_000_111_333
+            let revision = value.sessions[0].transcriptRevision
+            let ids = value.sessions[0].messages.map(\.id)
+            let childID = try value.hatch(request(value), owner: "local") { _ in }
+            let childRevision = value.sessions[1].transcriptRevision
+            let known: [String: Any] = ["role": "user", "text": "Synthetic question", "timestamp": 1_700_000_000.125]
+            let answer: [String: Any] = ["role": "assistant", "text": "A completed reply", "timestamp": 1_700_000_100.5]
+            let missing: [String: Any] = ["role": "user", "text": "Later context must not be inherited"]
+            let different: [String: Any] = ["role": "assistant", "text": "Different answer", "timestamp": 1_700_000_100.5]
+            try require(value.sessions[0].mergeRecoveredHistory([known, different, missing]) == .mismatch,
+                        "History with different text was accepted")
+            try require(value.sessions[0].messages[0].timestampMs == nil, "Mismatched history altered the prefix")
+            try require(value.sessions[0].mergeRecoveredHistory([known, answer, missing]) == .updated,
+                        "Matching history did not fill an unknown timestamp")
+            try require(value.sessions[0].messages.map(\.timestampMs) == [1_700_000_000_125, 1_700_000_111_333, nil],
+                        "History lost a known time, replaced local time, or invented an unknown time")
+            try require(value.sessions[0].messages.map(\.id) == ids && value.sessions[0].transcriptRevision == revision,
+                        "Timestamp metadata changed transcript IDs or revision")
+            try require(value.sessions[0].title == "Synthetic question", "Recovered conversation missed title migration")
+            let newRow: [String: Any] = ["role": "user", "text": "A recovered child message", "timestamp": true]
+            try require(value.sessions[1].mergeRecoveredHistory([known, answer, newRow]) == .updated,
+                        "Matching child history did not recover")
+            let child = value.sessions[1]
+            try require(child.id == childID && child.fork?.inheritedMessages.map(\.id) == Array(ids.prefix(2)),
+                        "Recovery changed inherited message identity")
+            try require(child.displayMessages.map(\.timestampMs) == [1_700_000_000_125, 1_700_000_111_333, nil],
+                        "Recovery changed inherited timestamps or treated a boolean as a timestamp")
+            try require(child.transcriptRevision != childRevision, "Appended content did not advance the revision")
+            try require(value.sessions[1].mergeRecoveredHistory([known, answer, newRow]) == .unchanged,
+                        "Repeated recovery changed the transcript")
+            let reloaded = try DesktopStore.loading(encoded(value)).value
+            try require(reloaded.sessions[1].displayMessages == child.displayMessages,
+                        "Inherited or local times did not survive the archive")
         }
         try check("streaming and final callbacks preserve one message ID and change revision") {
             var s = fixture().sessions[0]

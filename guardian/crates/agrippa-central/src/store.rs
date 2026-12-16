@@ -102,6 +102,7 @@ fn row_device(r: &rusqlite::Row<'_>) -> rusqlite::Result<Device> {
         public_key: r.get(3)?,
         online: false,
         chat_available: false,
+        chat_public_key: None,
         last_seen_ms: r.get(4)?,
     })
 }

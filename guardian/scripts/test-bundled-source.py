@@ -46,7 +46,7 @@ class BundledSourceTests(unittest.TestCase):
     def test_real_copy_retains_execution_resources_and_excludes_only_scoped_trees(self):
         retained = (
             'run_agent.py', 'cli.py', 'batch_runner.py', 'mini_swe_runner.py', 'mcp_serve.py',
-            'hermes_state.py', 'model_tools.py', 'toolsets.py', 'SOUL.md', 'AGENTS.md', 'LICENSE',
+            'agrippa_state.py', 'model_tools.py', 'toolsets.py', 'SOUL.md', 'AGENTS.md', 'LICENSE',
             'guardian_harness/runtime.py', 'guardian_harness/runtime_engine.py',
             'guardian_harness/bootstrap.py', 'guardian_harness/runtime_identity.py',
             'guardian_harness/persona.py', 'agent/system_prompt.py', 'tui_gateway/agent_callbacks.py',
@@ -55,9 +55,9 @@ class BundledSourceTests(unittest.TestCase):
             'tools/delegate_task_tool.py', 'tools/environments/docker.py',
             'tools/docs/usage.md', 'tools/browser_helper.js',
             'tui_gateway/server.py', 'tui_gateway/methods_hatch.py',
-            'hermes_cli/config.py', 'hermes_cli/plugins.py', 'hermes_cli/git_revision.py',
-            'hermes_cli/main.py', 'hermes_cli/web_server.py', 'hermes_cli/web_routers/config.py',
-            'hermes_cli/web_dist/index.html', 'hermes_cli/tui_dist/entry.js',
+            'agrippa_cli/config.py', 'agrippa_cli/plugins.py', 'agrippa_cli/git_revision.py',
+            'agrippa_cli/main.py', 'agrippa_cli/web_server.py', 'agrippa_cli/web_routers/config.py',
+            'agrippa_cli/web_dist/index.html', 'agrippa_cli/tui_dist/entry.js',
             'gateway/session.py', 'gateway/assets/status_phrases.yaml', 'cron/scheduler.py',
             'acp_adapter/entry.py', 'plugins/model-providers/example/provider.py',
             'plugins/web/example/provider.py', 'plugins/memory/example/schema.json',
@@ -70,7 +70,7 @@ class BundledSourceTests(unittest.TestCase):
             'skills/example/.git/config', 'skills/example/node_modules/support/index.js',
             'skills/example/.venv/support.txt',
             'optional-skills/example/SKILL.md', 'optional-mcps/catalog.json',
-            'plugin-catalog/example.json', 'locales/en.json', 'assets/banner.png',
+            'plugin-catalog/example.json', 'locales/en.json', 'assets/mark.png',
             'scripts/lib/node-bootstrap.sh', 'scripts/whatsapp-bridge/index.js',
             'native/fts5_cjk/fts5_cjk.c', 'docker/entrypoint.sh', 'nix/python.nix',
             'pyproject.toml', 'uv.lock', 'setup.py', 'package.json', 'package-lock.json',
@@ -170,8 +170,8 @@ for tree in _TREES:
     put(tree + '/future_executable.py')
 critical = (
     'future_root.py', 'guardian_harness/persona.py', 'agent/system_prompt.py',
-    'hermes_cli/config.py', 'tui_gateway/agent_callbacks.py',
-    'hermes_cli/main.py', 'acp_adapter/entry.py', 'gateway/run.py',
+    'agrippa_cli/config.py', 'tui_gateway/agent_callbacks.py',
+    'agrippa_cli/main.py', 'acp_adapter/entry.py', 'gateway/run.py',
     'skills/example/SKILL.md', 'skills/example/references/website/guide.md',
     'skills/example/assets/apps/icon.svg', 'skills/example/node_modules/support.js',
     'skills/example/.git/config', 'skills/example/.venv/support.txt',
@@ -197,10 +197,10 @@ for relative in critical:
 assert expected == source_digest(bundle)
 '''
         result = subprocess.run(
-            [str(guardian / '.venvs/hermes-harness/bin/python'), '-I', '-B', '-c', script,
-             str(guardian / 'hermes-agent'), str(self.source), str(self.bundle), str(HELPER)],
+            [str(guardian / '.venvs/agrippa-harness/bin/python'), '-I', '-B', '-c', script,
+             str(guardian / 'agrippa-runtime'), str(self.source), str(self.bundle), str(HELPER)],
             cwd=self.root,
-            env={'HOME': str(self.root), 'HERMES_HOME': str(self.root / 'profile'),
+            env={'HOME': str(self.root), 'AGRIPPA_HOME': str(self.root / 'profile'),
                  'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'},
             capture_output=True, text=True, timeout=30,
         )

@@ -155,3 +155,35 @@ test('backend key rotation waits for a successful reseal and preserves the crede
   assert.deepEqual((await open()).get('provider'),{apiKey:'rotation'});
   assert.deepEqual(readFileSync(file),rotated);
 });
+
+test('batch imports preserve existing keys, roll back failed metadata, and remain encrypted after reopening',async t=>{
+  const {file,open,storage}=fixture(t);
+  const vault=await open();
+  const old={apiKey:'synthetic-old'};
+  const id='c6f8f792-b9c2-46dd-8fe2-52a9ee9a5db7';
+  const another='d247e80d-671a-4548-acd6-90825894d820';
+  const tokens={tokens:{access_token:'synthetic-imported',refresh_token:'synthetic-refresh'}};
+  const records=new Map([[id,tokens],[another,{apiKey:'synthetic-new'}]]);
+  await vault.put('account',old);
+  const original=readFileSync(file);
+  let attempts=0;
+  await assert.rejects(vault.addProviders(records,()=>{attempts++;throw new Error('metadata unavailable');}),/metadata unavailable/);
+  assert.equal(attempts,1);
+  assert.deepEqual(readFileSync(file),original);
+  assert.equal(vault.get(id),null);
+  assert.equal((await open()).get(another),null);
+  storage.refuseWrite=true;
+  await assert.rejects(vault.addProviders(records,()=>attempts++),{code:'vault'});
+  assert.equal(attempts,1);
+  assert.deepEqual(readFileSync(file),original);
+  storage.refuseWrite=false;
+  await vault.addProviders(records,()=>attempts++);
+  await assert.rejects(vault.addProviders(records,()=>attempts++),{code:'vault'});
+  await assert.rejects(vault.addProviders(new Map([['account',tokens]]),()=>attempts++),{code:'vault'});
+  assert.equal(attempts,2);
+  const restored=await open();
+  assert.deepEqual(restored.get(id),tokens);
+  assert.deepEqual(restored.get('account'),old);
+  assert.deepEqual(restored.get(another),{apiKey:'synthetic-new'});
+  assert(!readFileSync(file).includes('synthetic-'));
+});

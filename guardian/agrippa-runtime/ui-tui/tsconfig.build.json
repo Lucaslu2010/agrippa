@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@agrippa/ink": ["src/types/agrippa-ink.d.ts"]
+    }
+  }
+}

@@ -15,6 +15,12 @@ struct MobileDevice: Codable, Identifiable, Equatable {
     let name: String
     let online: Bool
     let chat_available: Bool
+    let chat_public_key: String?
+
+    var peer: CompanionPeer? {
+        guard online, chat_available, let chat_public_key else { return nil }
+        return try? CompanionPeer(deviceID: id, publicKey: chat_public_key)
+    }
 }
 struct MobileSession: Codable {
     let account: MobileAccount

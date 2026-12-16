@@ -1,6 +1,6 @@
 'use strict';
 
-const {dialog,clipboard,Notification,shell} = require('electron');
+const {dialog,Notification,shell} = require('electron');
 const {writeFile} = require('node:fs/promises');
 const {join} = require('node:path');
 const {demand} = require('./storage.cjs');
@@ -14,6 +14,22 @@ async function external(address) {
   demand(['https:','http:'].includes(url.protocol) && !url.username && !url.password);
   await shell.openExternal(url.href);
 }
+async function showFile(file,method) {
+  if (method==='reveal') { shell.showItemInFolder(file); return; }
+  const {spawn}=require('node:child_process');
+  const {once}=require('node:events');
+  const choices=process.platform==='win32' ? ['notepad.exe'] :
+    process.platform==='darwin' ? ['/usr/bin/open'] : ['code','gedit','gnome-text-editor','kate','mousepad','xed'];
+  for (const editor of choices) {
+    try {
+      const child=spawn(editor,process.platform==='darwin'?['-t',file]:[file],{stdio:'ignore',detached:true});
+      await once(child,'spawn');
+      child.unref();
+      return;
+    } catch {}
+  }
+  demand(false,'unavailable');
+}
 function dialogs(win,t) {
   const cancel = () => t('Cancel','取消');
   const confirm = async (message,detail,ok) => {
@@ -26,6 +42,7 @@ function dialogs(win,t) {
     if (!result.canceled) return result.filePaths[0];
   }
   return {
+    showFile,
     external,
     workspace:()=>folder(t('Choose a project folder','选择项目文件夹')),
     confirmWorkspace:path=>confirm(t('Sync this project?','同步这个项目？'),
@@ -48,14 +65,6 @@ function dialogs(win,t) {
         notice.on('click',()=>{ if (!win.isDestroyed()) { win.show(); win.focus(); } });
         notice.show();
       }
-    },
-    async pair(code) {
-      const result = await dialog.showMessageBox(win,{type:'info',title:'Agrippa',
-        message:t('Pair web, mobile or terminal chat','配对网页、移动端或终端对话'),
-        detail:code + '\n\n' + t('Only enter this code on a device you trust. It can read conversations and send text until sharing stops.',
-          '只在你信任的设备上输入此码。停止共享前，配对设备可以阅读会话和发送文字。'),
-        buttons:[t('Done','完成'),t('Copy code','复制配对码')],cancelId:0,noLink:true});
-      if (result.response === 1) clipboard.writeText(code);
     },
     async recovery(preview,blockers) {
       const names = preview.file_names;

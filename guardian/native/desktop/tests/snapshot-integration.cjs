@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const {spawn} = require('node:child_process');
 const {once} = require('node:events');
 const {randomBytes} = require('node:crypto');
-const {mkdtempSync,mkdirSync,readFileSync,writeFileSync,existsSync,rmSync} = require('node:fs');
+const {mkdtempSync,mkdirSync,readFileSync,writeFileSync,existsSync,realpathSync,rmSync} = require('node:fs');
 const {createServer} = require('node:net');
 const {tmpdir} = require('node:os');
 const {join,resolve} = require('node:path');
@@ -25,7 +25,7 @@ async function stopClient(client) {
 
 async function run() {
   const model = await localModel();
-  const root = mkdtempSync(join(tmpdir(),'Agrippa snapshot '));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(),'Agrippa snapshot ')));
   const probe = createServer();
   probe.listen(0,'127.0.0.1');
   await once(probe,'listening');
@@ -90,9 +90,12 @@ async function run() {
     writeFileSync(join(source,filename),'阶段一\n');
     const id = a.history.selectedSessionID;
     await a.action('conversation.workspace',{sessionID:id});
+    const started = Date.now();
     await a.action('message.send',{sessionID:id,text:'请记住，文件来自红杉项目。'});
     await until(()=>!a.turns.busy(id),'initial model turn',90000);
+    const completed = Date.now();
     assert.equal(a.history.conversationIntents[0].status,'complete');
+    assert.equal(a.turns.row(id).title,'请记住，文件来自红杉项目。');
     await a.action('guardian.enableSync');
     assert.equal(a.turns.row(id).logicalSessionID,id);
     const revision = async previous=>{
@@ -106,8 +109,13 @@ async function run() {
       throw Error('No committed snapshot appeared on the second desktop');
     };
     const initial = await revision();
+    assert.equal(initial.title,'Account session');
+    const title = '红杉项目小结';
+    await a.action('session.rename',{id,title});
+    assert.equal(a.turns.row(id).title,title);
     writeFileSync(join(source,filename),'阶段二\n');
     const changed = await revision(initial.revision);
+    assert.equal(changed.title,'Account session','Remote lists must not reveal local titles');
     console.log('PASS two immutable revisions and a workspace change');
     await stopClient(a);
     const lease = changed.lease_expires_at_ms;
@@ -132,12 +140,26 @@ async function run() {
     assert.deepEqual(transcript.map(m => [m.role,m.text]),
       [['user','请记住，文件来自红杉项目。'], ['assistant','Agrippa 验收 1 ✅']]);
     assert.equal(transcript.some(m=>m.canonicalAnchor),false);
-    console.log('PASS recovered desktop displays original user and assistant text');
+    assert.equal(b.turns.row(id).title,title);
+    const times = transcript.map(m=>m.timestampMs);
+    assert(times.every(ms=>Number.isSafeInteger(ms) && ms >= started-1000 && ms <= completed+1000),
+      'Restored message times must come from the original turn');
+    console.log('PASS recovered desktop displays original conversation title, message text and historical times');
+    const afterOfflineRename = '本机离线修改的名称';
+    const status = b.ui.agrippa.status;
+    b.ui.agrippa.status = 'offline';
+    await b.action('session.rename',{id,title:afterOfflineRename});
+    b.ui.agrippa.status = status;
+    assert.equal(b.turns.row(id).title,afterOfflineRename);
     await b.action('message.send',{sessionID:id,text:'恢复后继续'});
     await until(()=>!b.turns.busy(id),'first turn after recovery',90000);
     assert.equal(b.history.conversationIntents.at(-1)?.status,'complete');
+    assert.deepEqual(b.turns.row(id).messages.slice(0,2).map(m=>m.timestampMs),times);
     assert.match(JSON.stringify(model.calls.at(-1).messages),/红杉项目/);
     assert.match(JSON.stringify(model.calls.at(-1).messages),/恢复后继续/);
+    assert(!JSON.stringify(model.calls.at(-1).messages).includes(afterOfflineRename));
+    await b.action('guardian.refresh');
+    assert.equal(b.ui.guardian.sessions.find(s=>s.logical_session_id===id).title,afterOfflineRename);
     assert.deepEqual(errors,[]);
     console.log('PASS recovery and model continuation on the second desktop with original context');
   } finally {

@@ -20,11 +20,25 @@ final class AgrippaConnection {
     }
     var onChange: (() -> Void)?
     var onCompanionRequest: ((String, String) -> String)?
+    // Private native callback only. Never add this event or a package to snapshot.
+    var onModelImport: (([String: Any]) -> (status: String, added: Int, skipped: Int))?
 
-    func advertiseChat(_ enabled: Bool, completion: @escaping (Bool) -> Void) {
+    func authorizeModels(to: String, password: String, completion: @escaping ([String: Any]) -> Void) {
+        do {
+            try send(command: "model_sync_authorize", values: ["to": to, "password": password], completion: completion)
+        } catch { completion(failure("model_network")) }
+    }
+
+    func sendModels(to: String, permit: String, package: [String: Any], completion: @escaping ([String: Any]) -> Void) {
+        do {
+            try send(command: "model_sync_send", values: ["to": to, "permit": permit, "package": package], completion: completion)
+        } catch { completion(failure("model_large")) }
+    }
+
+    func advertiseChat(_ publicKey: String?, completion: @escaping (Bool) -> Void) {
         guard snapshot["status"] as? String == "online" else { completion(false); return }
         do {
-            try send(command: "companion_mode", values: ["enabled": enabled]) { result in
+            try send(command: "companion_mode", values: ["public_key": publicKey as Any? ?? NSNull()]) { result in
                 completion(result["ok"] as? Bool == true)
             }
         } catch { completion(false) }
@@ -40,6 +54,7 @@ final class AgrippaConnection {
     private final class DecoderBuffer { var data = Data() }
     private var generation: UInt64 = 0
     private(set) var enabled = false
+    var upgradeRequired: Bool { snapshot["upgrade_required"] as? Bool == true }
     private var pending: [String: String] = [:]
     private var completions: [String: ([String: Any]) -> Void] = [:]
     private let maxPending = 128
@@ -61,7 +76,7 @@ final class AgrippaConnection {
 
     private func failure(_ message: String) -> [String: Any] { ["ok": false, "result": [:], "error": message] }
     private func failPending(syncOnly: Bool = false) {
-        let ids = pending.filter { !syncOnly || $0.value == "sync" }.map(\.key)
+        let ids = pending.filter { !syncOnly || $0.value == "sync" || $0.value.hasPrefix("model_sync_") }.map(\.key)
         let callbacks = ids.compactMap { id -> (([String: Any]) -> Void)? in
             pending.removeValue(forKey: id); return completions.removeValue(forKey: id)
         }
@@ -170,7 +185,7 @@ final class AgrippaConnection {
             throw NSError(domain: "Agrippa", code: 1, userInfo: [NSLocalizedDescriptionKey: "Agrippa device helper is missing. Reinstall Agrippa."])
         }
         let child = Process(), stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
-        child.executableURL = executable; child.arguments = ["bridge"]
+        child.executableURL = executable; child.arguments = onModelImport == nil ? ["bridge"] : ["bridge", "--model-vault"]
         child.standardInput = stdin; child.standardOutput = stdout; child.standardError = stderr
         let buffer = DecoderBuffer() // Each helper has its own decoder, including queued reads.
         stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
@@ -201,15 +216,16 @@ final class AgrippaConnection {
         try launchIfNeeded()
         let id = UUID().uuidString, epoch = generation
         var object = values; object["id"] = id; object["command"] = command
-        var data = try JSONSerialization.data(withJSONObject: object)
-        guard data.count < 64 * 1024 else { throw NSError(domain: "Agrippa", code: 2) }
+        var data = try JSONSerialization.data(withJSONObject: object, options: [.withoutEscapingSlashes])
+        let limit = command == "model_sync_send" ? 1_152 * 1024 : 64 * 1024
+        guard data.count < limit else { throw NSError(domain: "Agrippa", code: 2) }
         data.append(0x0a); pending[id] = command; completions[id] = completion
         do {
             if let injectedSend { try injectedSend(object) }
             else if let input { try input.write(contentsOf: data) }
             else { throw NSError(domain: "Agrippa", code: 4) }
         } catch { pending.removeValue(forKey: id); completions.removeValue(forKey: id); throw error }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + (command == "model_sync_send" ? 105 : 30)) { [weak self] in
             self?.timeout(id: id, generation: epoch)
         }
     }
@@ -222,12 +238,12 @@ final class AgrippaConnection {
         if ["login", "resume", "logout"].contains(command) {
             resetTransport(); snapshot["status"] = "disconnected"
         }
-        callback?(failure("Agrippa request timed out.")); onChange?()
+        callback?(failure(command.hasPrefix("model_sync_") ? "model_timeout" : "Agrippa request timed out.")); onChange?()
     }
 
     private func consume(_ data: Data, buffer: DecoderBuffer, generation epoch: UInt64) {
         buffer.data.append(data)
-        if buffer.data.count > 256 * 1024 {
+        if buffer.data.count > 1_408 * 1024 {
             buffer.data.removeAll()
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.generation == epoch else { return }
@@ -245,6 +261,14 @@ final class AgrippaConnection {
     private func receive(_ event: [String: Any], generation epoch: UInt64) {
         guard enabled, generation == epoch else { return }
         switch event["event"] as? String {
+        case "model_sync_incoming":
+            guard snapshot["status"] as? String == "online", !upgradeRequired,
+                  let receipt = event["receipt"] as? String, UUID(uuidString: receipt) != nil else { return }
+            let result = onModelImport?(event) ?? (status: "vault", added: 0, skipped: 0)
+            guard enabled, generation == epoch else { return }
+            try? send(command: "model_sync_receipt", values: ["receipt": receipt, "status": result.status,
+                      "added": result.added, "skipped": result.skipped]) { _ in }
+            return
         case "companion_request":
             guard snapshot["status"] as? String == "online",
                   let id = event["request_id"] as? String, UUID(uuidString: id) != nil,
@@ -253,7 +277,7 @@ final class AgrippaConnection {
             guard enabled, generation == epoch else { return }
             do {
                 try send(command: "companion_reply", values: ["request_id": id, "payload": reply]) { _ in }
-            } catch { fail("Could not deliver the paired chat response.") }
+            } catch { fail("Could not deliver the chat response.") }
         case "credentials":
             do {
                 if let credentials = event["credentials"] as? [String: Any] {
@@ -278,6 +302,7 @@ final class AgrippaConnection {
             for key in ["server", "account", "device_id", "devices", "status"] {
                 if let value = event[key] { snapshot[key] = value }
             }
+            snapshot["upgrade_required"] = event["upgrade_required"] as? Bool == true
             if let id = (snapshot["account"] as? [String: Any])?["id"] as? String {
                 if let boundaries { snapshot["selected_device_id"] = boundaries.selectedDevice(id) ?? "" }
                 else { snapshot["selected_device_id"] = UserDefaults.standard.string(forKey: "agrippa.selectedDevice.\(id)") ?? "" }
@@ -288,6 +313,12 @@ final class AgrippaConnection {
             let id = event["id"] as? String ?? ""
             guard let command = pending.removeValue(forKey: id) else { return }
             let callback = completions.removeValue(forKey: id)
+            if command.hasPrefix("model_sync_") {
+                // Model responses include short-lived permits. Keep them in the
+                // originating callback and map errors to UI-safe codes there.
+                callback?(event)
+                return
+            }
             if event["ok"] as? Bool == false {
                 if ["login", "resume"].contains(command) { snapshot["status"] = "signed_out" }
                 if command == "ping" { snapshot["last_result"] = ["error": "Connection test failed."] }

@@ -5,14 +5,14 @@ import tarfile
 import sys
 
 root = Path(__file__).resolve().parent.parent
-source = root / 'hermes-agent'
+source = root / 'agrippa-runtime'
 
 
 def inputs():
     yield root / 'native/desktop/launch.py'
     yield from source.glob('*.py')
     yield source / 'pyproject.toml'
-    for name in ('agent', 'guardian_harness', 'hermes_cli', 'tui_gateway', 'tools',
+    for name in ('agent', 'guardian_harness', 'agrippa_cli', 'tui_gateway', 'tools',
                  'plugins', 'providers', 'gateway', 'cron', 'acp_adapter', 'skills'):
         for file in (source / name).rglob('*'):
             if set(file.relative_to(source).parts) & {'.git', '.venv', '__pycache__', 'node_modules'}:
