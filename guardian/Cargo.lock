@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "agrippa-central"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "agrippa-protocol",
  "anyhow",
@@ -61,15 +61,16 @@ dependencies = [
 
 [[package]]
 name = "agrippa-device"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
- "aes-gcm",
  "agrippa-protocol",
  "anyhow",
  "base64",
  "bytes",
+ "core-foundation-sys",
  "futures-util",
  "gap",
+ "libc",
  "rand 0.8.7",
  "reqwest",
  "rpassword",
@@ -79,6 +80,7 @@ dependencies = [
  "tokio-tungstenite 0.24.0",
  "uuid",
  "webrtc",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -91,11 +93,13 @@ dependencies = [
  "base64",
  "ed25519-dalek",
  "hkdf 0.12.4",
+ "p256",
  "rand 0.8.7",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]

@@ -4,9 +4,9 @@ const {mkdirSync,readFileSync,statSync} = require('node:fs');
 const {join} = require('node:path');
 const {version} = require('../native/desktop/package.json');
 const {randomBytes} = require('node:crypto');
-const {chromium} = require('../hermes-agent/node_modules/playwright-core');
+const {chromium} = require('../agrippa-runtime/node_modules/playwright-core');
 const {fixture} = require('./portal-fixture.cjs');
-const output = 'build/agrippa-v3/qa/web';
+const output = process.env.AGRIPPA_TEST_WEB_OUTPUT || 'build/agrippa-v3/qa/web';
 mkdirSync(output,{recursive:true});
 
 (async() => {
@@ -134,7 +134,10 @@ mkdirSync(output,{recursive:true});
     await shot('created',430,932);
     await page.locator('#top a[href="#devices"]').click();
     await page.locator('#devices .onboard').waitFor();
-    const code=await service.pairHost(username,password);
+    await page.locator('#top a[href="#chat"]').click();
+    await page.getByRole('heading',{name:'暂无可用电脑'}).waitFor();
+    await page.locator('#top a[href="#devices"]').click();
+    await service.startHost(username,password);
     await find('refresh').click();
     await page.locator('[data-rename]').first().click();
     await find('new-name').fill('书房电脑');
@@ -143,22 +146,41 @@ mkdirSync(output,{recursive:true});
     await shot('devices-tablet',1024,768);
     await page.locator('[data-remove]').first().click();
     await find('dismiss').click();
-    await page.locator('[data-pair]').first().click();
-    await show('code');
+    await page.locator('[data-open-chat]').first().click();
+    await page.locator('.thread').first().waitFor();
     assert.equal(await find('toast').isVisible(),false,'notices must not cross navigation');
-    await shot('pair-phone',375,812);
-    await find('code').fill('1'.repeat(32));
-    await page.locator('#pair-device [type=submit]').click();
-    await show('pair-error');
-    assert.match(await find('pair-error').textContent(),/64.*更新桌面端/);
-    await find('code').fill('1'.repeat(64));
-    await page.locator('#pair-device [type=submit]').click();
-    await page.getByText(/配对码无效/).waitFor();
-    await find('code').fill(' ' + code.replaceAll('-', ' - ') + ' ');
-    await page.locator('#pair-device [type=submit]').click();
+
+    const signedIn = await browser.newPage({locale:'en-US',viewport:{width:390,height:844}});
+    try {
+      await signedIn.goto(service.origin+'/#chat');
+      await signedIn.locator('#username').fill(username);
+      await signedIn.locator('#password').fill(password);
+      await signedIn.locator('#credentials [type=submit]').click();
+      await signedIn.locator('.thread').first().waitFor();
+      assert.match(await signedIn.locator('.host').innerText(),/书房电脑/);
+      await signedIn.getByRole('button',{name:'Switch computer'}).click();
+      await signedIn.getByRole('button',{name:/书房电脑/}).waitFor();
+      assert.equal(await signedIn.locator('.thread').count(),0);
+      await signedIn.locator('#language').click();
+      await signedIn.getByRole('button',{name:/书房电脑/}).waitFor();
+      await signedIn.locator('#top a[href="#account"]').click();
+      await signedIn.locator('#logout').click();
+      await signedIn.locator('#top a[href="#register"]').click();
+      await signedIn.locator('#username').fill('other_'+randomBytes(5).toString('hex'));
+      const otherPassword = randomBytes(18).toString('hex');
+      await signedIn.locator('#password').fill(otherPassword);
+      await signedIn.locator('#repeat').fill(otherPassword);
+      await signedIn.locator('#credentials [type=submit]').click();
+      await signedIn.locator('#logout').waitFor();
+      await signedIn.locator('#top a[href="#chat"]').click();
+      await signedIn.getByRole('heading',{name:'暂无可用电脑'}).waitFor();
+      assert.equal(await signedIn.getByText('书房电脑').count(),0);
+      assert.equal(await signedIn.locator('.thread').count(),0);
+    } finally { await signedIn.close(); }
     await page.locator('.thread').first().click();
     await page.getByText('周五只有 15 分钟，演示怎么安排？',{exact:true}).waitFor();
     assert.doesNotMatch(await find('transcript').innerText(),/NOT_FOR_COMPANION/);
+    assert.equal(await page.locator('#transcript time').count(),0,'undated history must not acquire a new time');
     await shot('read-phone',390,844);
     await shot('read-tablet',1024,768);
     await find('draft').fill('测试保留草稿');
@@ -176,6 +198,11 @@ mkdirSync(output,{recursive:true});
     await find('send').click();
     await page.getByText('Agrippa received · 请补两句开场白。',{exact:true}).waitFor();
     assert.equal(await page.locator('.thread').count(),3);
+    const stamps = await page.locator('#transcript .bubble header time').evaluateAll(nodes => nodes.map(node => ({
+      role:node.closest('article').classList.contains('user-line') ? 'user':'assistant',
+      valid:!!node.title && node.textContent === new Intl.DateTimeFormat(undefined,{hour:'numeric',minute:'2-digit'}).format(new Date(node.dateTime))
+    })));
+    assert.deepEqual(stamps,[{role:'user',valid:true},{role:'assistant',valid:true}]);
     await shot('chat-landscape',1180,820);
     await shot('chat-portrait',820,1180);
     await shot('chat-phone-landscape',852,393);
@@ -187,8 +214,45 @@ mkdirSync(output,{recursive:true});
     await page.getByText('Agrippa received · 第二个会话',{exact:true}).waitFor();
     await find('back').click();
     await find('disconnect').click();
-    await show('code');
-    assert.equal(await find('code').inputValue(),'');
+    await page.getByRole('button',{name:/书房电脑/}).waitFor();
+    assert.equal(await page.locator('.thread').count(),0);
+    await shot('computers-phone',375,812);
+    const directory = '**/v1/devices';
+    await page.route(directory,async route => {
+      const response = await route.fetch();
+      const {devices} = await response.json();
+      const desktop = devices.find(d => d.chat_available);
+      await route.fulfill({response,json:{devices:[desktop,
+        {...desktop,id:'other',name:'另一台电脑'},
+        {...desktop,id:'offline',name:'已离线的电脑',online:false},
+        {...desktop,id:'private',name:'已关闭共享的电脑',chat_available:false,chat_public_key:null}]}});
+    });
+    await find('find').click();
+    await page.getByRole('button',{name:/另一台电脑/}).waitFor();
+    assert.equal(await page.locator('[data-computer]').count(),2);
+    await page.getByRole('button',{name:/书房电脑/}).click();
+    await page.locator('.thread').first().waitFor();
+    await page.unroute(directory);
+
+    const desktopState = () => page.evaluate(async () => (await (await fetch('/v1/devices')).json()).devices[0]);
+    const original = await desktopState();
+    await service.setSharing(false);
+    const disabled = await desktopState();
+    assert.equal(disabled.online,true);
+    assert.equal(disabled.chat_available,false);
+    assert.equal(disabled.chat_public_key,undefined);
+    await find('reload').click();
+    await page.getByRole('heading',{name:'暂无可用电脑'}).waitFor();
+    assert.equal(await page.locator('.thread').count(),0);
+    assert.equal(await find('transcript').count(),0);
+    await service.setSharing(true);
+    const resumed = await desktopState();
+    assert.equal(resumed.id,original.id);
+    assert.equal(resumed.chat_available,true);
+    assert.notEqual(resumed.chat_public_key,original.chat_public_key);
+    await find('find').click();
+    await page.getByRole('button',{name:/书房电脑/}).click();
+    await page.locator('.thread').first().waitFor();
     await page.locator('#top a[href="#account"]').click();
     await find('logout-others').click();
     await page.locator('#confirm [type=submit]').click();
@@ -214,7 +278,7 @@ mkdirSync(output,{recursive:true});
     await page.emulateMedia({colorScheme:'dark'});
     await shot('english-dark',1360,880);
     assert.deepEqual(errors,[]);
-    console.log('PASS web signup, cookie, device rename/remove, desktop pairing, read, draft, pagination, chat, password rotation, sign out, download retry, release links, 15 responsive views');
+    console.log('PASS web signup, cookie, device rename/remove, same-account desktop chat, account isolation, device selection, unavailable desktop, reconnect, read, draft, pagination, chat, password rotation, sign out, download retry, release links, responsive views');
   } finally {
     await browser.close();
     service.close();

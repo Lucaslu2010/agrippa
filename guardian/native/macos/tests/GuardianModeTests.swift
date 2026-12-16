@@ -1,6 +1,6 @@
 import Foundation
 
-/// Production AppDelegate, AgrippaConnection and HermesGateway; only OS edges
+/// Production AppDelegate, AgrippaConnection and AgrippaGateway; only OS edges
 /// (Keychain, process/wire launch, persistence) are replaced. No app/window launch.
 @main
 struct GuardianModeTests {
@@ -17,7 +17,7 @@ struct GuardianModeTests {
         DispatchQueue.main.async { finished = true }
         wait("main barrier") { finished }
     }
-    static func barrier(_ gateway: HermesGateway) {
+    static func barrier(_ gateway: AgrippaGateway) {
         // This barrier runs on gateway only; it never waits on main. Keep main
         // paused so already-dispatched callbacks can be fenced deterministically.
         let done = DispatchSemaphore(value: 0)
@@ -43,8 +43,8 @@ struct GuardianModeTests {
                 self.receivers.append(receive); self.terminations.append(terminated)
                 return { self.sent.append($0) }
             }, stop: { self.stops += 1 }, selectedDevice: { _ in nil }, saveSelectedDevice: { _, _ in }))
-        func state(_ account: String?, status: String = "online", receiver: Int? = nil) {
-            var event: [String: Any] = ["event": "state", "status": status, "devices": []]
+        func state(_ account: String?, status: String = "online", receiver: Int? = nil, devices: [[String: Any]] = [], upgrade: Bool = false) {
+            var event: [String: Any] = ["event": "state", "status": status, "devices": devices, "upgrade_required": upgrade]
             if let account { event["account"] = ["id": account]; event["device_id"] = "device-" + account }
             else { event["account"] = NSNull(); event["device_id"] = NSNull() }
             receivers[receiver ?? (receivers.count - 1)](event)
@@ -61,7 +61,7 @@ struct GuardianModeTests {
         var holdStartup = false, holdCreate = false, holdStatus = false
         var starts: [(Result<Void, Error>) -> Void] = []
         var requests: [(String, [String: Any], ([String: Any]) -> Void)] = []
-        lazy var gateway = HermesGateway(startBoundary: { finish in
+        lazy var gateway = AgrippaGateway(startBoundary: { finish in
             DispatchQueue.main.async {
                 self.starts.append(finish)
                 if !self.holdStartup { finish(.success(())) }
@@ -90,14 +90,14 @@ struct GuardianModeTests {
         var saved: [DesktopStore] = []
         var failSave = false
         var app: AppDelegate!
-        init(model: Bool = false, store initial: DesktopStore? = nil) {
+        init(model: Bool = false, store initial: DesktopStore? = nil, vault: CredentialVault = .shared) {
             var store = initial ?? DesktopStore.defaultValue
             store.preferences.notifications = false
             if model {
                 store.providers = [ProviderConfig(id: "fixture", kind: "api", adapter: "openai_compatible", title: "Synthetic provider", endpoint: "https://invalid.example", paused: false, models: ["synthetic"], lastRefresh: "fixture")]
                 store.modelHierarchy = ["fixture/synthetic"]
             }
-            app = AppDelegate(store: store, gateway: runtime.gateway, agrippa: transport.connection, persist: {
+            app = AppDelegate(store: store, gateway: runtime.gateway, agrippa: transport.connection, credentialVault: vault, persist: {
                 if self.failSave { throw URLError(.cannotWriteToFile) }; self.saved.append($0)
             })
             app.seedProviderSecretForTesting("fixture")
@@ -118,7 +118,7 @@ struct GuardianModeTests {
         func login(_ account: String) {
             let prior = transport.sent.count
             action("agrippa.login", ["username": "fixture-user", "password": "fixture-password"])
-            wait("login helper") { self.transport.sent.count > prior }
+            wait("login helper") { self.transport.sent.dropFirst(prior).contains { $0["command"] as? String == "login" } }
             transport.state(account); transport.reply("login")
             wait("login identity") { !self.pending && self.owner.hasSuffix("|" + account) }
         }
@@ -229,7 +229,7 @@ struct GuardianModeTests {
         let parent = disk.selectedSessionID
         let parentIndex = disk.sessions.firstIndex(where: { $0.id == parent })!
         let subject = "The selected subject is a private local rewriting model."
-        let unrelated = "UNRELATED-HERMES-CONVERSATION"
+        let unrelated = "UNRELATED-AGRIPPA-CONVERSATION"
         disk.sessions[parentIndex].messages = [
             ChatMessage(role: "user", text: "Read the rewriting app site."),
             ChatMessage(role: "assistant", text: subject),
@@ -838,7 +838,89 @@ struct GuardianModeTests {
         wait("failed remote logout clears local identity") { !f.pending && f.owner == "connected:signed-out" }
         require(f.transport.credential == nil, "Remote revocation error restored local credentials")
     }
-    static func pairedConversation() {
+    static func olderCentral() {
+        let f = Fixture(model: true)
+        f.switchMode("connected")
+        wait("restore on prior Central") { !f.transport.sent.isEmpty }
+        f.transport.state("synthetic-a", upgrade: true)
+        f.transport.reply("resume")
+        wait("signed in without sync") { !f.pending && f.owner.hasSuffix("|synthetic-a") }
+        require(!f.transport.sent.contains { $0["command"] as? String == "companion_mode" }, "Incompatible chat advertisement")
+        let account = f.app.connectionForTesting["agrippa"] as! [String: Any]
+        require(account["upgrade_required"] as? Bool == true && account["error"] == nil, "Upgrade mistaken for sign-in failure")
+        let id = f.app.stateForTesting.selectedSessionID
+        f.action("message.send", ["text": "Work without synchronization", "sessionID": id])
+        wait("unsynced turn on older service") { f.runtime.requests.contains { $0.0 == "agrippa.conversation.submit" } }
+        f.finishTurn(id)
+        f.app.refreshForTesting()
+        barrier(f.runtime.gateway)
+        flushMain()
+        require(!f.runtime.requests.contains { $0.0 == "guardian.configure" }, "Registered incompatible sync keys")
+        f.transport.state("synthetic-a", status: "reconnecting")
+        f.transport.state("synthetic-a")
+        wait("advertise after service upgrade") { f.transport.sent.contains { $0["command"] as? String == "companion_mode" } }
+        f.action("guardian.refresh")
+        wait("sync after service upgrade") { f.runtime.requests.contains { $0.0 == "guardian.status" } }
+    }
+    static func accountSharingLifecycle() throws {
+        let fixture = Fixture()
+        let account = "synthetic-a", device = "device-synthetic-a"
+        func advertisements(_ f: Fixture) -> [[String: Any]] {
+            f.transport.sent.filter { $0["command"] as? String == "companion_mode" }
+        }
+        func list(_ f: Fixture, publicKey: String) throws -> CompanionReply? {
+            let peer = try CompanionPeer(deviceID: device, publicKey: publicKey)
+            let (envelope, exchange) = try peer.send(CompanionRequest(action: "list"))
+            f.transport.receivers.last?(["event": "companion_request", "request_id": envelope.request_id, "payload": envelope.payload])
+            flushMain()
+            let response = f.transport.sent.last { $0["command"] as? String == "companion_reply" &&
+                $0["request_id"] as? String == envelope.request_id }
+            return (response?["payload"] as? String).flatMap { try? exchange.openReply($0) }
+        }
+        fixture.connect(account)
+        let first = advertisements(fixture).last!["public_key"] as! String
+        require(fixture.app.connectionForTesting["companionEnabled"] as? Bool == true, "Sharing default is off")
+        let presence: [[String: Any]] = [["id": device, "online": true, "chat_available": true, "chat_public_key": first]]
+        fixture.transport.state(account, devices: presence)
+        fixture.transport.reply("companion_mode")
+        fixture.transport.state(account, devices: presence)
+        flushMain()
+        require(advertisements(fixture).count == 1, "Presence triggered another advertisement")
+        require(fixture.app.connectionForTesting["companionActive"] as? Bool == true, "Available desktop reported inactive")
+        let initial = try list(fixture, publicKey: first)
+        require(initial?.threads != nil, "Default sharing could not serve a request")
+        fixture.action("companion.setEnabled", ["enabled": false])
+        require(advertisements(fixture).last?["public_key"] is NSNull, "Disable did not withdraw the public key")
+        let revoked = try list(fixture, publicKey: first)
+        require(revoked == nil, "Disabled host answered a request before presence changed")
+        require(fixture.app.connectionForTesting["companionActive"] as? Bool == false, "Disabled desktop reported active")
+
+        let saved = try JSONEncoder().encode(fixture.saved.last!)
+        let restarted = Fixture(store: try JSONDecoder().decode(DesktopStore.self, from: saved))
+        restarted.connect(account)
+        require(advertisements(restarted).isEmpty, "Opt-out did not survive restart")
+        restarted.login("synthetic-b")
+        let otherKey = advertisements(restarted).last!["public_key"] as! String
+        require(otherKey != first && restarted.app.connectionForTesting["companionEnabled"] as? Bool == true,
+                "Other account inherited sharing state or key")
+        restarted.login(account)
+        require(restarted.app.connectionForTesting["companionEnabled"] as? Bool == false, "Returning account lost opt-out")
+        require(restarted.app.visibleForTesting.preferences.companionDisabledAccounts.isEmpty, "Account preferences exposed in UI")
+
+        restarted.action("companion.setEnabled", ["enabled": true])
+        let second = advertisements(restarted).last!["public_key"] as! String
+        let oldResult = try list(restarted, publicKey: first), newResult = try list(restarted, publicKey: second)
+        require(second != first && oldResult == nil && newResult?.threads != nil, "Re-enable reused old authority")
+        restarted.transport.state(account, status: "offline")
+        flushMain()
+        restarted.transport.state(account)
+        flushMain()
+        let third = advertisements(restarted).last!["public_key"] as! String
+        let stale = try list(restarted, publicKey: second), fresh = try list(restarted, publicKey: third)
+        require(third != second && stale == nil && fresh?.threads != nil, "Reconnect did not rotate the serving key")
+    }
+
+    static func onlineConversation() {
         let f = Fixture(model: true)
         let request = CompanionRequest(action: "send", text: "synthetic question", messageID: UUID().uuidString)
         require(f.app.textForTesting(request).error == "busy", "Signed out chat should be unavailable")
@@ -850,20 +932,20 @@ struct GuardianModeTests {
         guard let thread = response.thread else { require(false, "Failed to start chat: " + (response.error ?? "-")); return }
         require(thread.chat && thread.busy, "Expected busy text-only chat")
         require(f.app.textForTesting(request).thread?.id == thread.id, "A retry duplicated the conversation")
-        wait("paired chat dispatched") { f.runtime.requests.contains(where: { $0.0 == "agrippa.conversation.chat" }) }
+        wait("desktop chat dispatched") { f.runtime.requests.contains(where: { $0.0 == "agrippa.conversation.chat" }) }
         let chat = f.runtime.requests.first(where: { $0.0 == "agrippa.conversation.chat" })!
         let messages = chat.1["messages"] as? [[String: String]]
-        require(messages == [["role":"user", "content":"synthetic question"]], "Unexpected context in a fresh paired chat")
-        require(!f.runtime.requests.contains(where: { ["session.create","prompt.submit","agrippa.conversation.submit"].contains($0.0) }), "Paired chat used agent tools")
+        require(messages == [["role":"user", "content":"synthetic question"]], "Unexpected context in a fresh desktop chat")
+        require(!f.runtime.requests.contains(where: { ["session.create","prompt.submit","agrippa.conversation.submit"].contains($0.0) }), "Desktop chat used agent tools")
         chat.2(["text": "synthetic answer"])
-        wait("paired response committed") { f.app.stateForTesting.runtimeStatuses[thread.id]?.active == false }
+        wait("desktop response committed") { f.app.stateForTesting.runtimeStatuses[thread.id]?.active == false }
         let read = f.app.textForTesting(CompanionRequest(action: "read", session: thread.id))
         require(read.messages?.map(\.text) == ["synthetic question", "synthetic answer"], "Missing final text")
         require(f.app.textForTesting(request).thread?.busy == false, "Completed retry should return the same receipt")
         let follow = CompanionRequest(action:"send", session:thread.id, revision:read.thread?.revision,
                                       text:"follow-up", messageID:UUID().uuidString)
-        require(f.app.textForTesting(follow).thread?.id == thread.id, "Follow-up lost the paired thread")
-        wait("second paired request") { f.runtime.requests.filter { $0.0 == "agrippa.conversation.chat" }.count == 2 }
+        require(f.app.textForTesting(follow).thread?.id == thread.id, "Follow-up lost the desktop thread")
+        wait("second desktop request") { f.runtime.requests.filter { $0.0 == "agrippa.conversation.chat" }.count == 2 }
         let next = f.runtime.requests.last(where: { $0.0 == "agrippa.conversation.chat" })!
         require((next.1["messages"] as? [[String:String]])?.compactMap({$0["content"]}) == ["synthetic question","synthetic answer","follow-up"], "Follow-up context duplicated or omitted")
         next.2(["error": "fixture error"])
@@ -908,11 +990,117 @@ struct GuardianModeTests {
         }
     }
 
+    static func systemClockPreferences() {
+        let formatter = DateFormatter()
+        formatter.timeStyle = .short
+        let pattern = formatter.dateFormat ?? ""
+        let usesAMPM = pattern.contains("h") || pattern.contains("K")
+        for language in ["English", "Chinese"] {
+            var store = DesktopStore.defaultValue
+            store.preferences.language = language
+            let fixture = Fixture(store: store)
+            let clock = fixture.app.connectionForTesting["systemClock"] as? [String: Any]
+            require(clock?["timeZone"] as? String == TimeZone.current.identifier, "Wrong clock time zone")
+            require(clock?["hour12"] as? Bool == usesAMPM, "UI language changed the system clock setting")
+            require(!(clock?["locale"] as? String ?? "").isEmpty, "No system locale")
+        }
+    }
+
+    static func modelSyncLifecycle() throws {
+        let oldLocal = ProviderConfig(id: "old", kind: "local", adapter: "ollama", title: "Local",
+            endpoint: "http://localhost:11434/", paused: false, models: ["test"], lastRefresh: "Yesterday")
+        let localPackage = try ModelSyncPackage.export([oldLocal], ids: ["old"], read: { _ in nil })
+        let converted = try ModelSyncPackage.plan(localPackage, existing: [], read: { _ in nil })
+        let duplicate = try ModelSyncPackage.plan(localPackage, existing: [oldLocal], read: { _ in nil })
+        require(converted.providers.first?.endpoint == "http://localhost:11434/v1" &&
+                converted.providers.first?.adapter == "openai_compatible" && converted.secrets.isEmpty &&
+                duplicate.skipped == 1, "Legacy local route did not survive conversion and return")
+
+        // The vault deliberately refuses symlinked ancestors, including /var on macOS.
+        guard let physical = realpath(FileManager.default.temporaryDirectory.path, nil) else { throw VaultError.unsafeStorage }
+        defer { free(physical) }
+        let root = URL(fileURLWithPath: String(cString: physical), isDirectory: true)
+            .appendingPathComponent("agrippa-model-test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var key: Data?
+        let vault = CredentialVault(directory: root, rootKeyRead: { _ in key }, rootKeyCreate: { key = $0 })
+        try vault.authorize()
+        let f = Fixture(model: true, vault: vault)
+        f.connect()
+        let other = "target-b", account = "synthetic-a", device = "device-synthetic-a"
+        f.transport.state(account, devices: [["id":device,"online":true],["id":other,"online":true]])
+        flushMain()
+        func last(_ name: String) -> [String: Any]? { f.transport.sent.last { $0["command"] as? String == name } }
+        func start() {
+            f.action("agrippa.syncModels", ["device_id":other,"account_id":account,"operation_id":UUID().uuidString,
+                "password":"synthetic-model-password","provider_ids":["fixture"]])
+        }
+        func answer(_ command: String, _ result: [String: Any]) {
+            f.transport.receivers.last?(["event":"result","id":last(command)!["id"]!,"ok":true,"result":result])
+            flushMain()
+        }
+        start()
+        let grant = last("model_sync_authorize")!
+        require(grant["password"] as? String == "synthetic-model-password" && last("model_sync_send") == nil, "Credentials sent before password check")
+        f.transport.receivers.last?(["event":"result","id":grant["id"]!,"ok":false,"error":"model_password"])
+        flushMain()
+        require(last("model_sync_send") == nil, "Failed reauthentication still sent credentials")
+        require((f.app.connectionForTesting["modelSync"] as? [String: Any])?["code"] as? String == "model_password", "Missing password error")
+        start()
+        answer("model_sync_authorize", ["permit":"temporary-permit"])
+        let send = last("model_sync_send")!
+        let package = send["package"] as! [String: Any]
+        let wire = (package["providers"] as! [[String: Any]])[0]
+        require(wire["apiKey"] as? String == "synthetic-provider-secret" && wire["id"] == nil && send["password"] == nil, "Invalid model payload")
+        answer("model_sync_send", ["added":1,"skipped":0])
+        require((f.app.connectionForTesting["modelSync"] as? [String: Any])?["status"] as? String == "saved", "Missing final receipt")
+        let original = f.app.stateForTesting
+        func deliver(_ rows: [[String: Any]], from: String = other) -> [String: Any] {
+            let receipt = UUID().uuidString
+            f.transport.receivers.last?(["event":"model_sync_incoming","receipt":receipt,"from":from,"device_id":device,"account_id":account,
+                "package":["version":1,"providers":rows]])
+            flushMain()
+            let response = last("model_sync_receipt")!
+            require(response["receipt"] as? String == receipt, "Missing matching native receipt")
+            return response
+        }
+        let tokens = ["access_token":"synthetic-access","refresh_token":"synthetic-refresh","id_token":"synthetic-identity"]
+        let codex: [String: Any] = ["title":"Codex","adapter":"openai_codex","endpoint":"https://chatgpt.com/backend-api/codex",
+            "paused":false,"models":["fixture"],"tokens":tokens]
+        var api = wire
+        api["apiKey"] = "new-synthetic-api-key"
+        let payload = [codex,api]
+        require(deliver(payload, from:"stranger")["status"] as? String != "saved", "Unlisted peer accepted")
+        let result = deliver(payload)
+        let stored = f.app.stateForTesting
+        require(result["added"] as? Int == 2 && stored.providers.count == original.providers.count + 2, "Models not appended")
+        require(stored.providers.first?.id == original.providers.first?.id && stored.modelHierarchy == original.modelHierarchy &&
+            stored.preferences.singleModel == original.preferences.singleModel, "Existing routes or defaults changed")
+        let oauth = try vault.readProvider(stored.providers[stored.providers.count-2].id)
+        let credential = try vault.readProvider(stored.providers.last!.id)
+        require(oauth?.contains("synthetic-refresh") == true && credential == "new-synthetic-api-key", "Vault data missing")
+        require(deliver(payload)["skipped"] as? Int == 2 && f.app.stateForTesting.providers.count == stored.providers.count, "Imported a duplicate")
+        f.failSave = true
+        var replacement = api
+        replacement["apiKey"] = "failure-only-secret"
+        require(deliver([replacement])["status"] as? String == "failed" && f.app.stateForTesting.providers.count == stored.providers.count, "Failed persistence reported success")
+        let publicData = try JSONSerialization.data(withJSONObject:[f.app.connectionForTesting,f.app.webStateForTesting])
+        let visible = String(decoding: publicData, as: UTF8.self)
+        for marker in ["synthetic-access","synthetic-refresh","new-synthetic-api-key","synthetic-provider-secret","synthetic-model-password","temporary-permit"] {
+            require(!visible.contains(marker), "Private model data reached WebKit")
+        }
+        print("PASS native model authorization, send, automatic import, deduplication, metadata rollback, renderer redaction")
+    }
+
     static func main() throws {
+        try modelSyncLifecycle()
+        systemClockPreferences()
+        olderCentral()
         recoveryPreviewChecks()
-        pairedConversation()
+        try accountSharingLifecycle()
+        onlineConversation()
         queuedTurnIntegration()
-        print("PASS recovery conditions, paired text chat and queued turn integration")
+        print("PASS recovery conditions, desktop text chat and queued turn integration")
         credentialMutationAndFailedLogout()
         codexVersionRequestAndCoalescing()
         codexVersionValidationAndFailureRetention()

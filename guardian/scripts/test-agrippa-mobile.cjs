@@ -7,7 +7,6 @@ const {once} = require('node:events');
 (async() => {
   const terminal = process.argv[2] === '--terminal';
   const binary = terminal ? process.argv[3] : undefined;
-  // A terminal client and its paired desktop may be different platforms.
   const desktop = terminal && process.argv[5] === '--desktop' ? process.argv[6] : binary;
   const service = await fixture(desktop, terminal ? process.argv[4] : undefined);
   const {origin} = service;
@@ -18,13 +17,13 @@ const {once} = require('node:events');
       headers:{Origin:origin,'Content-Type':'application/json'},
       body:JSON.stringify({username,password})});
     if (!signup.ok) throw new Error('Web signup failed');
-    const code = await service.pairHost(username,password);
+    await service.startHost(username,password);
     const executable = terminal
       ? ['python3', ['scripts/test-agrippa-terminal.py', binary || 'target/debug/agrippa-device',
          process.argv.includes('--zh') ? '--zh' : '--en']]
-      : ['build/agrippa-v3/tools/mobile-integration', []];
+      : [require('node:path').join(process.env.AGRIPPA_TEST_TOOLS || 'build/agrippa-v3/tools','mobile-integration'), []];
     const app = spawn(...executable,{stdio:['pipe','inherit','inherit']});
-    app.stdin.end(JSON.stringify({origin,username,password,code}));
-    if ((await once(app,'exit'))[0] !== 0) throw new Error('Paired client integration failed');
+    app.stdin.end(JSON.stringify({origin,username,password}));
+    if ((await once(app,'exit'))[0] !== 0) throw new Error('Same-account client integration failed');
   } finally { service.close(); }
 })().catch(error=>{console.error(error.message);process.exitCode=1;});

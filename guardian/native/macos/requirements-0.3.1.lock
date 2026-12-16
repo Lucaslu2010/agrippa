@@ -1,0 +1,4 @@
+# Keep the Python.org 3.13.3 base and add the native Messages adapter.
+-r requirements-0.2.0.lock
+anthropic==0.87.0 --hash=sha256:e2669b86d42c739d3df163f873c51719552e263a3d85179297180fb4fa00a236
+docstring-parser==0.17.0 --hash=sha256:cf2569abd23dce8099b300f9b4fa8191e9582dda731fd533daf54c4551658708

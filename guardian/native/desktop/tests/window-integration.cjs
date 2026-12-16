@@ -56,6 +56,28 @@ app.whenReady().then(async ()=>{
     assert(await evaluate("document.querySelector('.sidebar .new').offsetHeight <= 44"),
       'New chat and its keyboard shortcut should fit one row');
     await type('#prompt','保留这条草稿');
+    // Synthetic DOM events cannot reach an isolated preload's trusted gesture
+    // handler. Dispatch a Chromium file drag inside this offline test window.
+    const dropped = ['附件 #1.unknown','README'].map(name=>join(root,name));
+    dropped.forEach(path=>writeFileSync(path,'fixture'));
+    page.debugger.attach('1.3');
+    try {
+      for (const [index, selector] of ['.thread','#prompt'].entries()) {
+        const point = await evaluate('(()=>{const r=' + element(selector) +
+          '.getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2};})()');
+        const data = {items:[],files:[dropped[index]],dragOperationsMask:1};
+        for (const event of ['dragEnter','dragOver','drop']) {
+          await page.debugger.sendCommand('Input.dispatchDragEvent',{type:event,...point,data});
+        }
+        await check(`document.querySelectorAll('.composer-file .file-preview .icon').length===${index+1}`,
+          'file icon after drop on ' + selector);
+      }
+    } finally { page.debugger.detach(); }
+    assert.equal(await evaluate("document.querySelector('#prompt').value"),'保留这条草稿');
+    assert.deepEqual(await evaluate("Array.from(document.querySelectorAll('.composer-file'),e=>e.title)"),dropped);
+    await capture('file-drop');
+    for (const _ of dropped) await click('[data-call="removePastedFile"]');
+    console.log('PASS trusted drops on chat and prompt preserve text and show fallback icons');
     await click('.empty .primary');
     await click('[data-call="showProviderForm"][data-args*="endpoint"]');
     await type('#provider-name','Local');
@@ -79,17 +101,34 @@ app.whenReady().then(async ()=>{
     await click('.settings-workspace .workspace-header [data-args*="chat"]');
     await check("document.querySelector('#prompt')?.value === '保留这条草稿'",'restored draft');
     console.log('PASS model setup, search, both modes, Chinese and draft preservation');
+    await check("document.querySelector('#composer-effort')?.value === 'default'",'single-model effort');
+    await evaluate('(()=>{const n=document.querySelector("#composer-effort"); n.value="high"; n.dispatchEvent(new Event("change",{bubbles:true}));})()');
+    await check("document.querySelector('#composer-effort')?.dataset.current === 'high'",'saved high effort');
+    assert.equal(await evaluate("document.querySelector('#prompt').value"),'保留这条草稿');
     model.pause();
     await click('.send');
-    await check("document.querySelector('.send')?.textContent.includes('排队')",'queue mode');
+    await check("document.querySelector('.send')?.textContent.includes('下轮再做')",'queue mode');
     await type('#prompt','下一条问题');
     await click('.send');
     await until(()=>desktop.history.sessions[0].followUps.items.length,'queued item');
+    assert.equal(desktop.history.sessions[0].title,'保留这条草稿');
+    assert(await evaluate("document.querySelector('.tab.active').textContent.includes('保留这条草稿')"));
+    assert(await evaluate("document.querySelector('#composer-effort').disabled"));
     await capture('queue');
     model.release();
     await check("document.querySelectorAll('.message.assistant .copy-reply').length === 2",'two model replies',330000);
     await capture('conversation');
     assert.equal(model.calls.length,2);
+    assert.deepEqual(model.calls.map(call=>call.reasoning_effort),['high','high']);
+    const stamps = await evaluate("Array.from(document.querySelectorAll('.message time'), n=>[n.dateTime,n.textContent,n.title])");
+    assert.equal(stamps.length,4);
+    assert(stamps.every(([instant,clock,full])=>Date.parse(instant)>0 && clock && full));
+    await click('.tab.active .tab-rename');
+    await type('#editor-title','演示安排');
+    await click('button[form="editor-form"]');
+    await check("document.querySelector('.tab.active').textContent.includes('演示安排') && document.querySelector('.sidebar').textContent.includes('演示安排')",'rename in tab and sidebar');
+    assert.equal(desktop.history.sessions[0].title,'演示安排');
+    console.log('PASS automatic and edited titles, model effort on both requests, four dated messages');
     console.log('PASS real GUI submit, queue and replies');
     win.setContentSize(480,720);
     await wait(250);

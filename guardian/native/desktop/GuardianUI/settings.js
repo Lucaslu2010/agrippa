@@ -54,24 +54,162 @@ function connectionSettings() {
     ${isConnectedMode() ? agrippaPanel() : `<div class="empty-row">${tr("Saved sign-in is not used in Local only. Devices, recovery and extension sync remain unavailable until you choose Connected.")}</div>`}</section>
     ${isConnectedMode() ? guardianSyncPanel() : ''}`;
 }
-function pairedChatSettings() {
+function companionSettings() {
   if (!connection.agrippa?.account?.id) return '';
-  const enabled = connection.pairedChat;
-  return '<div class="paired-chat"><div><h3>' + tr("Web and mobile chat") + '</h3><p class="caption">' +
-    (enabled ? tr("Sharing is on. Paste the code in Chat on the website or in the mobile app. Sharing ends after 8 hours or on disconnect.")
-      : tr("Read conversations and chat from another screen. This computer stays in control of its tools and files.")) +
-    '</p></div><div class="row-actions">' +
-    button(enabled ? tr("Show pairing code") : tr("Pair a device"), 'companion.pair', {}, { reason: transportReason() }) +
-    (enabled ? button(tr("Stop sharing"), 'companion.stop', {}, { className: 'secondary danger' }) : '') +
-    '</div></div>';
+  const enabled = connection.companionEnabled !== false;
+  const status = !enabled ? tr("Chat sharing is off for this desktop.") :
+    centralUpgradeReason() ? tr("Sharing will resume when Central is updated.") :
+    connection.companionActive ? tr("Your other devices can read conversations and send messages using this account.") :
+    tr("Sharing is on. Chat will be available when this desktop is connected.");
+  return `<div class="companion-chat"><div><h3>${tr("Encrypted chat on your other devices")}</h3><p class="caption">${status}</p></div>
+    ${button(enabled ? tr("Turn off chat sharing") : tr("Turn on chat sharing"), 'companion.setEnabled', { enabled: !enabled }, { reason: transportReason(false) })}</div>`;
 }
+// Confirmation holds IDs only. The password stays in the live input until
+// submit and is cleared before crossing the native action boundary.
+let modelSyncDialog = null;
+const modelSyncBusy = () => ['checking','sending'].includes(connection.modelSync?.status);
+function modelSyncCandidate(p) {
+  return !p.authCode && (p.adapter !== 'openai_codex' || p.hasCredential === true);
+}
+function modelSyncReason(device) {
+  return transportReason() || centralUpgradeReason() || credentialVaultReason() ||
+    (!device?.online ? tr("This device is not online.") :
+      modelSyncBusy() ? localText('Wait for the current transfer to finish.','请等待本次同步完成。') :
+      !state.providers.some(modelSyncCandidate) ? localText('Add a provider or finish signing in first.','请先添加服务商或完成模型登录。') : '');
+}
+function modelSyncFailure(code) {
+  const messages = {
+    model_password: ['Incorrect Agrippa password. Try again.', 'Agrippa 密码不正确，请重新输入。'],
+    model_rate: ['Too many attempts. Wait a minute and try again.', '尝试次数过多，请稍等一分钟再试。'],
+    model_upgrade: ['Update Agrippa on both computers and the account service, then reconnect.', '请更新两台电脑的 Agrippa 和账号服务，再重新连接。'],
+    model_offline: ['Check that both computers are online and signed in to the same account.', '请确保两台电脑都在线并登录了同一账号。'],
+    model_identity: ['The device key changed. Verify the device before trying again.', '目标设备的密钥已变更，请先核实设备身份。'],
+    model_vault: ['Unlock credential storage on this computer and try again.', '请先解锁本机的凭据库，再重试。'],
+    model_target_vault: ['Unlock the keyring on the other computer, restart Agrippa there and retry.', '请在目标电脑解锁系统密钥库，重启 Agrippa 后重试。'],
+    model_busy: ['Another transfer is in progress. Try again shortly.', '另一项同步正在进行中，请稍后重试。'],
+    model_unauthorized: ['The authorization is no longer valid. Verify your password again.', '本次授权已失效，请重新验证密码。'],
+    model_timeout: ['No receipt yet. Check the other computer before retrying.', '尚未收到保存确认。请先检查目标电脑，再决定是否重试。'],
+    model_endpoint: ['Use HTTPS for remote providers. Remove URL credentials, query strings and fragments.', '远程接口需使用 HTTPS，地址中不能包含登录信息、查询参数或片段。'],
+    model_changed: ['Your providers changed. Close this window and select them again.', '服务商信息已变化，请关闭窗口后重新选择。'],
+    model_invalid: ['Check the selected endpoints and provider sign-ins.', '请检查所选服务商的接口地址和登录状态。'],
+    model_large: ['The selection is too large. Sync fewer providers at a time.', '所选内容过大，请分批同步服务商。'],
+    model_failed: ['Could not save on the other computer. Check its local storage.', '目标电脑未能保存，请检查它的本地存储。']
+  };
+  return localText(...(Object.hasOwn(messages,code) ? messages[code] :
+    ['Could not confirm delivery. Check both connections before retrying.', '未能确认送达，请检查两台电脑的连接后重试。']));
+}
+function modelSyncButton(device) {
+  const reason = modelSyncReason(device);
+  const active = connection.modelSync?.deviceID === device.id && modelSyncBusy();
+  const label = active ? localText('Syncing…','同步中…') : localText('Sync models','同步模型');
+  const name = device.name || tr('Unnamed device');
+  return uiButton(label,'openModelSync',[device.id],'secondary',`aria-label="${esc(label+' · '+name)}" ${reason ? 'disabled title="'+esc(reason)+'"' : ''}`);
+}
+function modelSyncResult(device) {
+  const sent = connection.modelSync, received = connection.modelsReceived;
+  const result = sent?.deviceID === device.id ? sent : received?.deviceID === device.id ? received : null;
+  if (!result) return '';
+  const {status, added, skipped} = result;
+  let text;
+  if (status === 'error') text = modelSyncFailure(result.code);
+  else if (status === 'checking') text = localText('Verifying password…','正在验证密码…');
+  else if (status === 'sending') text = localText('Waiting for this computer to save the models…','正在等待目标电脑保存模型…');
+  else if (Number.isInteger(added) && Number.isInteger(skipped)) {
+    const note = result === received ? localText('Received','已接收') : localText('Synced','已同步');
+    text = added ? localText(`${note} · ${added} added, ${skipped} already present`,`${note} · 新增 ${added} 个服务商，已有 ${skipped} 个`)
+      : localText('Already up to date. No changes made.','已是最新，没有重复添加。');
+  }
+  return text ? `<p role="${status==='error'?'alert':'status'}" class="sync-result ${status==='error'?'failed':Number.isInteger(added)?'saved':''}">${esc(text)}</p>` : '';
+}
+function openModelSync(id) {
+  const network=connection.agrippa;
+  const peer=list(network?.devices).find(d=>d.id===id && d.id!==network.device_id);
+  if (!peer || !network.account?.id || modelSyncReason(peer)) return;
+  rememberFocus();
+  modelSyncDialog={to:id, account:network.account.id, from:network.device_id,
+    selected:new Set(state.providers.filter(modelSyncCandidate).map(p=>p.id))};
+  render();
+  document.getElementById('model-sync-password')?.focus();
+}
+function clearModelSync() {
+  clearVisibleSecrets('model-sync');
+  modelSyncDialog=null;
+}
+function modelSyncPeer() {
+  const d=modelSyncDialog, network=connection.agrippa;
+  if (!d || !isConnectedMode() || network?.account?.id!==d.account || network?.device_id!==d.from) return null;
+  return list(network.devices).find(p=>p.id===d.to && p.id!==d.from);
+}
+function reconcileModelSync() {
+  const d=modelSyncDialog;
+  if (!d) return;
+  if (modelSyncPeer()?.online !== true || !isOnline()) { clearModelSync(); return; }
+  const result=connection.modelSync;
+  if (d.request && result?.operationID===d.request) {
+    if (result.status==='error') {
+      d.error=modelSyncFailure(result.code);
+      d.request=null;
+      queueMicrotask(()=>document.getElementById('model-sync-password')?.focus());
+    } else if (['sending','saved'].includes(result.status)) {
+      clearModelSync();
+      queueMicrotask(restoreFocus);
+    }
+  }
+}
+function modelSyncMarkup() {
+  const d=modelSyncDialog, peer=modelSyncPeer();
+  if (!peer) return '';
+  const reason=d.request ? '' : modelSyncReason(peer);
+  const rows=state.providers.map((p,index)=>{
+    const ready=modelSyncCandidate(p);
+    const type=!ready ? localText('Finish signing in','待登录') :
+      p.adapter==='openai_codex' ? 'OAuth' : p.hasCredential ? localText('API key','API 密钥') : localText('Endpoint','接口');
+    let host='';
+    try { host=new URL(p.endpoint).host; } catch {}
+    return `<label class="sync-source"><input type="checkbox" id="sync-source-${index}" data-change="sync-provider" value="${esc(p.id)}" ${d.selected.has(p.id) && ready ? 'checked' : ''} ${!ready || d.request ? 'disabled' : ''}>
+      <span>${esc(p.title)}<small>${esc(host)}</small></span><span>${esc(type)}</span></label>`;
+  }).join('');
+  const count=state.providers.filter(p=>modelSyncCandidate(p) && d.selected.has(p.id)).length;
+  const invalid=count!==d.selected.size || !count;
+  const name=peer.name || tr('Unnamed device');
+  const target=`<p class="sync-destination"><span class="caption">${esc(peer.platform || tr("Platform unknown"))} · ${tr("Device identifier")} ${esc(peer.id.slice(-8))}</span></p>`;
+  const summary=localText('Copy endpoints, model lists and credentials. The other computer keeps its existing providers and default model.',
+    '将接口、模型列表和登录凭据复制到目标电脑，保留原有配置和默认模型。');
+  const error=reason || d.error;
+  const field=d.request ? `<p role="status">${localText('Verifying password…','正在验证密码…')}</p>` :
+    `<label>${localText('Agrippa account password','Agrippa 账号密码')}<input id="model-sync-password" data-secret="model-sync" type="password" autocomplete="current-password" maxlength="128" required ${error?'aria-describedby="sync-error"':''}></label>`;
+  const form=`<form id="model-sync-form" data-submit="sync-models">
+    <div>${target}<p class="caption">${summary}</p></div>
+    <div class="sync-provider-list" data-scroll-key="sync-providers-${esc(peer.id)}">${rows}</div>
+    ${field}${error?`<p class="sync-result failed" role="alert" id="sync-error">${esc(error)}</p>`:''}
+    <p class="caption sync-disclosure">${localText('Only sync to a trusted computer. Removing it later won’t erase copied credentials.', '仅同步到你信任的电脑。之后移除设备也不会清除已复制的凭据。')}</p>
+    </form>`;
+  const actions=uiButton(d.request?tr('Close'):tr('Cancel'),'closeDialog')+
+    `<button type="submit" form="model-sync-form" class="primary" ${reason || d.request || invalid ? 'disabled':''}>${localText('Sync models','同步模型')} (${count})</button>`;
+  return dialogMarkup(localText('Sync models to '+name,'同步模型到 '+name),form,actions);
+}
+function submitModelSync() {
+  const d=modelSyncDialog, peer=modelSyncPeer(), field=document.getElementById('model-sync-password');
+  if (!peer || d.request || !field?.value || !d.selected.size || modelSyncReason(peer)) return;
+  const ids=state.providers.filter(p=>modelSyncCandidate(p) && d.selected.has(p.id)).map(p=>p.id);
+  if (ids.length!==d.selected.size) {d.error=modelSyncFailure('model_changed'); render();return;}
+  const password=field.value;
+  field.value='';
+  d.request=operationID();
+  d.error='';
+  if (!send('agrippa.syncModels',{device_id:d.to,account_id:d.account,provider_ids:ids,password,operation_id:d.request})) {
+    d.request=null;
+    render();
+  }
+}
+
 function agrippaPanel() {
   const account = connection.agrippa || {}, status = connectionStatus();
   const authBusy = workBusyReason() || (pendingOperation?.action.startsWith('agrippa.') ? tr("Waiting for native confirmation.") : '') || (account.status === 'connecting' ? tr("Wait for the connection attempt to finish.") : '');
   const loginBusy = credentialVaultReason() || authBusy;
   const login = account.account?.id ? `<div class="account-line"><div><strong>${esc(account.account.username || tr("Signed-in account"))}</strong><div class="caption">${esc(account.server || 'Agrippa')} · ${esc(status.label)}</div></div><div class="row-actions"><a class="account-link" href="https://agrippa.wh1spered.com/#account">${tr("Manage account")} ↗</a>${button(tr("Sign out"), 'agrippa.logout', {}, { className: 'secondary danger', reason: authBusy })}</div></div>` :
     `<form id="agrippa-form" data-submit="agrippa" class="form-panel">
-      <h3>${tr("Sign in to Agrippa")}</h3><p class="caption">${tr("Only devices in your account are visible. Your model-provider account does not sign you in here.")}</p>
+      <h3>${tr("Sign in to Agrippa")}</h3><p class="caption">${tr("By default, other devices signed in to this account can read unarchived chats and send messages. You can turn off chat sharing here.")}</p>
       <div class="formgrid">
         <label>${tr("Username")}<input id="agrippa-username" data-draft="agrippa-username" autocomplete="username" minlength="3" maxlength="32" required></label>
         <label>${tr("Password")}<input id="agrippa-password" data-secret="agrippa" type="password" autocomplete="current-password" maxlength="128" required></label>
@@ -80,14 +218,14 @@ function agrippaPanel() {
       <div class="row-actions"><button class="primary" type="submit" ${loginBusy ? `disabled title="${esc(loginBusy)}"` : ''}>${tr("Sign in")}</button><a class="account-link" href="https://agrippa.wh1spered.com/#register">${tr("Register on the website")} ↗</a></div>
     </form>`;
   const devices = list(account.devices).map(device => `<div class="device-row">
-    <div><strong>${esc(device.name || tr("Unnamed device"))}</strong>${device.id === account.device_id ? ` <span class="badge">${tr("This device")}</span>` : ''}<div class="caption">${esc(device.platform || tr("Platform unknown"))} · ${device.online === true ? tr("Online") : device.online === false ? tr("Offline") : tr("Status unknown")}</div><details><summary>${tr("Device identifier")}</summary><code>${esc(device.id)}</code></details></div>
-    ${device.id === account.device_id ? '' : `<div class="row-actions">${button(device.id === account.selected_device_id ? tr("Selected") : tr("Select"), 'agrippa.select', { device_id: device.id }, { reason: transportReason() })}${button(tr("Test connection"), 'agrippa.ping', { device_id: device.id }, { reason: transportReason() || (device.online === true ? '' : tr("This device is not online.")) })}</div>`}
+    <div><strong>${esc(device.name || tr("Unnamed device"))}</strong>${device.id === account.device_id ? ` <span class="badge">${tr("This device")}</span>` : ''}<div class="caption">${esc(device.platform || tr("Platform unknown"))} · ${device.online === true ? tr("Online") : device.online === false ? tr("Offline") : tr("Status unknown")}</div><details><summary>${tr("Device identifier")}</summary><code>${esc(device.id)}</code></details>${modelSyncResult(device)}</div>
+    ${device.id === account.device_id ? '' : `<div class="row-actions">${button(device.id === account.selected_device_id ? tr("Selected") : tr("Select"), 'agrippa.select', { device_id: device.id }, { reason: transportReason() })}${button(tr("Test connection"), 'agrippa.ping', { device_id: device.id }, { reason: transportReason() || (device.online === true ? '' : tr("This device is not online.")) })}${modelSyncButton(device)}</div>`}
   </div>`).join('');
   const result = account.last_result;
   // Connectivity results are summarized, never dumped as arbitrary transport JSON.
   const test = result ? `<div class="notice ${result.error ? 'error' : 'neutral'}" role="status"><strong>${tr("Connection test")}</strong><p>${result.pending ? tr("Trying a direct path, with encrypted relay fallback.") : result.error ? esc(result.error) : tr("A test response was received. This does not enroll any workspace in sync.")}</p></div>` : '';
   return `${login}${account.error ? `<p class="notice error" role="alert">${esc(account.error)}</p>` : ''}
-    ${pairedChatSettings()}
+    ${companionSettings()}
     <div class="row-actions">${button(tr("Retry connection"), 'agrippa.restore', {}, { reason: authBusy })}${button(tr("Refresh devices"), 'agrippa.devices', {}, { reason: transportReason() })}</div>
     ${account.account?.id ? `<h3>${tr("Your devices")}</h3><p class="caption">${tr("Direct connections are preferred; encrypted central relay is the fallback.")}</p>${devices || `<p class="empty-row">${isOnline() ? tr("No device entries in the latest response. Refresh devices to check again.") : tr("Device status is unavailable while the account is offline.")}</p>`}` : ''}${test}`;
 }
@@ -118,6 +256,7 @@ function extensionPanel() {
 }
 function guardianSyncPanel() {
   const guardian = connection.guardian || {}, account = connection.agrippa || {};
+  if (centralUpgradeReason()) return '';
   const sessions = list(guardian.sessions).map(session => {
     const reason = takeoverReason(session);
     return `<article class="resource-row"><div><h3>${esc(session.title || tr("Untitled session"))}</h3><p class="caption">${esc(tr(session.status) || tr("Status unknown"))} · ${tr("owner")} ${esc(session.owner_device || 'unknown')} · ${tr("last committed revision")} ${esc(session.revision ?? 'none')}</p><p class="caption">${tr("Restore to a new folder from the last committed revision only. Pending edits and live processes do not transfer.")}</p>${reason ? `<p class="disabled-reason">${esc(reason)}</p>` : ''}</div>${button(tr("Preview and restore…"), 'guardian.takeover', { logical_session_id: session.logical_session_id }, { reason })}</article>`;
@@ -272,13 +411,35 @@ function currentModel() {
 function routeBusyReason() {
   return workBusyReason() || (list(state.conversationIntents).some(operationUnresolved) ? tr("Check unfinished turns before changing models.") : '');
 }
+function effortSetting(key, compact = false) {
+  if (!key || !state.preferences.singleModelMode) return '';
+  const slash = key.indexOf('/');
+  const provider = state.providers.find(item => item.id === key.slice(0,slash));
+  if (!provider) return '';
+  const model = key.slice(slash+1), levels = effortLevels(provider,model);
+  const label = tr("Reasoning effort");
+  if (!levels.length) return compact ? '' : `<p class="caption">${tr("This model has no adjustable reasoning effort.")}</p>`;
+  const saved = state.preferences.modelEfforts?.[key];
+  const current = levels.includes(saved) ? saved : 'default';
+  const reason = routeBusyReason();
+  const id = compact ? 'composer-effort' : 'model-effort';
+  const options = ['default',...levels].map(level =>
+    `<option value="${level}" ${current === level ? 'selected' : ''}>${tr(effortLabels[level])}</option>`).join('');
+  const title = `${label} · ${modelLabel(key)}`;
+  const select = `<select id="${id}" data-change="model-effort" data-model="${esc(key)}" data-current="${current}" aria-label="${esc(title)}" title="${esc(reason || title)}" ${reason ? 'disabled' : ''}>${options}</select>`;
+  if (compact) return `<label class="compact-effort" for="${id}"><span>${localText('Effort','推理')}</span>${select}</label>`;
+  const note = !Array.isArray(provider.reasoningLevels?.[model]) && provider.adapter === 'openai_compatible'
+    ? tr("If the endpoint rejects a level, choose Default.") : tr("Higher effort can take longer and use more tokens.");
+  return `<div class="effort-setting"><label for="${id}">${label}<span class="caption">${esc(modelLabel(key))}</span></label>${select}</div>
+    <p class="caption effort-note">${note}</p>`;
+}
 function modelModes() {
   const single = !!state.preferences.singleModelMode;
   const busy = routeBusyReason();
   const choices = [[true, tr("Single model")], [false, tr("Hierarchy")]].map(([value, label]) =>
     button(label, 'model.select', { single: value }, { pressed: single === value, className: `mode-choice ${single === value ? 'selected' : ''}`, reason: busy })).join('');
   return `<div class="mode-choices" role="group" aria-label="${tr("Model selection mode")}">${choices}</div>
-    <p class="caption">${single ? tr("Use one model for all chats. Your priority list stays saved.") : tr("Try models in order. Drag to reorder or use the arrows.")}</p>${busy ? `<p class="disabled-reason">${esc(busy)}</p>` : ''}`;
+    <p class="caption">${single ? tr("Use one model for all chats. Your priority list stays saved.") : tr("Try models in order. Drag to reorder or use the arrows.")}</p>${single ? effortSetting(currentModel()) : ''}${busy ? `<p class="disabled-reason">${esc(busy)}</p>` : ''}`;
 }
 function catalogRows() {
   const query = modelSearch.trim().toLocaleLowerCase();
@@ -402,7 +563,7 @@ function agentSettings() {
   const activity = list(state.activities).slice(0, 12).map(item => `<div class="resource-row"><div><strong>${esc(item.tool)}</strong><p class="caption">${esc(item.summary)}</p></div><span class="badge">${esc(tr(item.state) || tr("Unknown"))}</span></div>`).join('');
   return `<p class="lede">${tr("Control the desktop agent, its saved context and synchronized extensions.")}</p>
     <section class="settings-section"><h2>${tr("Capabilities")}</h2><div class="prefs">${controls}</div><div class="pref"><div><strong>${tr("Smart Approval")}</strong><p class="caption">${tr("Configured reviewers may approve commands. If review is unavailable, you decide.")}</p></div>${button(state.preferences.autoMode ? tr("Enabled") : tr("Disabled"), 'preference.update', { autoMode: !state.preferences.autoMode })}</div>${uiButton(tr("Configure reviewer routes"), 'openView', ['settings', 'models'])}</section>
-    <p class="caption">${tr("Your selected model receives enabled notes and skills for regular work conversations in this profile. Keep secrets out. Branches, side tasks and paired text chats do not receive these settings.")}</p>
+    <p class="caption">${tr("Your selected model receives enabled notes and skills for regular work conversations in this profile. Keep secrets out. Branches, side tasks and text chats do not receive these settings.")}</p>
     <section class="settings-section"><div class="section-heading"><h2>${tr("Persistent memory")}</h2>${uiButton(tr("Add memory"), 'addMemory')}</div>${memories || `<p class="empty-row">${tr("No saved memories yet.")}</p>`}</section>
     <section class="settings-section"><div class="section-heading"><h2>${tr("Reusable skills")}</h2>${uiButton(tr("Create skill"), 'addSkill')}</div>${skills || `<p class="empty-row">${tr("No reusable skills yet.")}</p>`}</section>
     ${extensionPanel()}<section class="settings-section"><h2>${tr("Recent agent activity")}</h2><p class="caption">${tr("Showing the latest 12 activities. Native retains up to 120 locally.")}</p>${activity || `<p class="empty-row">${tr("No agent activity yet.")}</p>`}</section>`;

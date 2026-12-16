@@ -33,6 +33,7 @@ struct CompanionLine: Codable, Identifiable, Equatable {
     let role: String
     var text: String
     let state: String
+    var timestampMs: Int64? = nil
 }
 
 struct CompanionReply: Codable {
@@ -44,63 +45,103 @@ struct CompanionReply: Codable {
     var before: String?
 }
 
-struct CompanionCipher {
-    enum Failure: Error { case invalidKey, invalidFrame }
-    private let key: SymmetricKey
-    let deviceID: String
+private enum CompanionWire {
+    static let version = "agrippa-companion-v3"
+    enum Failure: Error { case invalidFrame }
 
-    init(deviceID: String) {
-        self.deviceID = deviceID
-        key = SymmetricKey(size: .bits256)
-    }
-
-    init(deviceID: String, code: String) throws {
-        let hex = code.filter { !$0.isWhitespace && $0 != "-" }
-        guard hex.utf8.count == 64, hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { throw Failure.invalidKey }
-        let bytes = Array(hex.utf8)
-        let data = try stride(from: 0, to: bytes.count, by: 2).map { index -> UInt8 in
-            guard let byte = UInt8(String(decoding: bytes[index..<(index + 2)], as: UTF8.self), radix: 16) else {
-                throw Failure.invalidKey
-            }
-            return byte
-        }
-        key = SymmetricKey(data: Data(data))
-        self.deviceID = deviceID
-    }
-
-    var pairingCode: String {
-        key.withUnsafeBytes { bytes in
-            stride(from: 0, to: bytes.count, by: 2).map {
-                String(format: "%02X%02X", bytes[$0], bytes[$0 + 1])
-            }.joined(separator: "-")
-        }
-    }
-
-    private func binding(_ id: String, _ reply: Bool) -> Data {
-        Data("agrippa-companion-v2\n\(reply ? "reply" : "request")\n\(deviceID)\n\(id)".utf8)
-    }
-
-    func seal<T: Encodable>(_ object: T, id: String, reply: Bool) throws -> String {
-        let bytes = try JSONEncoder().encode(object)
-        guard bytes.count <= 46_000, UUID(uuidString: id) != nil else { throw Failure.invalidFrame }
-        let sealed = try AES.GCM.seal(bytes, using: key, authenticating: binding(id, reply))
-        guard let combined = sealed.combined else { throw Failure.invalidFrame }
-        return combined.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+    static func encode(_ data: Data) -> String {
+        data.base64EncodedString().replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
     }
 
-    func open<T: Decodable>(_ type: T.Type, from payload: String, id: String, reply: Bool) throws -> T {
-        guard payload.utf8.count <= 61_440, UUID(uuidString: id) != nil else { throw Failure.invalidFrame }
-        var encoded = payload.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-        encoded += String(repeating: "=", count: (4 - encoded.utf8.count % 4) % 4)
-        guard let data = Data(base64Encoded: encoded) else { throw Failure.invalidFrame }
-        let sealed = try AES.GCM.SealedBox(combined: data)
-        let bytes = try AES.GCM.open(sealed, using: key, authenticating: binding(id, reply))
+    static func decode(_ value: String) throws -> Data {
+        guard value.utf8.count <= 61_440 else { throw Failure.invalidFrame }
+        var base64 = value.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        base64 += String(repeating: "=", count: (4 - base64.utf8.count % 4) % 4)
+        guard let data = Data(base64Encoded: base64), encode(data) == value else { throw Failure.invalidFrame }
+        return data
+    }
+
+    static func publicKey(_ raw: Data) throws -> P256.KeyAgreement.PublicKey {
+        guard raw.count == 65, raw.first == 4 else { throw Failure.invalidFrame }
+        return try P256.KeyAgreement.PublicKey(x963Representation: raw)
+    }
+}
+
+struct CompanionPeer {
+    let deviceID: String
+    private let host: P256.KeyAgreement.PublicKey
+
+    init(deviceID: String, publicKey: String) throws {
+        guard publicKey.utf8.count == 87 else { throw CompanionWire.Failure.invalidFrame }
+        host = try CompanionWire.publicKey(CompanionWire.decode(publicKey))
+        self.deviceID = deviceID
+    }
+
+    func send(_ request: CompanionRequest) throws -> (envelope: CompanionEnvelope, exchange: CompanionExchange) {
+        let client = P256.KeyAgreement.PrivateKey()
+        let id = UUID().uuidString.lowercased()
+        let exchange = try CompanionExchange(secret: client.sharedSecretFromKeyAgreement(with: host),
+            host: host, client: client.publicKey, deviceID: deviceID, id: id)
+        let bytes = try exchange.seal(request, reply: false)
+        let payload = CompanionWire.encode(client.publicKey.x963Representation + bytes)
+        return (CompanionEnvelope(device_id: deviceID, request_id: id, payload: payload), exchange)
+    }
+}
+
+struct CompanionHostKey {
+    let deviceID: String
+    private let key = P256.KeyAgreement.PrivateKey()
+    var publicKey: String { CompanionWire.encode(key.publicKey.x963Representation) }
+
+    init(deviceID: String) { self.deviceID = deviceID }
+
+    func receive(_ payload: String, id: String) throws -> (request: CompanionRequest, exchange: CompanionExchange) {
+        guard UUID(uuidString: id) != nil else { throw CompanionWire.Failure.invalidFrame }
+        let bytes = try CompanionWire.decode(payload)
+        guard bytes.count >= 65 + 28, bytes.count <= 65 + 28 + 45_980 else { throw CompanionWire.Failure.invalidFrame }
+        let client = try CompanionWire.publicKey(bytes.prefix(65))
+        let exchange = try CompanionExchange(secret: key.sharedSecretFromKeyAgreement(with: client),
+            host: key.publicKey, client: client, deviceID: deviceID, id: id)
+        let request = try exchange.open(CompanionRequest.self, data: Data(bytes.dropFirst(65)), reply: false)
+        return (request, exchange)
+    }
+}
+
+struct CompanionExchange {
+    private let key: SymmetricKey
+    private let deviceID: String
+    private let id: String
+
+    fileprivate init(secret: SharedSecret, host: P256.KeyAgreement.PublicKey,
+                     client: P256.KeyAgreement.PublicKey, deviceID: String, id: String) {
+        key = secret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: Data(CompanionWire.version.utf8),
+            sharedInfo: host.x963Representation + client.x963Representation, outputByteCount: 32)
+        self.deviceID = deviceID
+        self.id = id
+    }
+
+    private func binding(reply: Bool) -> Data {
+        Data([CompanionWire.version, reply ? "reply" : "request", deviceID, id].joined(separator: "\n").utf8)
+    }
+
+    fileprivate func seal<T: Encodable>(_ object: T, reply: Bool) throws -> Data {
+        let bytes = try JSONEncoder().encode(object)
+        guard bytes.count <= (reply ? 46_000 : 45_980),
+              let combined = try AES.GCM.seal(bytes, using: key, authenticating: binding(reply: reply)).combined
+        else { throw CompanionWire.Failure.invalidFrame }
+        return combined
+    }
+
+    fileprivate func open<T: Decodable>(_ type: T.Type, data: Data, reply: Bool) throws -> T {
+        guard data.count <= (reply ? 46_000 : 45_980) + 28 else { throw CompanionWire.Failure.invalidFrame }
+        let box = try AES.GCM.SealedBox(combined: data)
+        let bytes = try AES.GCM.open(box, using: key, authenticating: binding(reply: reply))
         return try JSONDecoder().decode(type, from: bytes)
     }
 
-    func envelope(_ request: CompanionRequest) throws -> CompanionEnvelope {
-        let id = UUID().uuidString.lowercased()
-        return CompanionEnvelope(device_id: deviceID, request_id: id, payload: try seal(request, id: id, reply: false))
+    func sealReply(_ reply: CompanionReply) throws -> String { try CompanionWire.encode(seal(reply, reply: true)) }
+    func openReply(_ payload: String) throws -> CompanionReply {
+        try open(CompanionReply.self, data: CompanionWire.decode(payload), reply: true)
     }
 }

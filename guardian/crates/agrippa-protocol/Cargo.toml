@@ -14,3 +14,5 @@ aes-gcm.workspace = true
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 hkdf = "0.12"
+p256 = { version = "0.14", default-features = false, features = ["ecdh", "getrandom"] }
+zeroize = "1"

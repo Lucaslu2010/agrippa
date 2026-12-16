@@ -35,7 +35,7 @@ def check(app: Path, source: Path, development_python: Path):
                                      cwd=temporary, env=env, capture_output=True, text=True, timeout=90)
         assert help_result.returncode == 0, help_result.stderr[-2000:]
         assert 'Agrippa' in help_result.stdout or 'usage:' in help_result.stdout.lower(), 'launcher help missing'
-        script = ('import json,sys,ssl,sqlite3,ctypes,zlib,cryptography,openai,websockets; '
+        script = ('import json,sys,ssl,sqlite3,ctypes,zlib,cryptography,openai,anthropic,websockets; '
                   'from guardian_harness.runtime_identity import runtime_fingerprint; '
                   'print(json.dumps({"prefix":sys.prefix,"python":sys.executable,'
                   '"ca_count":len(ssl.create_default_context().get_ca_certs()),'

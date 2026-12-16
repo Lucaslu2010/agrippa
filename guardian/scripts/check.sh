@@ -10,6 +10,9 @@ cargo fmt --all -- --check
 echo "== Investigated security patch floors (offline, not a full advisory scan) =="
 python3 -I scripts/check-security-baseline.py
 
+echo "== Download verification tests (offline) =="
+python3 -I scripts/test-verify-agrippa-site.py
+
 echo "== Rust Clippy =="
 cargo clippy --locked --workspace --all-targets -- -D warnings
 
@@ -32,7 +35,7 @@ fi
 
 if command -v swiftc >/dev/null 2>&1 && [[ "$(uname -s)" == "Darwin" ]]; then
   echo "== macOS Swift typecheck =="
-  swiftc -typecheck -framework AppKit -framework Security -framework WebKit -framework UserNotifications native/macos/GuardianMode.swift native/macos/ConversationStore.swift native/macos/DesktopStore.swift native/macos/ManagedConversation.swift native/macos/CredentialVault.swift native/macos/GuardianApp.swift native/macos/HermesHarness.swift native/macos/HermesGateway.swift native/macos/AgrippaConnection.swift native/macos/CompanionProtocol.swift native/macos/CompanionHost.swift native/macos/main.swift
+  swiftc -typecheck -framework AppKit -framework Security -framework WebKit -framework UserNotifications native/macos/GuardianMode.swift native/macos/ConversationStore.swift native/macos/DesktopStore.swift native/macos/ManagedConversation.swift native/macos/CredentialVault.swift native/macos/PastedFiles.swift native/macos/ProjectTerminal.swift native/macos/ProjectBrowser.swift native/macos/GuardianApp.swift native/macos/AgrippaHarness.swift native/macos/AgrippaGateway.swift native/macos/AgrippaConnection.swift native/macos/CompanionProtocol.swift native/macos/CompanionHost.swift native/macos/main.swift
   echo "== Conversation migrations and native regressions =="
   bash scripts/test-conversation-store.sh
 else

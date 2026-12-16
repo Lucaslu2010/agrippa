@@ -1,0 +1,40 @@
+.preview-link {
+  display:inline-flex; padding:2px 4px; background:none; min-height:0; color:var(--secondary);
+  vertical-align:middle; border-radius:4px;
+}
+.preview-link .icon { width:14px; height:14px; }
+.web-bar { padding-inline:10px; gap:2px; }
+.web-bar > .bench-icon { width:27px; height:27px; min-height:27px; }
+.address { flex:1; display:flex; min-width:0; margin-inline:3px; align-items:center; border-radius:8px; background:var(--soft); padding-right:2px; }
+.address:focus-within { outline:2px solid var(--focus); }
+.address #web-address { flex:1; min-width:0; padding:5px 9px; border:0; outline:0; background:none; box-shadow:none; font-size:13px; }
+.address button.bench-icon { min-height:26px; width:26px; height:26px; }
+.origin-bar, .browser-note footer, .browser-note label { display:flex; flex-direction:row; gap:7px; align-items:center; }
+.origin-bar { padding:6px var(--panel-gutter); font-size:12px; border-bottom:1px solid var(--line); }
+.origin-bar span, .browser-note span { flex:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.origin-bar span { font-weight:500; }
+.origin-bar button { padding:5px 8px; font-size:12px; min-height:29px; }
+.origin-bar .annotate-button { display:inline-flex; align-items:center; gap:5px; }
+.origin-bar button[aria-pressed="true"], .browser-picking { color:var(--accent); background:var(--accent-soft); }
+.browser-space { min-height:0; flex:1; background:var(--soft); display:flex; align-items:stretch; justify-content:center; }
+.browser-mount { width:100%; background:var(--surface); }
+.browser-mount.narrow { max-width:390px; box-shadow:0 0 0 1px var(--line); }
+.browser-note { border-top:1px solid var(--line); padding:12px var(--panel-gutter); display:grid; grid-template-columns:minmax(0,1fr); gap:9px; font-size:13px; }
+.browser-note footer, .browser-note small { font-size:12px; color:var(--secondary); }
+.browser-note footer button { min-height:30px; padding:6px 10px; font-size:13px; }
+.browser-note textarea { font:inherit; padding:8px 10px; resize:vertical; min-height:54px; max-height:18vh; }
+.browser-stale { font-size:12px; color:var(--warning); }
+@container (max-width:540px) {
+  .bench-tab { font-size:12px; padding-inline:6px; gap:4px; }
+  .bench-bar nav { gap:2px; }
+  .bench-tab:not([aria-pressed=true]) .icon { display:none; }
+  .web-bar { padding-inline:7px; }
+}
+@container (max-width:438px) {
+  .bench-bar:lang(en) .bench-tab span { display:none; }
+  .bench-bar:lang(en) .bench-tab .icon { display:inline-block; }
+}
+@media (max-height:620px) {
+  .browser-note { padding-block:7px; gap:5px; }
+  .origin-bar { padding-block:3px; }
+}

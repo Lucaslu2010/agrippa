@@ -11,21 +11,45 @@ SITE = 'https://agrippa.wh1spered.com'
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def args(route):
+def args(route, retries=2):
     return ['curl', '--silent', '--show-error', '--fail', '--proto', '=https', '--connect-timeout', '15',
-            '--max-time', '420', '--retry', '2', '--retry-delay', '1', SITE + route]
+            '--max-time', '420', '--retry', str(retries), '--retry-delay', '1', SITE + route]
 
 
 def read(route):
     return subprocess.check_output(args(route))
 
 
+def verify_archive(item):
+    name, size = item['file'], item['bytes']
+    digest, total = hashlib.sha256(), 0
+    for _ in range(4):
+        # Only this loop can retry. curl cannot rewind stdout after a partial response.
+        cmd = args('/downloads/' + name, retries=0)
+        if total:
+            print('Resuming', name, 'at byte', total, flush=True)
+            cmd.extend(['--continue-at', str(total)])
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE) as response:
+            while chunk := response.stdout.read(512 * 1024):
+                total += len(chunk)
+                digest.update(chunk)
+            status = response.wait()
+        if status == 0 and total == size and digest.hexdigest() == item['sha256']:
+            print('Verified', name, total, digest.hexdigest(), flush=True)
+            return
+        # Preserve a prefix only for interrupted transfers, never after a checksum mismatch.
+        if status not in (18, 28, 56, 92) or total >= size:
+            digest, total = hashlib.sha256(), 0
+    raise RuntimeError('Download did not verify: ' + name)
+
+
 def main():
     directory = Path(sys.argv[1])
     if json.loads(read('/health')) != {'status': 'ok'}:
         raise RuntimeError('Site unavailable')
-    for file in ('index.html', 'app.js', 'style.css', 'chat.js', 'companion.js', 'mark.png', 'portrait.png'):
-        route = '/' if file == 'index.html' else '/' + file
+    routes = {'index.html': '/', 'client-metadata.json': '/oauth/client-metadata.json'}
+    for file in (*routes, 'app.js', 'style.css', 'chat.js', 'companion.js', 'mark.png', 'portrait.png'):
+        route = routes.get(file, '/' + file)
         response = read(route)
         expected = (ROOT / 'crates/agrippa-central/web' / file).read_bytes()
         if route == '/' and response != expected:
@@ -51,20 +75,7 @@ def main():
             raise ValueError('Invalid filename')
         if read('/downloads/' + name + '.sha256') != (directory / (name + '.sha256')).read_bytes():
             raise ValueError('Checksum document changed')
-        # Recreate the hash on retry so a partial first response cannot leak into the second.
-        for attempt in range(2):
-            cmd = args('/downloads/' + name)
-            cmd[cmd.index('--retry')+1] = '0'
-            with subprocess.Popen(cmd, stdout=subprocess.PIPE) as response:
-                h, total = hashlib.sha256(), 0
-                while chunk := response.stdout.read(512*1024):
-                    total += len(chunk)
-                    h.update(chunk)
-                if response.wait() == 0 and total == item['bytes'] and h.hexdigest() == item['sha256']:
-                    print('Verified', name, total, h.hexdigest(), flush=True)
-                    break
-        else:
-            raise RuntimeError('Download did not verify: ' + name)
+        verify_archive(item)
 
 
 if __name__ == '__main__':

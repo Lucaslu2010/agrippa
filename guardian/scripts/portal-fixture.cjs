@@ -16,7 +16,8 @@ async function until(test, name) {
   throw new Error('Timeout: ' + name);
 }
 
-async function fixture(deployed = false, binary = 'target/debug/agrippa-device', server = 'target/debug/agrippa-central') {
+async function fixture(deployed = false, binary = 'target/debug/agrippa-device', server = 'target/debug/agrippa-central',
+                       environment = require('../native/desktop/host/transport.cjs').environment) {
   const portProbe = createServer();
   portProbe.listen(0,'127.0.0.1');
   await once(portProbe,'listening');
@@ -27,7 +28,7 @@ async function fixture(deployed = false, binary = 'target/debug/agrippa-device',
   const root = mkdtempSync(join(tmpdir(),'agrippa-portal-'));
   const children = [];
   function start(bin,args=[],env={}) {
-    const child = spawn(bin,args,{env:{...require('../native/desktop/host/transport.cjs').environment(),HOME:root,USERPROFILE:root, ...env},stdio:['pipe','pipe','pipe']});
+    const child = spawn(bin,args,{env:{...environment(),HOME:root,USERPROFILE:root, ...env},stdio:['pipe','pipe','pipe']});
     child.on('error', err => console.error(err.code,bin));
     children.push(child);
     return child;
@@ -41,13 +42,13 @@ async function fixture(deployed = false, binary = 'target/debug/agrippa-device',
     const health = await fetch(origin + '/health');
     if (!health.ok) throw new Error('Local service failed');
   }
-  let code, device, peer, desktop, ready = false, n = 0;
-  async function pairHost(username,password) {
+  let publicKey, device, peer, desktop, advertised, n = 0;
+  async function startHost(username,password) {
     if (!deployed && !process.argv.includes('--swift-host')) {
-      const {pairDesktop} = require('../native/desktop/tests/paired-fixture.cjs');
-      const paired = await pairDesktop({root:join(root,'desktop'),origin,binary,username,password});
-      desktop = paired.desktop;
-      return paired.code;
+      const {startDesktop} = require('../native/desktop/tests/online-fixture.cjs');
+      const host = await startDesktop({root:join(root,'desktop'),origin,binary,username,password});
+      desktop = host.desktop;
+      return;
     }
     if (deployed && !/^agrippa_qa_[a-f0-9]{16}$/.test(username)) throw new Error('Disposable account required');
     const bridge = start(binary,['bridge','--disable-p2p']);
@@ -57,26 +58,36 @@ async function fixture(deployed = false, binary = 'target/debug/agrippa-device',
       if (event.event === 'state' && event.status === 'online') {
         if (!device) {
           device = event.device_id;
-          peer = start('build/agrippa-v3/tools/paired-fixture',[device]);
+          peer = start(join(process.env.AGRIPPA_TEST_TOOLS || 'build/agrippa-v3/tools','online-fixture'),[device]);
           createInterface({input:peer.stdout}).on('line',text => {
             const message = JSON.parse(text);
-            if (message.code) { code=message.code; send('companion_mode',{enabled:true}); }
+            if (Object.hasOwn(message,'public_key')) {
+              publicKey = message.public_key || null;
+              send('companion_mode',{public_key: publicKey});
+            }
             else send('companion_reply',message);
           });
         }
-        ready = event.devices?.some(d => d.id === device && d.chat_available);
+        advertised = event.devices?.find(d => d.id === device);
       }
       if (event.event === 'companion_request') peer.stdin.write(JSON.stringify({request_id:event.request_id,payload:event.payload})+'\n');
     });
     send('login',{username,password,server:origin,device_name:'Studio'});
-    await until(() => code && ready, 'paired device');
-    return code;
+    await until(() => advertised?.chat_available && advertised.chat_public_key === publicKey, 'online desktop');
+  }
+  async function setSharing(enabled) {
+    if (deployed) throw new Error('Sharing fixture is local only');
+    const current = () => desktop ? desktop.ui.agrippa.devices.find(d => d.id === desktop.ui.agrippa.device_id) : advertised;
+    if (desktop) await desktop.action('companion.setEnabled',{enabled});
+    else peer.stdin.write(JSON.stringify({sharing:enabled ? 'on' : 'off'})+'\n');
+    await until(() => current()?.online && current().chat_available === enabled &&
+      !!current().chat_public_key === enabled, 'chat directory update');
   }
   const close = () => {
     if (desktop) void desktop.close();
     for (const child of children) if (child.exitCode === null) child.kill('SIGTERM');
     rmSync(root,{recursive:true,force:true,maxRetries:6,retryDelay:250});
   };
-  return {origin,pairHost,close};
+  return {origin,startHost,setSharing,close};
 }
-module.exports = {fixture: (binary,server) => fixture(false,binary,server), deployedPeer: binary => fixture(true, binary)};
+module.exports = {fixture: (binary,server,environment) => fixture(false,binary,server,environment), deployedPeer: binary => fixture(true, binary)};

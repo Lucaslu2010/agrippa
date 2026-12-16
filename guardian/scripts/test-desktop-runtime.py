@@ -23,7 +23,7 @@ def check(root):
     print('Bundled Python',sys.version.split()[0],'SQLite',sqlite3.sqlite_version,sys.platform,flush=True)
     with tempfile.TemporaryDirectory(prefix='Agrippa 验收 ') as sandbox:
         home = private_dir(Path(sandbox) / 'home')
-        os.environ.update(GUARDIAN_HARNESS='1',GUARDIAN_HARNESS_HOME=str(home),HERMES_HOME=str(home),
+        os.environ.update(GUARDIAN_HARNESS='1',GUARDIAN_HARNESS_HOME=str(home),AGRIPPA_HOME=str(home),
                           HOME=str(home),USERPROFILE=str(home))
         target = home / 'probe'
         atomic_private(target,b'before')

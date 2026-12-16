@@ -33,7 +33,7 @@ struct GuardianVaultIntegrationTests {
                 rootKeyRead: { self.interactions.append($0); return self.root },
                 rootKeyCreate: { self.root = $0 })
         }
-        func app(_ store: DesktopStore, vault: CredentialVault? = nil, gateway: HermesGateway = HermesGateway()) -> AppDelegate {
+        func app(_ store: DesktopStore, vault: CredentialVault? = nil, gateway: AgrippaGateway = AgrippaGateway()) -> AppDelegate {
             AppDelegate(store: store, gateway: gateway, credentialVault: vault ?? self.vault, persist: { _ in },
                 modelNetwork: { request, completion in self.requests.append((request, completion)) },
                 codexVersionNetwork: { request, completion in completion(nil, nil, URLError(.notConnectedToInternet)) })
@@ -50,7 +50,7 @@ struct GuardianVaultIntegrationTests {
     static func storageAndRestart() throws {
         let f = Fixture(), saved = store()
         defer { try? FileManager.default.removeItem(at: f.directory) }
-        let gateway = HermesGateway()
+        let gateway = AgrippaGateway()
         let app = f.app(saved, gateway: gateway)
         let previousRuntime = gateway.currentCallbackValidator()
         require(f.interactions.isEmpty, "App construction touched Keychain")
@@ -75,6 +75,13 @@ struct GuardianVaultIntegrationTests {
         require(f.interactions.dropFirst(count).allSatisfy { !$0 }, "Restart requested interactive authorization")
         require(f.requests.last?.0.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic-first-key", "Restart lost saved credential")
         f.requests.last?.1(nil, nil, URLError(.notConnectedToInternet)); flush()
+        let legacy = f.app(saved, vault: reopened)
+        let secrets = legacy.runtimeSecretsForTesting()
+        let projection = AgrippaHarnessConfiguration.yaml(store: legacy.stateForTesting, credentialNames: Set((secrets ?? [:]).keys))
+        require(secrets?[AgrippaHarnessConfiguration.keyEnvironmentName(for: "fixture")] == "synthetic-first-key" &&
+                legacy.stateForTesting.providers.first?.hasCredential == nil &&
+                !projection.contains("agrippa_no_auth") && !projection.contains("synthetic-first-key"),
+                "A legacy saved API key was marked anonymous or copied into routing")
         f.failStorage = true
         let requestCount = f.requests.count
         app.handleAction("provider.credentials", payload: ["id": "fixture", "apiKey": "synthetic-rejected-key"])
@@ -130,16 +137,16 @@ struct GuardianVaultIntegrationTests {
     }
     static func privateRuntimeCredentials() throws {
         let f = Fixture(); try f.vault.authorize()
-        let gateway = HermesGateway()
+        let gateway = AgrippaGateway()
         let app = f.app(store("openai_codex", kind: "subscription"), gateway: gateway)
         app.configureRuntimeCallbacksForTesting()
         try f.vault.saveProvider("fixture", secret: #"{"access_token":"synthetic-original","refresh_token":"synthetic-refresh"}"#)
         let environment = app.runtimeSecretsForTesting()!
         let epoch = environment["GUARDIAN_HARNESS_CODEX_CREDENTIAL_EPOCH"]!
         require(environment["GUARDIAN_HARNESS_CODEX_PROVIDER_ID"] == "fixture" && UUID(uuidString: epoch) != nil, "Runtime credential binding missing")
-        var parser = HermesPrivateOutputParser(), ordinary = "", updates = 0
+        var parser = AgrippaPrivateOutputParser(), ordinary = "", updates = 0
         let tokens = ["access_token": "synthetic-rotated", "refresh_token": "synthetic-next-refresh"]
-        let frame = HermesPrivateOutputParser.prefix + (try JSONSerialization.data(withJSONObject: ["provider_id": "fixture", "credential_epoch": epoch, "tokens": tokens])) + Data([10])
+        let frame = AgrippaPrivateOutputParser.prefix + (try JSONSerialization.data(withJSONObject: ["provider_id": "fixture", "credential_epoch": epoch, "tokens": tokens])) + Data([10])
         // Fragment even the prefix/UTF-8; private lines must never reach normal output.
         for byte in frame {
             parser.consume(Data([byte]), normal: { ordinary += $0 }, credential: { update in

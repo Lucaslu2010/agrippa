@@ -1,11 +1,10 @@
 [package]
 name = "agrippa-device"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 
 [dependencies]
 anyhow = "1"
-aes-gcm.workspace = true
 rpassword = "7.4"
 zeroize = "1"
 agrippa-protocol = { path = "../agrippa-protocol" }
@@ -21,3 +20,12 @@ tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 uuid = { version = "1", features = ["v4"] }
 webrtc = "0.17.3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation-sys = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Time"] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+libc = "0.2"

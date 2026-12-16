@@ -115,7 +115,7 @@ def bundle(destination):
                'PYTHONNOUSERSITE': '1', 'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONPATH': str(destination / 'venv/lib' / ('python' + version) / 'site-packages'),
                'SSL_CERT_FILE': str(destination / 'python-site-packages/certifi/cacert.pem')}
         check = subprocess.run([str(executable), '-c',
-            'import ssl,sqlite3,ctypes,zlib,cryptography,openai,websockets; import sys; assert ssl.create_default_context().get_ca_certs(); print(sys.prefix)'],
+            'import ssl,sqlite3,ctypes,zlib,cryptography,openai,anthropic,websockets; import sys; assert ssl.create_default_context().get_ca_certs(); print(sys.prefix)'],
             cwd=temporary, env=env, text=True, capture_output=True, timeout=60)
         if check.returncode or check.stdout.strip() != str(runtime):
             raise RuntimeError('embedded Python smoke failed: ' + check.stderr[-2000:])

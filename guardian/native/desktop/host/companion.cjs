@@ -1,48 +1,61 @@
 'use strict';
 
-const {randomBytes, createCipheriv, createDecipheriv} = require('node:crypto');
+const {randomBytes, createECDH, hkdfSync, createCipheriv, createDecipheriv} = require('node:crypto');
 const {session, demand} = require('./storage.cjs');
-const {complete, visible, newID, revision} = require('./conversations.cjs');
+const {complete, setReplyText, visible, newID, revision} = require('./conversations.cjs');
+const {assignAutomaticTitle} = require('./titles.cjs');
 
-class Pairing {
-  #key;
-  constructor(device) {
-    this.device = device;
-    this.#key = randomBytes(32);
-    this.expires = Date.now() + 8 * 60 * 60 * 1000;
-    this.seen = new Map();
+const domain = 'agrippa-companion-v3';
+
+class CompanionHost {
+  #deviceID;
+  #agreement = createECDH('prime256v1');
+  #public = this.#agreement.generateKeys();
+  #seen = new Map();
+
+  constructor(deviceID) { this.#deviceID = deviceID; }
+  get publicKey() { return this.#public.toString('base64url'); }
+  close() {
+    this.#agreement = null;
+    this.#seen.clear();
   }
-  code() { return this.#key.toString('hex').toUpperCase().match(/.{4}/g).join('-'); }
-  close() { this.#key.fill(0); this.expires = 0; this.seen.clear(); }
-  binding(id,direction) {
-    return Buffer.from(['agrippa-companion-v2',direction,this.device,id].join('\n'));
+  #binding(id,direction) {
+    return Buffer.from([domain,direction,this.#deviceID,id].join('\n'));
   }
   receive(id,payload,perform) {
     const now = Date.now();
-    if (this.expires <= now || !newID(id) || typeof payload !== 'string' || payload.length > 61440) return '';
-    for (const [key,until] of this.seen) if (now >= until) this.seen.delete(key);
-    if (this.seen.has(id) || this.seen.size >= 2048) return '';
-    let message;
+    if (!this.#agreement || !newID(id) || typeof payload !== 'string' || payload.length > 61440) return '';
+    for (const [key,until] of this.#seen) if (now >= until) this.#seen.delete(key);
+    if (this.#seen.has(id) || this.#seen.size >= 2048) return '';
+
+    let secret, key;
     try {
       const raw = Buffer.from(payload,'base64url');
-      if (raw.length < 28) return '';
-      const decipher = createDecipheriv('aes-256-gcm',this.#key,raw.subarray(0,12),{authTagLength:16});
-      decipher.setAAD(this.binding(id,'request'));
+      const overhead = 65 + 12 + 16;
+      if (raw.length < overhead || raw.length - overhead > 45980 || raw[0] !== 4 ||
+          raw.toString('base64url') !== payload) return '';
+      const clientPublic = raw.subarray(0,65);
+      secret = this.#agreement.computeSecret(clientPublic);
+      key = Buffer.from(hkdfSync('sha256',secret,domain,Buffer.concat([this.#public,clientPublic]),32));
+      const decipher = createDecipheriv('aes-256-gcm',key,raw.subarray(65,77),{authTagLength:16});
+      decipher.setAAD(this.#binding(id,'request'));
       decipher.setAuthTag(raw.subarray(-16));
-      message = JSON.parse(Buffer.concat([decipher.update(raw.subarray(12,-16)),decipher.final()]));
+      const bytes = Buffer.concat([decipher.update(raw.subarray(77,-16)),decipher.final()]);
+      const message = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
+      this.#seen.set(id,now + 245000);
+      let result;
+      try {
+        result = Number.isSafeInteger(message?.issued) && Math.abs(now-message.issued) <= 120000 ?
+          perform(message) : {error:'clock'};
+      } catch (e) { result = {error:e?.code === 'storage' ? 'storage' : 'unavailable'}; }
+      const reply = Buffer.from(JSON.stringify(result));
+      if (reply.length > 46000 || !this.#agreement) return '';
+      const nonce = randomBytes(12);
+      const cipher = createCipheriv('aes-256-gcm',key,nonce,{authTagLength:16});
+      cipher.setAAD(this.#binding(id,'reply'));
+      return Buffer.concat([nonce,cipher.update(reply),cipher.final(),cipher.getAuthTag()]).toString('base64url');
     } catch { return ''; }
-    this.seen.set(id,now + 245000);
-    let result;
-    try {
-      result = Number.isSafeInteger(message.issued) && Math.abs(now-message.issued) <= 120000 ?
-        perform(message) : {error:'clock'};
-    } catch (e) { result = {error:e.code === 'storage' ? 'storage' : 'unavailable'}; }
-    const bytes = Buffer.from(JSON.stringify(result));
-    if (bytes.length > 46000) return '';
-    const nonce = randomBytes(12);
-    const cipher = createCipheriv('aes-256-gcm',this.#key,nonce,{authTagLength:16});
-    cipher.setAAD(this.binding(id,'reply'));
-    return Buffer.concat([nonce,cipher.update(bytes),cipher.final(),cipher.getAuthTag()]).toString('base64url');
+    finally { secret?.fill(0); key?.fill(0); }
   }
 }
 
@@ -63,7 +76,8 @@ function page(row, request, thread) {
     const bytes = Buffer.from(item.text);
     const end = limit ?? bytes.length;
     if (end > bytes.length || (end < bytes.length && (bytes[end] & 0xc0) === 0x80)) return {error:'changed'};
-    const line = {id:item.id, role:item.role, state:item.completion, text:bytes.subarray(0,end).toString()};
+    const line = {id:item.id, role:item.role, state:item.completion, text:bytes.subarray(0,end).toString(),
+      ...(item.timestampMs != null && {timestampMs:item.timestampMs})};
     const size = Buffer.byteLength(JSON.stringify(line));
     if (size + total > 38000 || messages.length >= 60) {
       if (messages.length) before = index + ':' + end;
@@ -100,9 +114,10 @@ function history(row) {
     if (bytes > 110000) {
       if (pairs.length) break;
       const text = excerpt(q.text,40000);
-      return [complete('user',text),complete('assistant',excerpt(a.text,110000-Buffer.byteLength(text)))];
+      return [complete('user',text,q.timestampMs),
+        complete('assistant',excerpt(a.text,110000-Buffer.byteLength(text)),a.timestampMs)];
     }
-    pairs.unshift(complete('user',q.text),complete('assistant',a.text));
+    pairs.unshift(complete('user',q.text,q.timestampMs),complete('assistant',a.text,a.timestampMs));
   }
   return pairs;
 }
@@ -127,10 +142,13 @@ class Companion {
     if (!['continue','send'].includes(request.action) || app.ui.transition.pending) return {error:'unavailable'};
     const text = typeof request.text === 'string' && request.text.trim();
     if (!text || Buffer.byteLength(text) > 16384 || !newID(request.messageID)) return {error:'invalid_text'};
-    const id = 'paired-' + request.messageID.toLowerCase();
-    const previous = sessions.find(r => r.textOnly && r.messages.some(m => m.id === id));
+    const messageID = request.messageID.toLowerCase();
+    const suffix = '-' + messageID;
+    const id = 'companion' + suffix;
+    const sameID = item => item.role === 'user' && item.id?.endsWith(suffix);
+    const previous = sessions.find(r => r.textOnly && r.messages.some(sameID));
     if (previous) {
-      return !previous.archived && previous.messages.some(m => m.id === id && m.text === text)
+      return !previous.archived && previous.messages.some(m => sameID(m) && m.text === text)
         ? {thread:this.thread(previous)} : {error:'changed'};
     }
     try { app.providers.ready(); } catch { return {error:'model'}; }
@@ -138,20 +156,21 @@ class Companion {
     if (source && app.turns.busy(source.id)) return {error:'busy'};
     if ((request.action === 'continue' && (!source || source.textOnly)) ||
         (request.action === 'send' && source && !source.textOnly)) return {error:'read_only'};
-    const row = source?.textOnly ? source : session([...text].slice(0,40).join(''));
+    const row = source?.textOnly ? source : {...session(app.untitled()),untitled:true};
     if (row !== source) {
       row.textOnly = true;
       if (source) row.messages = history(source);
       sessions.unshift(row);
     }
     const turns = history(row);
-    row.messages.push({...complete('user',text),id});
+    const user = {...complete('user',text,Date.now()),id};
     const reply = {...complete('assistant',''),completion:'streaming'};
-    row.messages.push(reply);
+    row.messages.push(user,reply);
+    assignAutomaticTitle(row);
     revision(row);
     app.progress(row.id,'thinking');
     app.commit();
-    void this.answer(row, reply, [...turns, complete('user', text)]);
+    void this.answer(row, reply, [...turns,user]);
     return {thread:this.thread(row)};
   }
   async answer(row, reply, lines) {
@@ -163,7 +182,7 @@ class Companion {
         messages:lines.map(m => ({role:m.role,content:m.text})),
       });
       demand(typeof response.text === 'string' && response.text.trim(), 'operation');
-      reply.text = response.text;
+      setReplyText(reply,response.text);
       reply.completion = 'complete';
     } catch {
       reply.completion = 'failed';
@@ -176,4 +195,4 @@ class Companion {
   }
 }
 
-module.exports = {Pairing,Companion,history,page};
+module.exports = {CompanionHost,Companion,history,page};

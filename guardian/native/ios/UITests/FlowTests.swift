@@ -59,15 +59,15 @@ final class FlowTests: XCTestCase {
         fill("password", "example")
         closeKeyboard()
         tap("sign-in")
-        _ = visible("pair-code")
-        screenshot("02-pair")
-        fill("pair-code", "0001-0203-0405-0607-0809-0A0B-0C0D-0E0F-1011-1213-1415-1617-1819-1A1B-1C1D-1E1F")
-        closeKeyboard()
-        tap("pair")
         _ = visible("thread-demo")
         screenshot("03-list")
         tap("thread-demo")
         XCTAssertTrue(app.staticTexts["周五只有 15 分钟，演示怎么安排？"].waitForExistence(timeout: 6))
+        for id in ["a", "b"] {
+            let clock = visible("message-time-" + id)
+            XCTAssertFalse(clock.label.isEmpty)
+            XCTAssertTrue(clock.isHittable)
+        }
         screenshot("04-read-portrait")
         fill("draft", "hello agrippa")
         device.orientation = .landscapeLeft
@@ -97,6 +97,8 @@ final class FlowTests: XCTestCase {
         let confirm = app.buttons["断开连接"].firstMatch
         XCTAssertTrue(confirm.waitForExistence(timeout: 5))
         confirm.tap()
-        _ = visible("pair-code")
+        _ = visible("connect")
+        tap("connect")
+        _ = visible("thread-demo")
     }
 }

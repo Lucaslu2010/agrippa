@@ -1,6 +1,6 @@
 # Agrippa central
 
-The Agrippa website and account service share one origin. This Rust binary serves the product pages, sessions, devices, encrypted synchronization and a live relay for signed-in clients. A paired desktop owns the conversation data. Nginx serves the verified archives and release manifest under `/downloads/`.
+The Agrippa website and account service share one origin. This Rust binary serves the product pages, sessions, devices, encrypted synchronization and a live relay for signed-in clients. The desktop owns the conversation data. Nginx serves the verified archives and release manifest under `/downloads/`.
 
 ## Run and configuration
 
@@ -40,7 +40,7 @@ Shared protocol types live in `agrippa-protocol`. Browser responses and the comp
 | GET | `/health` | `{ "status": "ok" }` |
 | GET | `/v1/ws` | WebSocket upgrade |
 | POST | `/v1/sync` | Authenticated account-scoped synchronization operations; see `agrippa-protocol/src/sync.rs` |
-| POST | `/v1/companion` | `{ device_id, request_id, payload }` → `{ payload }` for a live paired desktop |
+| POST | `/v1/companion` | `{ device_id, request_id, payload }` → `{ payload }` for a live desktop on the caller's account |
 | GET | `/` | Bilingual overview, downloads, registration, account and device management, chat |
 
 Usernames are ASCII-lowercased and must match `[a-z0-9_.-]{3,32}`. Passwords are 12–128 UTF-8 bytes, hashed with Argon2id and random per-password salts. Two password operations globally and one per resolved client IP are permitted; excess work returns 429 rather than queuing unbounded hashes. Both admissions remain held inside the blocking worker even if its HTTP future is cancelled. Signup, login and password change share a 12-attempt/60-second resolved-client-IP budget, including invalid credentials; the bounded map has 10,000 entries and monotonic windows. Users sharing a NAT share this quota; distributed DoS resistance is not claimed.
@@ -49,11 +49,15 @@ Session tokens are opaque, cryptographically random 32-byte values encoded as un
 
 Cookie-authenticated mutations require an `Origin` exactly matching `AGRIPPA_PUBLIC_ORIGIN`. Any supplied mismatched/null Origin is rejected, including for bearer requests and WebSocket upgrades. Native bearer requests with no Origin are allowed. Registration requires a single matching website Origin, rejects bearer authentication and requires same-origin fetch metadata when supplied. Native clients link to the website to create accounts. Device enrollment after sign-in is a separate operation. No CORS policy is enabled.
 
-### Paired text conversations
+### Same-account text conversations
 
-The desktop must enable sharing explicitly and announce it over its authenticated WebSocket. The web, iOS and terminal clients sign in independently. Companion v2 uses a fresh 32-byte AES-256-GCM key displayed as 64 hexadecimal digits. Spaces and hyphens are optional. After updating both clients, restart sharing and pair again. Short v1 codes are rejected. The relay knows the account, target, timing and envelope size. It has no pairing key or plaintext transcript. Requests time out after 12 seconds. The server checks the calling session and target connection again before releasing a reply.
+Connected desktops share chats by default for the signed-in account. **Settings → Connection → Turn off chat sharing** persists on this computer for that account. Turning it off removes the live key and cancels pending requests. Local-only mode never advertises a key. The directory returns `chat_available` and a temporary `chat_public_key` only for a live host. Clients open a sole available desktop directly and offer a choice when several are available.
 
-The [Windows and Linux host](../../native/desktop/host/companion.cjs) or [macOS host](../../native/macos/CompanionHost.swift) lists the current account's visible work and text conversations. Clients can list, read, start a text chat or continue a thread. Starting from a work session creates a text copy, preserving the original. The text model receives at most 20 recent complete exchanges from the work session and may receive excerpts of long content. Files, approvals, terminal actions and tool messages are outside the companion protocol. Pairing ends on disconnect or after eight hours.
+Companion v3 uses a temporary P-256 key on each desktop connection and a fresh client P-256 key per request. Keys use uncompressed SEC1 encoding. [HKDF-SHA256](https://www.rfc-editor.org/rfc/rfc5869.html) derives 32 bytes from the ECDH secret with salt `agrippa-companion-v3` and the concatenated host and client public keys as context. AES-256-GCM authenticates the protocol label, direction, device ID and request ID, joined with line feeds. The unpadded base64url request holds the client public key, 12-byte nonce, ciphertext and 16-byte tag. The reply omits the public key and uses an independent nonce. The request and reply plaintext limits are 45,980 and 46,000 bytes.
+
+The account service authenticates the device directory and authorizes requests. Every signed-in session for this account can use an enabled desktop. This design trusts the service to deliver the correct public keys and enforce account membership. The relay sees device identifiers, timing, public keys and lengths. It stores no chat keys or transcripts. Requests time out after 12 seconds. Before returning an answer, the service verifies the caller's session, desktop connection and current sharing generation.
+
+The [Windows and Linux host](../../native/desktop/host/companion.cjs) or [macOS host](../../native/macos/CompanionHost.swift) lists the current account's visible work and text conversations. Clients can list, read, start a text chat or continue a thread. Starting from a work session creates a text copy, preserving the original. The text model receives at most 20 recent complete exchanges from the work session and may receive excerpts of long content. Files, approvals, terminal actions and tool messages are outside the companion protocol. Disconnecting discards the host key. An enabled desktop advertises a new key on reconnect.
 
 ### Synchronization
 
@@ -61,9 +65,22 @@ The [Windows and Linux host](../../native/desktop/host/companion.cjs) or [macOS 
 
 Operations cover session creation, listing, retrieval and leases; snapshot publication and retrieval; bounded encrypted blob storage; event polling; extension publication; and account device-key registration and sharing. The server applies account-scoped limits and stores synchronization data separately from its live WebSocket relay. See `agrippa-central/src/sync.rs` for operation payloads and limits. Synchronization is not arbitrary remote execution.
 
+#### Model transfer authorization
+
+Version 0.3.1 adds a single-use authorization table and two device-signed operations on the existing `POST /v1/sync` route. The application verifies the current password under the same per-IP and Argon2 limits used by sign-in. It checks the device signature before password verification and rechecks the session, key and password hash inside the issuing transaction. Keep TLS and the existing trusted client IP configuration on this route. Never log request bodies.
+
+- `model.authorize` binds a short-lived grant to a source session and a specific pair of signing devices on the same account. Only the SHA-256 digest, bindings and expiration are stored. A newer unconsumed grant for the same pair replaces the previous one.
+- `model.consume` requires the receiving device's signature and consumes the matching grant in a single database transaction. Grants expire after 120 seconds. Session and device deletion cascade to outstanding grants.
+
+The device helper keeps both operations outside its general runtime RPC. The desktop receives an opaque local handle for at most 30 seconds. The model package travels over the encrypted peer transport following authorization. A receiving host must explicitly enable `bridge --model-vault` and keep the `model_sync_incoming` event on the private pipe. Only the destination host can confirm that the vault and provider metadata were saved. Transfers use bounded 10 KiB chunks and a 90 second transfer timeout. See [user instructions and constraints](../../docs/model-sync.md).
+
+Run `cargo build --locked -p agrippa-device -p agrippa-central` followed by `node scripts/test-agrippa-model-sync.cjs` for a local round trip with synthetic credentials. The [client suite](../../scripts/check-agrippa-clients.sh) also runs browser interaction checks and a Swift peer on macOS.
+
+#### Archive grants
+
 Archive grants use [X-Wing HPKE](https://cryptography.io/en/50.0.1/hazmat/primitives/hpke/) with ML-KEM-768 and X25519, HKDF-SHA256 and AES-256-GCM. The device signs each grant with its Ed25519 archive signing key. Central pins the upgrade to the previous public key and existing signing key. It serves only verified v2 grants. The `key.envelopes` operation returns at most 20 grants per page. Supply the returned `next` pair as `after` until `next` is null.
 
-Old clients cannot enroll with the upgraded service; coordinate upgrades of the service and clients.
+Old clients cannot enroll with the upgraded service; back up keys and coordinate service and client upgrades.
 
 ### Device registration
 
@@ -78,7 +95,7 @@ Challenges last 60 seconds, bind to both account and session, and are consumed o
 
 1. Server sends `ServerFrame::Challenge { challenge }`.
 2. Within 10 seconds, client sends `ClientFrame::Auth { token, device_id, proof }`. Sign **exactly** `websocket_message(device_id, challenge)`. The session and registered device must belong to the same account.
-3. Server sends `Ready { account, device_id, stun_urls }`, then account-only `Presence { devices }`.
+3. Server sends `Ready { account, device_id, stun_urls, desktop_protocol }`, then account-only `Presence { devices }`. Protocol 2 supports hybrid sync and account-based chat sharing. When the field is missing or below 2, the desktop helper reports `upgrade_required: true` and keeps sign-in, device listing and ping available. It pauses sync and chat sharing until it reconnects to a compatible server.
 4. `Signal` and `Relay` are delivered only to an online device belonging to that account. The server supplies `from`; incoming owner/from fields are never authoritative. Offline, nonexistent and foreign targets get the identical `Error { code: "unavailable", message: "Device unavailable" }`. There is no offline queue.
 5. `Relay.envelope` is opaque: the central neither decrypts nor validates peer payload content.
 
@@ -100,6 +117,6 @@ cargo clippy --locked -p agrippa-central --all-targets -- -D warnings
 
 Integration tests run real HTTP/WebSocket handlers on ephemeral loopback ports with temporary databases. Coverage includes account isolation, trusted sender assignment, same-account signals/opaque relays, generic foreign/offline errors, Argon2 salts, digest-only storage, private filesystem modes, cookie CSRF, session/challenge binding and expiry, registration/signature and challenge replay rejection, immutable device ID claims, device caps, logout/device revocation, stale-connection cleanup, WebSocket challenge replay and authentication deadline, frame size/format rejection, rate limiting, CSP and persistence.
 
-Run one central process per SQLite database because online routing is process-local. This release supports changing a known password. It has no forgotten-password recovery or TURN server. Live requests need the paired computer online. The synchronization API is separate and persists bounded encrypted data.
+Run one central process per SQLite database because online routing is process-local. This release supports changing a known password. It has no forgotten-password recovery or TURN server. Live requests need an online desktop with sharing enabled. The synchronization API is separate and persists bounded encrypted data.
 
-HTTPS, browser cookie behavior, device interoperability, high-load operation, prolonged idle and cross-network connectivity require separate environment-specific validation.
+HTTPS, browser cookies, device interoperability, high-load operation, prolonged idle and cross-network connectivity require separate environment-specific validation.

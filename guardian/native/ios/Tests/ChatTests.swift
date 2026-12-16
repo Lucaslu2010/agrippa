@@ -8,13 +8,11 @@ final class ChatTests: XCTestCase {
         await model.start()
         XCTAssertEqual(model.stage, .login)
         await model.login(" studio ", password: "example")
-        await model.findDevices()
-        if let device = model.shareable.first { await model.pair(device, code: PreviewDesktop.code) }
         XCTAssertEqual(model.stage, .inbox)
         return model
     }
 
-    func testPairAndRegisterDestination() async {
+    func testSignInOpensTheOnlyDesktop() async {
         XCTAssertEqual(AgrippaSite.register.host, "agrippa.wh1spered.com")
         XCTAssertEqual(AgrippaSite.register.fragment, "register")
         let model = ChatModel(transport: PreviewDesktop(), storage: PreviewStorage())
@@ -23,21 +21,53 @@ final class ChatTests: XCTestCase {
         XCTAssertEqual(model.stage, .login)
         XCTAssertNotNil(model.warning)
         await model.login("studio", password: "example")
+        XCTAssertEqual(model.stage, .inbox)
+        XCTAssertEqual(model.host?.name, "Studio")
+        model.disconnect()
         await model.findDevices()
-        guard let device = model.shareable.first else { return XCTFail("no device") }
-        for code in ["short", String(repeating: "a", count: 32), String(repeating: "g", count: 64)] {
-            await model.pair(device, code: code)
-            XCTAssertEqual(model.stage, .devices)
-            XCTAssertNil(model.host)
-            XCTAssertTrue(model.warning?.contains("64") == true)
-        }
-        await model.pair(device, code: String(repeating: "a", count: 64))
         XCTAssertEqual(model.stage, .devices)
-        XCTAssertNil(model.host)
-        XCTAssertEqual(model.warning, message(for: ServiceIssue("pairing_required")))
-        await model.pair(device, code: PreviewDesktop.code)
+        guard let desktop = model.shareable.first else { return XCTFail("Missing desktop") }
+        await model.connect(desktop)
         XCTAssertEqual(model.threads.count, 2)
         XCTAssertNil(model.warning)
+    }
+
+    func testMultipleDesktopsRequireAChoiceAndInvalidAdvertisementsAreHidden() async throws {
+        let desktop = PreviewDesktop()
+        let other = CompanionHostKey(deviceID: "other")
+        await desktop.addDevice(MobileDevice(id: "other", name: "Laptop", online: true,
+                                             chat_available: true, chat_public_key: other.publicKey))
+        for (online, available, key) in [(false, true, other.publicKey), (true, false, other.publicKey),
+                                         (true, true, ""), (true, true, String(repeating: "A", count: 87))] {
+            await desktop.addDevice(MobileDevice(id: "hidden", name: "Hidden", online: online,
+                                                 chat_available: available, chat_public_key: key))
+        }
+        let model = ChatModel(transport: desktop, storage: PreviewStorage())
+        await model.start()
+        await model.login("studio", password: "example")
+        XCTAssertEqual(model.stage, .devices)
+        XCTAssertEqual(model.shareable.map(\.id), ["desktop", "other"])
+        await model.connect(try XCTUnwrap(model.shareable.first))
+        XCTAssertEqual(model.host?.name, "Studio")
+        XCTAssertEqual(model.threads.count, 2)
+    }
+
+    func testReconnectAndStopSharing() async {
+        let desktop = PreviewDesktop()
+        let model = await setupModel(desktop)
+        let oldKey = model.host?.chat_public_key
+        await desktop.setSharing(false)
+        await desktop.setSharing(true)
+        await model.refresh()
+        XCTAssertEqual(model.stage, .inbox)
+        XCTAssertNotEqual(model.host?.chat_public_key, oldKey)
+        XCTAssertEqual(model.threads.count, 2)
+        await desktop.setSharing(false)
+        await model.refresh()
+        XCTAssertEqual(model.stage, .devices)
+        XCTAssertTrue(model.threads.isEmpty)
+        XCTAssertTrue(model.shareable.isEmpty)
+        XCTAssertNil(model.host)
     }
 
     func testReadContinueAndIdempotentRetry() async {
@@ -153,15 +183,15 @@ final class ChatTests: XCTestCase {
         XCTAssertTrue(model.threads.isEmpty)
     }
 
-    func testSessionRestoresWithoutRestoringPairing() async throws {
+    func testSessionRestoresAndReopensDesktopWithoutDrafts() async throws {
         let peer = PreviewDesktop(), cache = PreviewStorage()
         let previous = await setupModel(peer, cache)
         previous.draft = "unsent"
         let model = ChatModel(transport: peer, storage: cache)
         await model.start()
-        XCTAssertEqual(model.stage, .devices)
+        XCTAssertEqual(model.stage, .inbox)
         XCTAssertTrue(model.draft.isEmpty)
-        XCTAssertNil(model.host)
+        XCTAssertEqual(model.host?.name, "Studio")
         await model.logout()
         let loggedOut = await peer.didLogout
         XCTAssertTrue(loggedOut)

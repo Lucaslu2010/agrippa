@@ -381,6 +381,7 @@ impl Fixture {
             account,
             device_id,
             stun_urls,
+            desktop_protocol,
         } = next_frame(&mut ws).await
         else {
             panic!("Ready must precede presence/heartbeat")
@@ -388,6 +389,7 @@ impl Fixture {
         assert_eq!(account.id, auth.account.id);
         assert_eq!(device_id, device.id);
         assert_eq!(stun_urls, vec!["stun:127.0.0.1:3478"]);
+        assert_eq!(desktop_protocol, agrippa_protocol::DESKTOP_PROTOCOL);
         ws
     }
 }
@@ -905,6 +907,38 @@ async fn expired_session_closes_socket_and_denies_http() {
 }
 
 #[tokio::test]
+async fn desktop_client_metadata_is_public_and_matches_the_runtime() {
+    let f = Fixture::new().await;
+    let response = f
+        .client
+        .get(format!("{}/oauth/client-metadata.json", f.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let metadata: Value = response.json().await.unwrap();
+    assert_eq!(
+        metadata["client_id"],
+        "https://agrippa.wh1spered.com/oauth/client-metadata.json"
+    );
+    assert_eq!(metadata["client_name"], "Agrippa Runtime");
+    assert_eq!(
+        metadata["logo_uri"],
+        "https://agrippa.wh1spered.com/mark.png"
+    );
+    assert_eq!(metadata["token_endpoint_auth_method"], "none");
+    let callbacks = metadata["redirect_uris"].as_array().unwrap();
+    assert_eq!(callbacks.len(), 10);
+    assert!(callbacks.iter().all(|uri| {
+        let uri = reqwest::Url::parse(uri.as_str().unwrap()).unwrap();
+        matches!(uri.host_str(), Some("localhost" | "127.0.0.1"))
+            && uri.path() == "/callback"
+            && matches!(uri.port(), Some(27890..=27894))
+    }));
+}
+
+#[tokio::test]
 async fn malformed_binary_oversize_and_web_security_headers() {
     let f = Fixture::new().await;
     let a = f.register("alice").await;
@@ -1320,7 +1354,7 @@ async fn website_only_registration_password_and_device_management() {
 }
 
 #[tokio::test]
-async fn companion_is_opt_in_account_scoped_and_bound_to_the_live_device() {
+async fn companion_is_account_scoped_and_bound_to_the_live_desktop_key() {
     let f = Fixture::new().await;
     let a = f.register("alice").await;
     let b = f.register("bob").await;
@@ -1330,19 +1364,27 @@ async fn companion_is_opt_in_account_scoped_and_bound_to_the_live_device() {
     let send_text = |token: &str| {
         f.client.post(format!("{}/v1/companion",f.url))
         .bearer_auth(token)
-        .json(&json!({"device_id":device.id,"request_id":uuid::Uuid::new_v4().to_string(),"payload":"A".repeat(64)}))
+        .json(&json!({"device_id":device.id,"request_id":uuid::Uuid::new_v4().to_string(),"payload":"A".repeat(128)}))
     };
     assert_eq!(
         send_text(&a.token).send().await.unwrap().status(),
         StatusCode::NOT_FOUND
     );
-    send(&mut ws, &ClientFrame::CompanionMode { enabled: true }).await;
+    let public =
+        "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU";
+    let enable = ClientFrame::CompanionMode {
+        public_key: Some(public.to_owned()),
+    };
+    send(&mut ws, &enable).await;
     next_matching(
         &mut ws,
         |frame| matches!(frame,ServerFrame::Presence{devices} if devices[0].chat_available),
     )
     .await;
-    assert!(f.devices(&a).await.devices[0].chat_available);
+    let advertised = &f.devices(&a).await.devices[0];
+    assert!(advertised.online && advertised.chat_available);
+    assert_eq!(advertised.chat_public_key.as_deref(), Some(public));
+    assert!(f.devices(&b).await.devices.is_empty());
     assert_eq!(
         send_text(&b.token).send().await.unwrap().status(),
         StatusCode::NOT_FOUND
@@ -1358,7 +1400,7 @@ async fn companion_is_opt_in_account_scoped_and_bound_to_the_live_device() {
     else {
         unreachable!()
     };
-    assert_eq!(payload, "A".repeat(64));
+    assert_eq!(payload, "A".repeat(128));
     send(
         &mut ws,
         &ClientFrame::CompanionReply {
@@ -1376,10 +1418,44 @@ async fn companion_is_opt_in_account_scoped_and_bound_to_the_live_device() {
         matches!(frame, ServerFrame::CompanionRequest { .. })
     })
     .await;
-    send(&mut ws, &ClientFrame::CompanionMode { enabled: false }).await;
+    send(&mut ws, &ClientFrame::CompanionMode { public_key: None }).await;
     assert_eq!(
         pending.await.unwrap().unwrap().status(),
         StatusCode::NOT_FOUND
     );
-    assert!(!f.devices(&a).await.devices[0].chat_available);
+    let disabled = &f.devices(&a).await.devices[0];
+    assert!(disabled.online && !disabled.chat_available && disabled.chat_public_key.is_none());
+    assert_eq!(
+        send_text(&a.token).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+
+    send(&mut ws, &enable).await;
+    next_matching(
+        &mut ws,
+        |frame| matches!(frame, ServerFrame::Presence{devices} if devices[0].chat_available),
+    )
+    .await;
+    let invalidated = tokio::spawn(send_text(&a.token).send());
+    next_matching(&mut ws, |frame| {
+        matches!(frame, ServerFrame::CompanionRequest { .. })
+    })
+    .await;
+    send(
+        &mut ws,
+        &ClientFrame::CompanionMode {
+            public_key: Some("BA".to_owned() + &"A".repeat(85)),
+        },
+    )
+    .await;
+    next_matching(
+        &mut ws,
+        |frame| matches!(frame, ServerFrame::Presence{devices} if !devices[0].chat_available),
+    )
+    .await;
+    assert_eq!(
+        invalidated.await.unwrap().unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(f.devices(&a).await.devices[0].chat_public_key.is_none());
 }

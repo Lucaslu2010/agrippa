@@ -103,6 +103,7 @@ impl Api {
         &self,
         method: reqwest::Method,
         path: &str,
+        operation: &'static str,
         token: Option<&str>,
         body: Option<serde_json::Value>,
     ) -> Result<T> {
@@ -121,8 +122,26 @@ impl Api {
             .await
             .map_err(|_| anyhow::anyhow!("central request failed"))?;
         let status = response.status();
+        if operation == "model.authorize" {
+            match status {
+                reqwest::StatusCode::UNPROCESSABLE_ENTITY => bail!("model_password"),
+                reqwest::StatusCode::TOO_MANY_REQUESTS => bail!("model_rate"),
+                reqwest::StatusCode::BAD_REQUEST => bail!("model_upgrade"),
+                reqwest::StatusCode::NOT_FOUND => bail!("model_offline"),
+                _ => {}
+            }
+        }
         if status == reqwest::StatusCode::UNAUTHORIZED {
             bail!("session expired; login required");
+        }
+        if status == reqwest::StatusCode::BAD_REQUEST {
+            let advice = match operation {
+                "sign-in" => "Use your Agrippa username and a password of 12–128 bytes.",
+                "key.register" => "Check the system clock and update Agrippa and Central.",
+                "chat sharing" => "Update both devices and reconnect.",
+                _ => "Check your connection and update Agrippa.",
+            };
+            bail!("Agrippa Central rejected {operation} (HTTP 400). {advice}");
         }
         if !status.is_success() {
             bail!("central returned HTTP {}", status.as_u16());
@@ -145,28 +164,47 @@ impl Api {
         self.request(
             reqwest::Method::POST,
             "/auth/login",
+            "sign-in",
             None,
             Some(serde_json::to_value(credentials)?),
         )
         .await
     }
     pub async fn me(&self, token: &str) -> Result<Account> {
-        self.request(reqwest::Method::GET, "/me", Some(token), None)
-            .await
+        self.request(
+            reqwest::Method::GET,
+            "/me",
+            "session check",
+            Some(token),
+            None,
+        )
+        .await
     }
     pub async fn devices(&self, token: &str) -> Result<Vec<Device>> {
         Ok(self
-            .request::<DeviceList>(reqwest::Method::GET, "/devices", Some(token), None)
+            .request::<DeviceList>(
+                reqwest::Method::GET,
+                "/devices",
+                "device list",
+                Some(token),
+                None,
+            )
             .await?
             .devices)
     }
-    pub async fn paired_text(&self, token: &str, body: serde_json::Value) -> Result<String> {
+    pub async fn companion_text(&self, token: &str, body: serde_json::Value) -> Result<String> {
         #[derive(Deserialize)]
         struct Reply {
             payload: String,
         }
         Ok(self
-            .request::<Reply>(reqwest::Method::POST, "/companion", Some(token), Some(body))
+            .request::<Reply>(
+                reqwest::Method::POST,
+                "/companion",
+                "chat sharing",
+                Some(token),
+                Some(body),
+            )
             .await?
             .payload)
     }
@@ -182,6 +220,7 @@ impl Api {
             .request(
                 reqwest::Method::POST,
                 "/devices/challenge",
+                "device challenge",
                 Some(token),
                 Some(serde_json::json!({})),
             )
@@ -198,6 +237,7 @@ impl Api {
         self.request(
             reqwest::Method::POST,
             "/devices",
+            "device registration",
             Some(token),
             Some(serde_json::to_value(registration)?),
         )
@@ -229,9 +269,60 @@ impl Api {
             "key.share",
             "key.envelopes",
         ];
-        if !OPERATIONS.contains(&operation.as_str()) || !payload.is_object() {
+        let Some(&label) = OPERATIONS
+            .iter()
+            .find(|&&label| label == operation)
+            .filter(|_| payload.is_object())
+        else {
             bail!("invalid sync operation or payload");
+        };
+        self.signed_sync(credentials, label, payload).await
+    }
+
+    // These methods never go through the runtime's general-purpose sync RPC.
+    pub async fn authorize_models(
+        &self,
+        credentials: &StoredCredentials,
+        recipient: &str,
+        password: String,
+    ) -> Result<String> {
+        let reply = self
+            .signed_sync(
+                credentials,
+                "model.authorize",
+                serde_json::json!({"recipient":recipient,"password":password}),
+            )
+            .await?;
+        reply["grant"]
+            .as_str()
+            .filter(|g| g.len() == 43)
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("model_upgrade"))
+    }
+    pub async fn accept_models(
+        &self,
+        credentials: &StoredCredentials,
+        sender: &str,
+        grant: &str,
+    ) -> Result<()> {
+        let reply = self
+            .signed_sync(
+                credentials,
+                "model.consume",
+                serde_json::json!({"sender":sender,"grant":grant}),
+            )
+            .await?;
+        if reply["accepted"] != true {
+            bail!("model_unauthorized")
         }
+        Ok(())
+    }
+    async fn signed_sync(
+        &self,
+        credentials: &StoredCredentials,
+        label: &'static str,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value> {
         let identity = Identity::from_seed(&credentials.seed)?;
         let mut request = SyncRequest {
             device_id: credentials.device_id.clone(),
@@ -240,7 +331,7 @@ impl Api {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_millis()
                 .try_into()?,
-            operation,
+            operation: label.to_owned(),
             payload,
             proof: String::new(),
         };
@@ -248,6 +339,7 @@ impl Api {
         self.request(
             reqwest::Method::POST,
             "/sync",
+            label,
             Some(&credentials.token),
             Some(serde_json::to_value(request)?),
         )

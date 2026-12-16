@@ -1,0 +1,28 @@
+.terminal-island { position:fixed; z-index:5; overflow:hidden; background:var(--surface); user-select:text; }
+.terminal-island[hidden] { display:none; }
+.terminal-island .xterm .xterm-viewport { background-color:var(--surface); }
+.terminal-island .xterm { height:100%; padding:0; }
+.terminal-island .xterm-helper-textarea { border:0; padding:0; box-shadow:none; min-height:0; }
+.terminal-island .xterm-screen { user-select:none; }
+.terminal-mount { min-height:0; flex:1; margin:0 6px 6px var(--panel-gutter); }
+.terminal-bar { gap:5px; }
+.terminal-bar .bench-switch { min-width:32px; max-width:42%; overflow:auto; scrollbar-width:none; }
+.terminal-bar .bench-switch button { flex:none; }
+.terminal-state { margin-inline:auto 6px; white-space:nowrap; font-size:12px; }
+.terminal-origin { display:flex; align-items:center; gap:7px; padding:11px var(--panel-gutter); color:var(--secondary); font-size:12px; }
+.terminal-origin span, .terminal-origin strong { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.terminal-origin span { max-width:55%; }
+.terminal-origin strong { font-weight:500; color:var(--ink); }
+.terminal-footer > span { margin-right:auto; }
+.terminal-review { padding:14px var(--panel-gutter); background:var(--bg); display:grid; gap:9px; font-size:13px; border-top:1px solid var(--line); }
+.terminal-review label { color:var(--secondary); font-size:12px; }
+.terminal-review textarea { width:100%; font:13px/1.5 var(--code-font); max-height:20vh; resize:vertical; }
+.terminal-review footer { display:flex; align-items:center; gap:7px; justify-content:flex-end; flex-wrap:wrap; }
+.terminal-review footer label { display:flex; flex-direction:row; align-items:center; gap:5px; margin-inline-end:auto; }
+.terminal-review footer button { padding:6px 10px; font-size:13px; min-height:31px; }
+.terminal-review input[type=checkbox] { width:16px; height:16px; margin:0; }
+@container (max-width:370px) {
+  .terminal-bar .bench-switch { max-width:30%; }
+  .terminal-footer { gap:5px; }
+  .terminal-footer > span { width:100%; }
+}

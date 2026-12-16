@@ -3,6 +3,21 @@
 const fs = require('node:fs');
 const {join,dirname} = require('node:path');
 const {createCipheriv,createDecipheriv,randomBytes,randomUUID} = require('node:crypto');
+const {assignAutomaticTitle} = require('./titles.cjs');
+const {effortLevels,orderedEfforts} = require('../GuardianUI/effort.js');
+
+function supportsEffort(provider, model, effort) {
+  return typeof effort === 'string' && effortLevels(provider,model).includes(effort);
+}
+function modelEfforts(value, providers) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const byID = new Map(providers.map(provider => [provider.id,provider]));
+  return Object.fromEntries(Object.entries(value).filter(([key,effort]) => {
+    const slash = key.indexOf('/');
+    const provider = byID.get(key.slice(0,slash));
+    return slash > 0 && slash < key.length - 1 && provider && supportsEffort(provider,key.slice(slash+1),effort);
+  }));
+}
 
 function fault(code, detail) {
   return Object.assign(new Error(code), {code, detail});
@@ -152,6 +167,32 @@ class Vault {
       this.#data = next;
     });
   }
+  // Serialize the sealed write with credential rotation. Only newly allocated
+  // provider IDs may be inserted. Publish metadata after the vault is durable.
+  addProviders(entries,commit) {
+    return this.#enqueue(async () => {
+      demand(this.status === 'ready' && !this.transient,'vault');
+      const next = {...this.#data};
+      for (const [id,value] of entries) {
+        demand(/^[a-f0-9-]{36}$/i.test(id) && !Object.hasOwn(next,id),'vault');
+        next[id] = structuredClone(value);
+      }
+      if (!entries.size) return commit();
+      const previous = read(this.file);
+      try { await saveVault(this.file,this.storage,next); }
+      catch { throw fault('vault'); }
+      try {
+        commit();
+        this.#data = next;
+      } catch (error) {
+        try {
+          if (previous) atomic(this.file,previous,'.vault-');
+          else fs.unlinkSync(this.file);
+        } catch { this.status = 'error'; throw fault('vault'); }
+        throw error;
+      }
+    });
+  }
   flush() { return this.#tail; }
 }
 
@@ -163,25 +204,30 @@ function emptyHistory(title) {
   const initial = {...session(title),untitled:true};
   return {sessions:[initial], selectedSessionID:initial.id, openSessionIDs:[initial.id],
     sideTasks:[], selectedSideTaskID:null, memories:[], skills:[], activities:[],
-    conversationIntents:[], hatchReceipts:[], pairedReceipts:[]};
+    conversationIntents:[], hatchReceipts:[]};
 }
 function initial() {
   return {version:1,mode:'localOnly', providers:[], modelHierarchy:[],
     preferences:{language:'System', appearance:'system', density:'comfortable',
       singleModelMode:true, singleModel:null, autoMode:false, notifications:false,
-      reducedMotion:false, approvalReviewerHierarchy:[]},
+      reducedMotion:false, approvalReviewerHierarchy:[], modelEfforts:{}},
     capabilities:{files:true,terminal:true,memory:true,skills:true}, profiles:{}, devices:{}};
 }
 function recover(history) {
+  const excludedMessages = new Set(history.conversationIntents.filter(intent=>
+    intent.revisionRequest || intent.purpose === 'summary').map(intent=>intent.userMessageID).filter(Boolean));
   for (const row of history.sessions) {
     row.followUps.after = null;
     for (const message of row.messages) {
       if (message.completion === 'streaming') message.completion = 'failed';
     }
+    assignAutomaticTitle(row,excludedMessages);
   }
   for (const intent of history.conversationIntents) {
     if (!['complete','failed'].includes(intent.status)) {
       intent.status = intent.kind === 'text' ? 'failed' : 'unknown';
+      if (intent.canSteer) intent.canSteer = false;
+      for (const note of intent.steers || []) if (note.status === 'pending') note.status = 'unknown';
     }
   }
   for (const task of history.sideTasks) {
@@ -197,13 +243,25 @@ class Store {
     const saved = read(this.file);
     this.data = saved === null ? initial() : JSON.parse(saved.toString('utf8'));
     demand(this.data.version === 1 && this.data.profiles && Array.isArray(this.data.providers),'storage');
+    for (const provider of this.data.providers) {
+      const levels = provider.reasoningLevels;
+      if (levels && typeof levels === 'object' && !Array.isArray(levels)) {
+        const entries = Object.entries(levels).filter(([model,value]) => provider.models.includes(model) && Array.isArray(value));
+        if (entries.length) {
+          provider.reasoningLevels = Object.fromEntries(entries.map(([model,value]) => [model,orderedEfforts(value)]));
+          continue;
+        }
+      }
+      delete provider.reasoningLevels;
+    }
+    this.data.preferences.modelEfforts = modelEfforts(this.data.preferences.modelEfforts,this.data.providers);
     for (const history of Object.values(this.data.profiles)) recover(history);
     this.locked = false;
     this.save();
   }
-  save() {
+  save(data = this.data) {
     demand(!this.locked,'storage');
-    try { atomic(this.file, JSON.stringify(this.data)); }
+    try { atomic(this.file, JSON.stringify(data)); }
     catch { this.locked = true; throw fault('storage'); }
   }
   selectProfile(key, title) {
@@ -220,4 +278,4 @@ class Store {
   }
 }
 
-module.exports = {Store,Vault,atomic,privateDir,fault,demand,session,emptyHistory};
+module.exports = {Store,Vault,atomic,privateDir,fault,demand,session,emptyHistory,orderedEfforts,supportsEffort,modelEfforts};

@@ -1,0 +1,66 @@
+.thread .message.user:has(+ .past-actions) { margin-bottom: 4px; }
+.past-actions {
+  display: flex; gap: 2px; justify-content: flex-end; flex-wrap: wrap;
+  margin-bottom: 20px; color: var(--secondary);
+}
+.past-action, .message .row-actions .secondary, .revision-origin button {
+  display: inline-flex; align-items: center; gap: 5px; min-height: 30px; background: transparent;
+  color: var(--secondary); font-weight: 400; font-size: 12px; padding: 4px 7px;
+}
+.past-action .icon { width: 14px; height: 14px; }
+.past-action:hover:not(:disabled), .revision-origin button:hover { color: var(--ink); background: var(--hover); }
+.past-action:disabled, .message .row-actions .secondary:disabled { background: transparent; color: var(--secondary); cursor: default; }
+@media (hover:hover) {
+  .thread .message.user:not(:hover):not(:focus-within) + .past-actions.older:not(:hover):not(:focus-within),
+  .past-actions:not(:has(.past-action:enabled)) { opacity: 0; }
+  .thread .message.user:hover + .past-actions, .thread .past-actions:hover { opacity: 1; }
+}
+.revision-dialog > p { margin-bottom: 13px; }
+.revision-dialog .revision-folder { display: flex; align-items: flex-start; gap: 7px; font-size: 12px; margin: 13px 0 5px; color: var(--secondary); }
+.revision-folder .icon { margin-top: 2px; }
+.revision-dialog textarea { min-height: 115px; max-height: 30vh; }
+.revision-dialog .caption { margin: 0; }
+.revision-dialog .disabled-reason { margin-top: 12px; }
+.past-text { font: inherit; white-space: pre-wrap; padding: 12px; background: var(--soft); border-radius: 9px; max-height: 30vh; overflow: auto; }
+.versions { position: relative; font-size: 12px; flex: none; }
+.versions summary { display: flex; gap: 6px; align-items: center; border-radius: 7px; color: var(--accent); list-style: none; cursor: pointer; padding: 8px; }
+.versions summary::-webkit-details-marker { display: none; }
+.versions summary:hover { background: var(--accent-soft); }
+.versions > div {
+  position: absolute; right: 0; top: calc(100% + 3px); padding: 6px; z-index: 6; overflow: auto;
+  max-height: 58vh; width: min(300px,70vw); background: var(--surface); border: 1px solid var(--line);
+  border-radius: 12px; box-shadow: 0 6px 24px #0001, 0 1px 4px #0001;
+}
+.version-link { display:block; width:100%; padding-inline:10px; background: transparent; text-align:left; font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.version-link[aria-pressed="true"] { background:var(--accent-soft); color:var(--accent); }
+.versions small { display:block; padding:6px 10px 3px; font-size:12px; color:var(--secondary); }
+.revision-origin, .revision-prefix summary { font-size: 12px; color: var(--secondary); margin-bottom: 18px; }
+.revision-prefix summary { cursor: pointer; }
+.revision-origin { display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--line); padding-top: 8px; }
+.revision-origin button { margin-left: auto; color: var(--accent); }
+.steer-receipt { font-size: 13px; color: var(--secondary); overflow-wrap: anywhere; }
+.steer-receipt.attention summary { color: var(--warning); }
+.steer-receipt p { margin: 6px 0; }
+.steer-receipt summary { cursor: pointer; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.composer-actions .steer-now { margin-left: auto; color: var(--accent); background: var(--accent-soft); }
+.composer-actions .steer-now + .send { margin-left: 3px; }
+.prompt-queue .reorder-queue { display: inline-flex; align-items: center; justify-content: center; padding: 3px; min-width: 26px; }
+.composer-actions { flex-wrap: wrap; }
+@container (max-width: 530px) {
+  .composer-actions:has(.steer-now) .composer-model:not(:has(.compact-effort)) { max-width: 32%; }
+  .composer-actions:has(.steer-now) [data-call="startTask"] { display: none; }
+  .composer-actions:has(.steer-now) { gap: 5px; }
+}
+@container (max-width: 500px) {
+  .composer-model:has(.compact-effort) { flex: 1 0 100%; max-width: 100%; justify-content: space-between; }
+  .composer-actions:has(.compact-effort) { row-gap: 6px; }
+}
+@container (max-width: 390px) {
+  .past-action { padding-inline: 5px; }
+  .past-action .icon { display: none; }
+}
+@media (max-width: 630px) {
+  .versions summary { padding-inline: 4px; gap: 2px; }
+  .versions summary .icon:first-child { display: none; }
+  .versions > div { position: fixed; right: 14px; top: 52px; max-width: calc(100vw - 28px); }
+}

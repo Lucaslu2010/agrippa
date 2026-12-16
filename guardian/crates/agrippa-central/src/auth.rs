@@ -484,9 +484,9 @@ pub async fn devices(
 ) -> ApiResult<Json<DeviceList>> {
     let _guard = app.gate.lock().await;
     let s = authenticate(&app, &headers, false).await?;
-    let owner = s.account.id;
+    let owner = s.account.id.clone();
     let mut devices = app.db(move |conn| store::devices(conn, &owner)).await?;
-    crate::ws::mark_online(&app, &mut devices);
+    crate::ws::mark_online(&app, &s.account.id, &mut devices);
     Ok(Json(DeviceList { devices }))
 }
 pub async fn register_device(
@@ -551,7 +551,7 @@ pub async fn register_device(
         tx.commit()?;
         Ok(device)
     }).await?;
-    crate::ws::mark_online(&app, std::slice::from_mut(&mut device));
+    crate::ws::mark_online(&app, &s.account.id, std::slice::from_mut(&mut device));
     crate::ws::presence(&app, &s.account.id).await;
     Ok(Json(device))
 }
@@ -592,6 +592,69 @@ pub struct PasswordChange {
     new_password: String,
 }
 
+async fn verify_current_password(
+    app: &Arc<App>,
+    ip: IpAddr,
+    owner: String,
+    password: String,
+) -> ApiResult<String> {
+    let old_hash: String = app
+        .db(move |db| {
+            Ok(db.query_row(
+                "SELECT password_hash FROM accounts WHERE id=?1",
+                [owner],
+                |row| row.get(0),
+            )?)
+        })
+        .await?;
+    // Do the expensive work outside the database and routing locks.
+    password_job(app, ip, password, Some(old_hash.clone()), false)
+        .await
+        .map_err(|error| {
+            if error.0 == StatusCode::UNAUTHORIZED {
+                ApiError(
+                    StatusCode::FORBIDDEN,
+                    "password_mismatch",
+                    "Incorrect current password",
+                )
+            } else {
+                error
+            }
+        })?;
+    Ok(old_hash)
+}
+
+/// Same Argon2 budget and IP limits as sign-in. No new account session is minted.
+pub(crate) async fn verify_model_password(
+    app: &Arc<App>,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    session: &Session,
+    password: String,
+) -> ApiResult<String> {
+    let ip = client_ip(app.config.trust_loopback_proxy, peer, headers)?;
+    app.rate.lock().unwrap().check(ip)?;
+    let wrong = || {
+        ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "password_mismatch",
+            "Incorrect current password",
+        )
+    };
+    if !(12..=128).contains(&password.len()) {
+        return Err(wrong());
+    }
+    verify_current_password(app, ip, session.account.id.clone(), password)
+        .await
+        .map_err(|e| {
+            if e.1 == "password_mismatch" {
+                wrong()
+            } else {
+                e
+            }
+        })
+}
+
 pub async fn change_password(
     State(app): State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -608,36 +671,9 @@ pub async fn change_password(
     {
         return Err(ApiError::bad("Use a different password, 12–128 bytes"));
     }
-    let owner = session.account.id.clone();
-    let old_hash: String = app
-        .db(move |db| {
-            Ok(db.query_row(
-                "SELECT password_hash FROM accounts WHERE id=?1",
-                [owner],
-                |row| row.get(0),
-            )?)
-        })
-        .await?;
-    // Do the expensive work outside the database and routing locks.
-    password_job(
-        &app,
-        ip,
-        data.current_password,
-        Some(old_hash.clone()),
-        false,
-    )
-    .await
-    .map_err(|error| {
-        if error.0 == StatusCode::UNAUTHORIZED {
-            ApiError(
-                StatusCode::FORBIDDEN,
-                "password_mismatch",
-                "Incorrect current password",
-            )
-        } else {
-            error
-        }
-    })?;
+    let old_hash =
+        verify_current_password(&app, ip, session.account.id.clone(), data.current_password)
+            .await?;
     let new_hash = password_job(&app, ip, data.new_password, None, true).await?;
     let _guard = app.gate.lock().await;
     let owner = session.account.id.clone();

@@ -1,6 +1,14 @@
 'use strict';
 
 const errors = {
+  title_sync:['Name saved on this computer. It will sync on your next connected turn.','名称已保存在本机，下次联网对话时会自动同步。'],
+  question_expired:['This question expired. Check the latest reply before continuing.','问题已超时，请先查看最新回复。'],
+  question_invalid:['Could not display this question. Ask Agrippa to repeat it in chat.','无法显示这个问题，请让 Agrippa 在对话里重新提问。'],
+  upgrade:['Update Central and reconnect to use encrypted sync.','请升级 Central 并重新连接，以恢复加密同步。'],
+  attachment:['A pasted file changed, expired or cannot be verified. Remove its path or paste the file again before sending.','粘贴的文件已变化、已过期或无法核实。请删除路径或重新粘贴文件后再发送。'],
+  restore:['Chat unchanged. Open Changes → Recovery history to check the files before retrying.','对话没有切换。请在「改动 → 恢复记录」中核对文件，然后重新预览。'],
+  boundary:['The original context is unavailable. Copy this message to a draft.','无法读取这条消息当时的上下文。请复制到草稿。'],
+  children:['Archive this conversation or delete its other versions first.','请归档此对话，或先移除它的子版本。'],
   storage:['Could not save your changes. Check disk space and restart Agrippa.','无法保存更改。请检查磁盘空间，再重启 Agrippa。'],
   workspace:['Choose a project folder instead of your home folder or a drive root.','请选择项目文件夹，不要选择个人主目录或磁盘根目录。'],
   vault:['Unlock your system keyring or enter the provider key again in Settings.','请解锁系统密钥库，或到设置里重新输入服务商密钥。'],

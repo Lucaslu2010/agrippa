@@ -1,3 +1,4 @@
+mod model_sync;
 use crate::{
     client::{self, Api, NetEvent, StoredCredentials},
     rtc::{Rtc, RtcEvent},
@@ -139,8 +140,23 @@ pub enum Command {
         credentials: StoredCredentials,
     },
     Devices,
+    ModelSyncAuthorize {
+        to: String,
+        password: String,
+    },
+    ModelSyncSend {
+        to: String,
+        permit: String,
+        package: Value,
+    },
+    ModelSyncReceipt {
+        receipt: String,
+        status: String,
+        added: usize,
+        skipped: usize,
+    },
     CompanionMode {
-        enabled: bool,
+        public_key: Option<String>,
     },
     CompanionReply {
         request_id: String,
@@ -166,11 +182,14 @@ fn valid_command_id(id: &Value) -> bool {
         && serde_json::to_vec(id).is_ok_and(|bytes| bytes.len() <= 1024)
 }
 fn parse(line: &[u8]) -> Result<Input> {
-    if line.len() > MAX_WIRE_BYTES {
-        bail!("command exceeds 64 KiB");
+    if line.len() > model_sync::IPC_LIMIT {
+        bail!("invalid local frame length");
     }
     let value: Value =
         serde_json::from_slice(line).map_err(|_| anyhow::anyhow!("invalid command JSON"))?;
+    if line.len() > MAX_WIRE_BYTES && value["command"] != "model_sync_send" {
+        bail!("command exceeds 64 KiB");
+    }
     if !value.get("id").is_some_and(valid_command_id) {
         bail!("command requires a scalar id of at most 1024 bytes");
     }
@@ -184,7 +203,10 @@ fn parse(line: &[u8]) -> Result<Input> {
             "device_name",
         ],
         Some("resume") => &["id", "command", "credentials"],
-        Some("companion_mode") => &["id", "command", "enabled"],
+        Some("model_sync_authorize") => &["id", "command", "to", "password"],
+        Some("model_sync_send") => &["id", "command", "to", "permit", "package"],
+        Some("model_sync_receipt") => &["id", "command", "receipt", "status", "added", "skipped"],
+        Some("companion_mode") => &["id", "command", "public_key"],
         Some("companion_reply") => &["id", "command", "request_id", "payload"],
         Some("sync") => &["id", "command", "operation", "payload"],
         Some("ping") => &["id", "command", "to", "payload"],
@@ -315,6 +337,7 @@ struct Bridge {
     devices: Vec<Device>,
     stun: Vec<String>,
     online: bool,
+    upgrade_required: bool,
     status: &'static str,
     disable_p2p: bool,
     network: Option<JoinHandle<()>>,
@@ -328,6 +351,8 @@ struct Bridge {
     pending: HashMap<String, Pending>,
     responses: ResponseCache,
     blobs: BlobCache,
+    models: model_sync::Transfers,
+    model_vault: bool,
 }
 impl Bridge {
     fn new(
@@ -348,6 +373,7 @@ impl Bridge {
             devices: vec![],
             stun: vec![],
             online: false,
+            upgrade_required: false,
             status: "signed_out",
             disable_p2p,
             network: None,
@@ -361,6 +387,8 @@ impl Bridge {
             pending: HashMap::new(),
             responses: ResponseCache::new(),
             blobs: BlobCache::new(),
+            models: Default::default(),
+            model_vault: false,
         }
     }
     async fn emit(&self, value: Value) {
@@ -374,7 +402,15 @@ impl Bridge {
         .await;
     }
     async fn state(&self) {
-        self.emit(json!({"event":"state","server":self.api.as_ref().map(|a| a.server.as_str()).unwrap_or(client::DEFAULT_SERVER),"account":self.account,"device_id":self.credentials.as_ref().map(|c| &c.device_id),"devices":self.devices,"status":self.status})).await;
+        self.emit(json!({
+            "event": "state",
+            "server": self.api.as_ref().map(|a| a.server.as_str()).unwrap_or(client::DEFAULT_SERVER),
+            "account": self.account,
+            "device_id": self.credentials.as_ref().map(|c| &c.device_id),
+            "devices": self.devices,
+            "status": self.status,
+            "upgrade_required": self.upgrade_required,
+        })).await;
     }
     async fn notice(&self, peer: Option<&str>, message: &str) {
         self.emit(json!({"event":"status","peer_id":peer,"message":message}))
@@ -414,6 +450,7 @@ impl Bridge {
         }
         self.wire = None;
         self.online = false;
+        self.upgrade_required = false;
         for (_, peer) in self.peers.drain() {
             if let Some(rtc) = peer.rtc {
                 rtc.close().await;
@@ -433,6 +470,7 @@ impl Bridge {
         self.devices.clear();
         self.stun.clear();
         self.retired.clear();
+        self.models = Default::default();
         self.responses = ResponseCache::new();
         self.blobs = BlobCache::new();
         self.status = "signed_out";
@@ -567,8 +605,20 @@ impl Bridge {
                     .await
                     .map(|_| json!({"resumed":true}))
             }
-            Command::CompanionMode { enabled } => self
-                .send(ClientFrame::CompanionMode { enabled })
+            Command::Sync { .. }
+            | Command::ModelSyncAuthorize { .. }
+            | Command::ModelSyncSend { .. }
+            | Command::ModelSyncReceipt { .. }
+            | Command::CompanionMode { .. }
+            | Command::CompanionReply { .. }
+                if self.upgrade_required =>
+            {
+                Err(anyhow::anyhow!(
+                    "Update Agrippa Central and reconnect to enable encrypted sync and chat sharing."
+                ))
+            }
+            Command::CompanionMode { public_key } => self
+                .send(ClientFrame::CompanionMode { public_key })
                 .map(|_| json!({})),
             Command::CompanionReply {
                 request_id,
@@ -579,12 +629,31 @@ impl Bridge {
                     payload,
                 })
                 .map(|_| json!({})),
+            Command::ModelSyncAuthorize { to, password } => {
+                self.authorize_models(to, password).await
+            }
+            Command::ModelSyncSend {
+                to,
+                permit,
+                package,
+            } => match self.send_models(id.clone(), to, permit, package).await {
+                Ok(()) => return false,
+                Err(e) => Err(e),
+            },
+            Command::ModelSyncReceipt {
+                receipt,
+                status,
+                added,
+                skipped,
+            } => self.model_receipt(receipt, status, added, skipped).await,
             Command::Devices => self
                 .refresh()
                 .await
                 .map(|_| json!({"devices":self.devices})),
             Command::Sync { operation, payload } => {
-                if operation == "blob.get" {
+                if !self.online && self.credentials.is_some() {
+                    Err(anyhow::anyhow!("central is offline; wait for online state"))
+                } else if operation == "blob.get" {
                     match self.blob_get(id.clone(), payload).await {
                         Ok(()) => return false, // The event loop must receive the RTC response.
                         Err(error) => Err(error),
@@ -900,6 +969,17 @@ impl Bridge {
         })
     }
     async fn ping(&mut self, command_id: Value, peer: String, payload: Value) -> Result<()> {
+        self.queue_peer_request(command_id, peer, "ping", payload)
+            .await
+            .map(|_| ())
+    }
+    async fn queue_peer_request(
+        &mut self,
+        command_id: Value,
+        peer: String,
+        method: &str,
+        payload: Value,
+    ) -> Result<String> {
         if !self.online {
             bail!("central is offline; wait for online state");
         }
@@ -910,7 +990,7 @@ impl Bridge {
         let id = uuid::Uuid::new_v4().to_string();
         let message = PeerMessage::Request {
             id: id.clone(),
-            method: "ping".into(),
+            method: method.into(),
             payload,
         };
         // Validate the actual protocol message size, including the generated stable id.
@@ -919,7 +999,7 @@ impl Bridge {
         }
         self.ensure_peer(&peer)?;
         self.pending.insert(
-            id,
+            id.clone(),
             Pending {
                 command_id,
                 peer,
@@ -933,7 +1013,7 @@ impl Bridge {
                 blob: None,
             },
         );
-        Ok(())
+        Ok(id)
     }
     async fn peer_signal(&mut self, peer: String, epoch: String, signal: PeerSignal) -> Result<()> {
         if epoch.len() > 64 || uuid::Uuid::parse_str(&epoch).is_err() {
@@ -1162,8 +1242,13 @@ impl Bridge {
                 method,
                 payload,
             } => {
+                if method == "models.offer.v1" || method == "models.part.v1" {
+                    self.model_request(peer, epoch, id, &method, payload, via_p2p)
+                        .await;
+                    return Ok(());
+                }
                 if method == "blob.get" {
-                    // This is the only added peer operation. It reads bounded
+                    // This reads bounded
                     // helper memory, never arbitrary paths or central on behalf
                     // of a caller. Revalidate even duplicate requests.
                     let response = self.serve_blob(peer, epoch, id, payload, via_p2p).await;
@@ -1218,6 +1303,11 @@ impl Bridge {
                         && (p.p2p_sent || p.relay_sent)
                 }) {
                     let pending = self.pending.remove(&id).unwrap();
+                    if model_sync::is_model(&pending.message) {
+                        self.model_response(pending, &id, ok && error.is_none(), result)
+                            .await;
+                        return Ok(());
+                    }
                     if let Some(blob) = pending.blob {
                         let valid = if via_p2p && pending.p2p_sent && ok && error.is_none() {
                             BlobData::parse(result, &blob.id).ok()
@@ -1263,6 +1353,7 @@ impl Bridge {
         Ok(())
     }
     async fn tick(&mut self) {
+        self.expire_models().await;
         let ids: Vec<String> = self.pending.keys().cloned().collect();
         for id in ids {
             let pending = &self.pending[&id];
@@ -1311,7 +1402,13 @@ impl Bridge {
             }
             if pending.start.elapsed() > Duration::from_secs(25) {
                 let p = self.pending.remove(&id).unwrap();
-                self.result(p.command_id, Err(anyhow::anyhow!("peer request timed out")))
+                let reason = if model_sync::is_model(&p.message) {
+                    self.clear_sending();
+                    "model_timeout"
+                } else {
+                    "peer request timed out"
+                };
+                self.result(p.command_id, Err(anyhow::anyhow!(reason)))
                     .await;
                 continue;
             }
@@ -1320,6 +1417,7 @@ impl Bridge {
             };
             let ready = peer.rtc.as_ref().is_some_and(Rtc::open) && !peer.rtc_failed;
             let fallback = self.disable_p2p
+                || (model_sync::is_model(&pending.message) && !ready)
                 || peer.rtc_failed
                 || pending.start.elapsed() >= Duration::from_secs(10)
                 || (pending.p2p_sent
@@ -1381,6 +1479,7 @@ impl Bridge {
                 account,
                 device_id,
                 stun_urls,
+                desktop_protocol,
             }) => {
                 if !self
                     .credentials
@@ -1392,6 +1491,7 @@ impl Bridge {
                     return;
                 }
                 self.online = true;
+                self.upgrade_required = desktop_protocol < DESKTOP_PROTOCOL;
                 self.account = Some(account);
                 self.stun = stun_urls;
                 self.status = "online";
@@ -1407,7 +1507,7 @@ impl Bridge {
             NetEvent::Frame(ServerFrame::CompanionRequest {
                 request_id,
                 payload,
-            }) => {
+            }) if self.online && !self.upgrade_required => {
                 self.emit(
                     json!({"event":"companion_request","request_id":request_id,"payload":payload}),
                 )
@@ -1446,7 +1546,9 @@ impl Bridge {
             }
             NetEvent::Frame(_) => (),
             NetEvent::Disconnected => {
+                self.models = Default::default();
                 self.online = false;
+                self.upgrade_required = false;
                 self.status = "reconnecting";
                 for device in &mut self.devices {
                     device.online = false;
@@ -1541,7 +1643,7 @@ fn read_lines(tx: mpsc::Sender<Line>) {
             let newline = available.iter().position(|c| *c == b'\n');
             let n = newline.map(|n| n + 1).unwrap_or(available.len());
             if !oversized {
-                if bytes.len() + n > MAX_WIRE_BYTES {
+                if bytes.len() + n > model_sync::IPC_LIMIT {
                     oversized = true;
                     bytes.clear();
                 } else {
@@ -1567,7 +1669,7 @@ pub async fn run() -> Result<()> {
     let first = args.next();
     if matches!(first.as_deref(), Some("--help" | "-h" | "help")) {
         eprintln!(
-            "Agrippa chat [--zh | --en] [--server HTTPS_ORIGIN]\n    Read and chat with a paired desktop. Sign up on the website.\nagrippa-device bridge [--profile PATH] [--disable-p2p]\nJSON-lines helper: login/resume/devices/sync/ping/logout/shutdown.\nNever pass passwords in argv. Send username/password on private stdin.\nstdout is JSON only. credentials events contain secrets: store in the system vault, never WebView.\nWithout --profile nothing is persisted. --profile is for private CLI testing (0600).\nOnly HTTPS origins are allowed, except localhost HTTP for tests. Only peer ping/echo and bounded ciphertext blob.get are supported."
+            "Agrippa chat [--zh | --en] [--server HTTPS_ORIGIN]\n    Read and chat with an online desktop on your account. Sign up on the website.\nagrippa-device bridge [--profile PATH] [--disable-p2p]\nJSON-lines helper: login/resume/devices/sync/ping/logout/shutdown.\nNever pass passwords in argv. Send username/password on private stdin.\nstdout is JSON only. credentials events contain secrets: store in the system vault, never WebView.\nWithout --profile nothing is persisted. --profile is for private CLI testing (0600).\nOnly HTTPS origins are allowed, except localhost HTTP for tests. Password-confirmed model transfers use private model_sync_* frames. Never expose model_sync_incoming to the UI."
         );
         return Ok(());
     }
@@ -1576,6 +1678,7 @@ pub async fn run() -> Result<()> {
     }
     let mut path = None;
     let mut disable_p2p = false;
+    let mut model_vault = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--profile" if path.is_none() => {
@@ -1585,6 +1688,7 @@ pub async fn run() -> Result<()> {
                     })?))
             }
             "--disable-p2p" => disable_p2p = true,
+            "--model-vault" => model_vault = true,
             _ => bail!("unknown bridge option"),
         }
     }
@@ -1599,7 +1703,12 @@ pub async fn run() -> Result<()> {
             let Ok(mut line) = serde_json::to_vec(&value) else {
                 continue;
             };
-            if line.len() >= MAX_WIRE_BYTES {
+            let limit = if value["event"] == "model_sync_incoming" {
+                model_sync::IPC_LIMIT
+            } else {
+                MAX_WIRE_BYTES
+            };
+            if line.len() >= limit {
                 continue;
             }
             line.push(b'\n');
@@ -1612,7 +1721,11 @@ pub async fn run() -> Result<()> {
     std::thread::Builder::new()
         .name("agrippa-stdin".into())
         .spawn(move || read_lines(tx))?;
+    if model_vault && path.is_some() {
+        bail!("model sync requires a private desktop pipe");
+    }
     let mut bridge = Bridge::new(output, path, disable_p2p, profile.pins);
+    bridge.model_vault = model_vault;
     bridge.state().await;
     if let Some(credentials) = profile.credentials
         && bridge.activate(credentials).await.is_err()
@@ -1726,6 +1839,7 @@ mod tests {
             public_key: identity.public_key(),
             online: true,
             chat_available: false,
+            chat_public_key: None,
             last_seen_ms: 0,
         };
         let devices = vec![device("a", &ai), device("b", &bi)];
@@ -1755,6 +1869,65 @@ mod tests {
         a.wire = Some(atx);
         b.wire = Some(btx);
         (a, b, arx, brx, awire, bwire)
+    }
+    #[tokio::test]
+    async fn legacy_central_preserves_login_but_blocks_sync_and_chat_until_reconnect() {
+        let (mut a, _, mut output, _, mut wire, _) = pair(true);
+        let mut ready = json!({"type":"ready","account":{"id":"account","username":"user"},
+            "device_id":"a","stun_urls":[]});
+        a.network(NetEvent::Frame(
+            serde_json::from_value(ready.clone()).unwrap(),
+        ))
+        .await;
+        let state = std::iter::from_fn(|| output.try_recv().ok())
+            .find(|e| e["event"] == "state")
+            .unwrap();
+        assert_eq!(state["status"], "online");
+        assert_eq!(state["account"]["id"], "account");
+        assert_eq!(state["upgrade_required"], true);
+
+        let share = br#"{"id":1,"command":"companion_mode","public_key":"new-key"}"#;
+        for line in [
+            share.as_slice(),
+            br#"{"id":2,"command":"sync","operation":"key.register","payload":{}}"#,
+            br#"{"id":3,"command":"sync","operation":"blob.get","payload":{}}"#,
+            br#"{"id":4,"command":"companion_reply","request_id":"raw","payload":"test"}"#,
+        ] {
+            a.command(parse(line).unwrap()).await;
+            let result = output.try_recv().unwrap();
+            assert_eq!(result["ok"], false);
+            assert!(
+                result["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Update Agrippa Central")
+            );
+        }
+        assert!(wire.try_recv().is_err());
+        a.network(NetEvent::Disconnected).await;
+        let offline = output.try_recv().unwrap();
+        assert_eq!(offline["status"], "reconnecting");
+        assert_eq!(offline["upgrade_required"], false);
+        a.command(
+            parse(br#"{"id":5,"command":"sync","operation":"key.register","payload":{}}"#).unwrap(),
+        )
+        .await;
+        let rejected = output.try_recv().unwrap();
+        assert_eq!(rejected["ok"], false);
+        assert!(rejected["error"].as_str().unwrap().contains("offline"));
+        ready["desktop_protocol"] = json!(2);
+        a.network(NetEvent::Frame(serde_json::from_value(ready).unwrap()))
+            .await;
+        let state = std::iter::from_fn(|| output.try_recv().ok())
+            .find(|e| e["status"] == "online")
+            .unwrap();
+        assert_eq!(state["upgrade_required"], false);
+        a.command(parse(share).unwrap()).await;
+        assert_eq!(output.try_recv().unwrap()["ok"], true);
+        assert!(matches!(
+            wire.try_recv(),
+            Ok(ClientFrame::CompanionMode { .. })
+        ));
     }
     async fn forward(bridge: &mut Bridge, from: &str, frame: ClientFrame, duplicate_relay: bool) {
         match frame {

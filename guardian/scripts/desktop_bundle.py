@@ -16,8 +16,8 @@ from desktop_runtime import artifact, build, ROOT, DESKTOP, PLATFORMS
 
 VERSION = tomllib.loads((ROOT / 'crates/agrippa-device/Cargo.toml').read_text())['package']['version']
 TRIPLES = {'windows': 'x86_64-pc-windows-gnu', 'linux': 'x86_64-unknown-linux-musl'}
-HOST = ('main', 'preload', 'window', 'desktop', 'dialogs', 'errors', 'network', 'transport', 'storage',
-        'companion', 'conversations', 'tasks', 'providers', 'library', 'sync')
+HOST = ('main', 'preload', 'window', 'system-clock', 'titles', 'pasted-files', 'desktop', 'dialogs', 'errors', 'network', 'model-sync', 'transport', 'storage',
+        'companion', 'conversations', 'turn-actions', 'workspace', 'terminal', 'browser', 'tasks', 'providers', 'library', 'sync')
 MARK = ROOT / 'crates/agrippa-central/web/mark.png'
 
 
@@ -84,11 +84,14 @@ def instructions(platform):
 3. 在模型路由中选一个模型，或切换到优先级列表。返回对话发送消息。
 4. 操作项目文件时，先选择项目文件夹，再发第一条消息。同步项目快照还需系统 Git。
 5. 如需跨设备功能，在 https://agrippa.wh1spered.com/#register 注册，进入设置 → 连接。
-   选择联网模式并登录。使用网页、手机或终端时，从这台电脑开启配对。
+   选择联网模式并登录。网页、手机和终端登录同一账号即可访问对话，可在此关闭。
+6. 把文件拖到聊天记录或输入框，或复制文件后在输入框粘贴。也可以粘贴绝对路径，每行一个。
+   每条消息最多添加 8 个文件。核对附件卡片，点 × 可移除。发送或排队时，消息会带上本机路径。
+   直接粘贴的截图保存在临时目录，退出应用时清理。
 
 终端入口  {cli} --help
 终端文字对话  {cli} chat --zh
-终端对话需要一台已配对、保持在线的 Agrippa 桌面端。使用本机桌面对话无需 Agrippa 账号。
+终端对话需要一台已登录同一账号并保持在线的 Agrippa 桌面端。使用本机桌面对话无需 Agrippa 账号。
 程序内含运行环境。模型由你选择的本地服务或远程服务提供，下载包不含模型权重。
 
 {requirement}
@@ -97,11 +100,14 @@ def instructions(platform):
 3. In Model routing, choose one model or set a fallback order. Go back to the conversation to send your message.
 4. Choose a project folder before the first message to work on files. Install Git to synchronize project snapshots.
 5. For optional cross-device use, register at https://agrippa.wh1spered.com/#register.
-   Sign in under Settings → Connection. Pair your web, mobile or terminal chat here.
+   Sign in under Settings → Connection. Your other signed-in devices can access chats by default. Turn this off here.
+6. Drop files on the conversation or paste them into the input box. You can also paste one absolute path per line.
+   Review up to 8 file cards per message. Click × to remove a file. Sending or queuing includes the local paths.
+   Pasted screenshots are temporary files that Agrippa removes on exit.
 
 Terminal help  {cli} --help
 Terminal text chat  {cli} chat --en
-Terminal chat requires a paired desktop that stays online. Local desktop chat needs no Agrippa account.
+Terminal chat requires an online desktop signed in to the same account. Local desktop chat needs no Agrippa account.
 The runtime is bundled. Connect a local or remote model provider. Model weights are not included.
 """
 

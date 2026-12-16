@@ -1,6 +1,7 @@
 use crate::{ApiError, ApiResult, App, auth, now_ms, store};
 use agrippa_protocol::{
-    ClientFrame, Device, MAX_WIRE_BYTES, ServerFrame, verify, websocket_message,
+    ClientFrame, Device, MAX_WIRE_BYTES, ServerFrame, companion::DesktopKey, verify,
+    websocket_message,
 };
 use axum::{
     extract::{
@@ -32,6 +33,8 @@ pub(crate) struct Connection {
 
 #[derive(Default)]
 struct Companion {
+    public_key: String,
+    generation: uuid::Uuid,
     pending: std::collections::HashMap<String, tokio::sync::oneshot::Sender<String>>,
     recent: std::collections::VecDeque<tokio::time::Instant>,
 }
@@ -40,20 +43,38 @@ fn enqueue(connection: &Connection, frame: ServerFrame) {
         let _ = connection.cancel.send(true);
     }
 }
-pub(crate) fn mark_online(app: &App, devices: &mut [Device]) {
+impl Connection {
+    fn advertise(&mut self, public_key: Option<String>) -> bool {
+        let valid = public_key.filter(|key| DesktopKey::parse(key).is_ok());
+        if self.companion.as_ref().map(|chat| &chat.public_key) == valid.as_ref() {
+            return false;
+        }
+        self.companion = valid.map(|public_key| Companion {
+            public_key,
+            generation: uuid::Uuid::new_v4(),
+            ..Default::default()
+        });
+        true
+    }
+}
+
+pub(crate) fn mark_online(app: &App, owner: &str, devices: &mut [Device]) {
     let online = app.online.lock().unwrap();
     for d in devices {
-        d.chat_available = online.get(&d.id).is_some_and(|c| c.companion.is_some());
-        d.online = online
+        let live = online
             .get(&d.id)
-            .is_some_and(|c| c.expires_at_ms > now_ms() && !*c.cancel.borrow());
-        d.chat_available &= d.online;
+            .filter(|c| c.owner == owner && c.expires_at_ms > now_ms() && !*c.cancel.borrow());
+        d.online = live.is_some();
+        d.chat_public_key = live
+            .and_then(|c| c.companion.as_ref())
+            .map(|chat| chat.public_key.clone());
+        d.chat_available = d.chat_public_key.is_some();
     }
 }
 pub(crate) async fn presence(app: &App, owner: &str) {
     let o = owner.to_owned();
     if let Ok(mut devices) = app.db(move |c| store::devices(c, &o)).await {
-        mark_online(app, &mut devices);
+        mark_online(app, owner, &mut devices);
         let online = app.online.lock().unwrap();
         for c in online
             .values()
@@ -193,6 +214,7 @@ async fn run(app: Arc<App>, socket: WebSocket) {
             account: s.account.clone(),
             device_id: device_id.clone(),
             stun_urls: app.config.stun_urls.clone(),
+            desktop_protocol: agrippa_protocol::DESKTOP_PROTOCOL,
         };
         tx.try_send(ready).map_err(|_| ApiError::internal())?;
         let id = device_id.clone();
@@ -283,11 +305,12 @@ async fn run(app: Arc<App>, socket: WebSocket) {
                 let d=session.digest.clone();let id=device_id.clone(); let owner=session.account.id.clone();
                 if app.db(move |conn| {store::session(conn,&d)?;store::device(conn,&owner,&id)?;Ok(())}).await.is_err() {break;}
                 match frame {
-                    ClientFrame::CompanionMode{enabled}=>{
-                        if let Some(c)=app.online.lock().unwrap().get_mut(&device_id) {
-                            c.companion=enabled.then(Companion::default);
+                    ClientFrame::CompanionMode{public_key}=>{
+                        let changed = app.online.lock().unwrap().get_mut(&device_id)
+                            .is_some_and(|c| c.advertise(public_key));
+                        if changed {
+                            presence(&app,&session.account.id).await;
                         }
-                        presence(&app,&session.account.id).await;
                     }
                     ClientFrame::CompanionReply{request_id,payload}=>{
                         if let Some(waiter)=app.online.lock().unwrap().get_mut(&device_id)
@@ -394,11 +417,12 @@ pub async fn companion(
     if uuid::Uuid::parse_str(&request_id).is_err()
         || request_id.len() != 36
         || device_id.len() != 36
+        || payload.len() < 124
         || !valid_envelope(&payload)
     {
         return Err(ApiError::bad("Invalid companion envelope"));
     }
-    let (reply, generation, digest) = {
+    let (reply, generation, chat_generation, digest) = {
         let _guard = app.gate.lock().await;
         let session = auth::authenticate(&app, &headers, true).await?;
         let mut online = app.online.lock().unwrap();
@@ -435,7 +459,7 @@ pub async fn companion(
             .map_err(|_| ApiError::unavailable())?;
         chat.pending.insert(request_id, tx);
         chat.recent.push_back(tokio::time::Instant::now());
-        (rx, target.generation, session.digest)
+        (rx, target.generation, chat.generation, session.digest)
     };
     let payload = tokio::time::timeout(Duration::from_secs(12), reply)
         .await
@@ -451,18 +475,16 @@ pub async fn companion(
     app.db(move |db| store::session(db, &digest)).await?;
     if !app.online.lock().unwrap().get(&device_id).is_some_and(|c| {
         c.generation == generation
-            && c.companion.is_some()
+            && c.companion
+                .as_ref()
+                .is_some_and(|chat| chat.generation == chat_generation)
             && c.expires_at_ms > now_ms()
             && !*c.cancel.borrow()
     }) {
         return Err(ApiError::unavailable());
     }
     if !valid_envelope(&payload) {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "pairing_required",
-            "Pair again on the desktop",
-        ));
+        return Err(ApiError::unavailable());
     }
     Ok(axum::Json(serde_json::json!({"payload":payload})))
 }

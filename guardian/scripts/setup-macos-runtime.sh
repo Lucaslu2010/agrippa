@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Recreate the 0.2.0 Apple silicon Python dependency set without changing the
+# Recreate the 0.3.1 Apple silicon Python dependency set without changing the
 # developer's existing environment. An optional directory supplies offline wheels.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
-target="${AGRIPPA_BUILD_VENV:-$root/.venvs/hermes-harness}"
+target="${AGRIPPA_BUILD_VENV:-$root/.venvs/agrippa-harness}"
 python="${AGRIPPA_FRAMEWORK_PYTHON:-python3.13}"
-lock="$root/native/macos/requirements-0.2.0.lock"
+lock="$root/native/macos/requirements-0.3.1.lock"
 if [[ -e "$target" || -L "$target" ]]; then
     echo "Keep the existing environment. Set AGRIPPA_BUILD_VENV to a fresh path to rebuild." >&2
     exit 2
@@ -18,9 +18,9 @@ fi
 from pathlib import Path
 import platform, sqlite3, sys
 if platform.system() != "Darwin" or platform.machine() != "arm64" or not (Path(sys.base_prefix) / "Python").is_file():
-    raise SystemExit("The 0.2.0 Mac release uses a Python.org framework on Apple silicon.")
+    raise SystemExit("The 0.3.1 Mac release uses a Python.org framework on Apple silicon.")
 if platform.python_version() != "3.13.3" or sqlite3.sqlite_version != "3.49.1":
-    raise SystemExit("Use CPython 3.13.3 with SQLite 3.49.1 for the 0.2.0 snapshot fingerprint.")
+    raise SystemExit("Use CPython 3.13.3 with SQLite 3.49.1 for the 0.3.1 snapshot fingerprint.")
 PY
 source_args=(--index-url https://pypi.org/simple)
 if (( $# == 1 )); then source_args=(--no-index --find-links "$1"); fi

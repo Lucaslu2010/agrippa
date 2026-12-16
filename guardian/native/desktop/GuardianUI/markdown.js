@@ -26,8 +26,12 @@ function guardianStripOrphanMathCloser(source) {
   return raw;
 }
 function markdownLink(label, rawURL) {
+  const project = projectLink(rawURL,label);
+  if (project) return project;
   const href = guardianSafeHref(rawURL);
-  return href ? `<a class="md-link" href="${esc(href)}" target="_blank" rel="noreferrer noopener">${esc(label)}</a>` : esc(label);
+  if (!href) return esc(label);
+  const link=`<a class="md-link" href="${esc(href)}" target="_blank" rel="noreferrer noopener">${esc(label)}</a>`;
+  return previewLink(href,label,link);
 }
 function guardianInline(source) {
   const slots = [];
@@ -35,7 +39,7 @@ function guardianInline(source) {
   // forging a reference to a generated HTML slot.
   const stash = html => `\u0000GUARDIAN_MD_${slots.push(html) - 1}\u0000`;
   let raw = guardianStripOrphanMathCloser(source).replace(/\u0000/g, '');
-  raw = raw.replace(/`([^`\n]+)`/g, (_match, code) => stash(`<code>${esc(code)}</code>`));
+  raw = raw.replace(/`([^`\n]+)`/g, (_match, code) => stash(projectLink(code) || localPreviewLink(code) || `<code>${esc(code)}</code>`));
   raw = raw.replace(/!\[([^\]]*)\]\(([^\s)]+)\)/g, (_match, label, url) =>
     stash(`<span class="md-media">Image: ${markdownLink(label || url, url)}</span>`));
   raw = raw.replace(/\[([^\]]+)\]\(([^\s)]+)\)/g, (_match, label, url) => stash(markdownLink(label, url)));
@@ -48,6 +52,7 @@ function guardianInline(source) {
     const clean = tail ? url.slice(0, -tail.length) : url;
     return stash(markdownLink(clean, clean)) + tail;
   });
+  raw = plainProjectLinks(raw,stash);
   const text = esc(raw)
     .replace(/\b(function|def)\s+([A-Za-z_]\w*)\(([^()\n]{0,160})\)/g, '<span class="function-call">$1 <strong>$2</strong>($3)</span>')
     .replace(/==([^=\n]+)==/g, '<mark class="md-highlight">$1</mark>')

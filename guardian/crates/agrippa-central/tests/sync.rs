@@ -238,7 +238,7 @@ async fn sync_upload_publish_restart_and_account_isolation() {
         json!({"id":blob,"data":"Y2lwaGVydGV4dA=="}),
     )
     .await;
-    f.call(&a,&ad,&ak,"session.create",json!({"session_id":"session1","workspace_id":"workspace1","executor":"hermes","runtime_version":"1"})).await;
+    f.call(&a,&ad,&ak,"session.create",json!({"session_id":"session1","workspace_id":"workspace1","executor":"agrippa","runtime_version":"1"})).await;
     let claim = f
         .call(
             &a,
@@ -321,7 +321,7 @@ async fn sync_fences_replays_and_missing_blobs() {
         &d1,
         &k1,
         "session.create",
-        json!({"session_id":"s","workspace_id":"w","executor":"hermes","runtime_version":"1"}),
+        json!({"session_id":"s","workspace_id":"w","executor":"agrippa","runtime_version":"1"}),
     )
     .await;
     let r = f.request(
@@ -430,7 +430,7 @@ async fn sync_extensions_and_expired_leases() {
         &d1,
         &k1,
         "session.create",
-        json!({"session_id":"s","workspace_id":"w","executor":"hermes","runtime_version":"1"}),
+        json!({"session_id":"s","workspace_id":"w","executor":"agrippa","runtime_version":"1"}),
     )
     .await;
     f.call(
@@ -475,7 +475,7 @@ async fn sync_simultaneous_claims_allow_only_one_owner() {
         &d1,
         &k1,
         "session.create",
-        json!({"session_id":"race","workspace_id":"w","executor":"hermes","runtime_version":"1"}),
+        json!({"session_id":"race","workspace_id":"w","executor":"agrippa","runtime_version":"1"}),
     )
     .await;
     let r1 = f.request(
@@ -1047,4 +1047,159 @@ async fn sync_migrates_existing_device_keys_and_marks_old_shares() {
     drop(app);
     // Reopening the upgraded schema is idempotent.
     App::new(config).unwrap();
+}
+
+#[tokio::test]
+async fn model_confirmation_is_one_use_and_bound_to_session_and_signed_devices() {
+    let f = Fixture::new().await;
+    let account = f.register("model_owner").await;
+    let other = f.register("other_owner").await;
+    let (ka, kb, kc, kd) = (
+        Identity::generate(),
+        Identity::generate(),
+        Identity::generate(),
+        Identity::generate(),
+    );
+    let a = f.device(&account, &ka).await;
+    let b = f.device(&account, &kb).await;
+    let c = f.device(&account, &kc).await;
+    let d = f.device(&other, &kd).await;
+    let authorize =
+        |recipient: &str| json!({"recipient":recipient,"password":"long-test-password"});
+    f.expect_status(
+        &account,
+        &a,
+        &ka,
+        "model.authorize",
+        json!({"recipient":b.id,"password":"wrong-password"}),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    f.expect_status(
+        &account,
+        &a,
+        &ka,
+        "model.authorize",
+        authorize(&a.id),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    f.expect_status(
+        &account,
+        &a,
+        &ka,
+        "model.authorize",
+        authorize(&d.id),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    f.expect_status(
+        &account,
+        &a,
+        &kb,
+        "model.authorize",
+        authorize(&b.id),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    f.expect_status(
+        &account,
+        &a,
+        &kb,
+        "model.authorize",
+        json!({"recipient":b.id,"password":"wrong-password"}),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let signed = f.request(&a, &ka, "model.authorize", authorize(&b.id));
+    let initial: Value = f
+        .send(&account, &signed)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        f.send(&account, &signed).await.status(),
+        StatusCode::CONFLICT
+    );
+    let grant = initial["grant"].as_str().unwrap().to_string();
+    let db_grant = grant.clone();
+    f.app
+        .db(move |db| {
+            assert_eq!(
+                db.query_row(
+                    "SELECT COUNT(*) FROM model_sync_grants WHERE digest<>?1",
+                    [db_grant],
+                    |row| row.get::<_, i64>(0)
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let redeem = |sender: &str, grant: &str| json!({"sender":sender,"grant":grant});
+    for (account, device, key, sender) in [
+        (&account, &c, &kc, &a.id),
+        (&account, &b, &kb, &c.id),
+        (&other, &d, &kd, &a.id),
+    ] {
+        f.expect_status(
+            account,
+            device,
+            key,
+            "model.consume",
+            redeem(sender, &grant),
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+    }
+    let x = f.request(&b, &kb, "model.consume", redeem(&a.id, &grant));
+    let y = f.request(&b, &kb, "model.consume", redeem(&a.id, &grant));
+    let (r1, r2) = tokio::join!(f.send(&account, &x), f.send(&account, &y));
+    let mut codes = [r1.status().as_u16(), r2.status().as_u16()];
+    codes.sort();
+    assert_eq!(codes, [200, 404]);
+    let pending = f
+        .call(&account, &a, &ka, "model.authorize", authorize(&b.id))
+        .await;
+    f.app
+        .db(|db| {
+            db.execute("UPDATE model_sync_grants SET expires_at_ms=1", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    f.expect_status(
+        &account,
+        &b,
+        &kb,
+        "model.consume",
+        redeem(&a.id, pending["grant"].as_str().unwrap()),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    f.call(&account, &a, &ka, "model.authorize", authorize(&b.id))
+        .await;
+    f.client
+        .post(format!("{}/v1/auth/logout", f.url))
+        .bearer_auth(&account.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    f.app
+        .db(|db| {
+            assert_eq!(
+                db.query_row("SELECT COUNT(*) FROM model_sync_grants", [], |row| row
+                    .get::<_, i64>(0))?,
+                0
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
 }

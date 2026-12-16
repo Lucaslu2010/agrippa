@@ -1,0 +1,60 @@
+.file-link {
+  display:inline-flex; align-items:center; max-width:100%; vertical-align:middle; gap:5px;
+  min-height:24px; padding:3px 7px; font-size:.92em; word-break:break-all; text-align:left;
+  background:var(--soft); color:var(--accent); border-radius:6px;
+}
+.file-link .icon { width:14px; height:14px; }
+.project-search { position:relative; display:block; margin:12px var(--panel-gutter) 7px; }
+.project-search .icon, .project-search kbd { position:absolute; top:50%; transform:translateY(-50%); pointer-events:none; color:var(--secondary); }
+.project-search .icon { left:10px; }
+.project-search input { width:100%; padding:8px 50px 8px 34px; font-size:13px; border-color:var(--line); background:var(--soft); }
+.project-search kbd { right:11px; font-size:11px; }
+.recent-list { display:flex; gap:6px; align-items:center; padding:5px var(--panel-gutter); overflow-x:auto; }
+.recent-list > span { font-size:11px; color:var(--secondary); flex:none; }
+.recent-list button { min-height:25px; padding:4px 7px; flex:none; background:var(--soft); font-size:12px; max-width:36%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.file-entries { padding:6px 0 14px; }
+.project-row {
+  text-align:left; width:calc(100% - 16px); margin-inline:8px; font-size:13px; font-weight:400; min-height:38px;
+  display:flex; align-items:center; gap:9px; padding:8px 10px; color:var(--ink); background:transparent;
+}
+.project-row > .icon { color:var(--secondary); }
+.project-row > span:not(.file-status) { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.project-row small { flex:none; font-size:11px; font-weight:400; color:var(--secondary); }
+.file-status { color:var(--secondary); min-width:35px; font-size:12px; }
+.file-status.added { color:var(--accent); }
+.file-status.deleted { color:var(--danger); }
+.file-status.modified { color:var(--warning); }
+.project-image { display:block; margin:auto; max-width:100%; max-height:100%; padding:14px; }
+.file-view, .diff-view { padding-block:8px 30px; }
+.file-line, .diff-line {
+  width:100%; padding:2px 12px 2px 6px; gap:8px; min-height:22px; display:flex; align-items:baseline;
+  text-align:left; line-height:1.58; font-size:12px; color:var(--ink); background:transparent;
+  font-weight:400; border-radius:0; border-left:3px solid transparent;
+}
+.file-line code, .line-number, .diff-line code, .diff-header { font:12px/1.6 var(--code-font); tab-size:2; }
+.file-line code, .diff-line code { white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; min-width:0; }
+.line-number { flex:none; width:4ch; user-select:none; color:var(--secondary); font-size:11px; text-align:right; }
+.file-line[aria-pressed="true"], .diff-line[aria-pressed="true"] { border-color:var(--accent); background:var(--accent-soft); }
+.file-line:focus-visible, .diff-line:focus-visible { outline-offset:-2px; }
+.diff-line.plus { background:var(--success-bg); }
+.diff-line.minus { background:var(--danger-bg); }
+.diff-line[aria-pressed="true"] { box-shadow:inset 0 0 0 1px var(--accent); }
+.diff-header { padding:4px var(--panel-gutter); overflow-wrap:anywhere; font-size:11px; color:var(--secondary); background:var(--soft); }
+.diff-note { display:flex; padding:12px; gap:10px; align-items:flex-end; border-top:1px solid var(--line); }
+.diff-note textarea { resize:vertical; max-height:20vh; font-size:13px; }
+.diff-note button { flex:none; font-size:12px; }
+.output-row { display:flex; align-items:center; gap:6px; padding-right:12px; }
+.output-row > .project-row { min-width:0; flex:1; }
+.output-row small { display:block; font-size:12px; margin-top:4px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.result-copies { border-left:2px solid var(--accent-line); margin:0 13px 14px 23px; }
+.result-copies .bench-hint { margin:4px 0; }
+.result-copies .project-row { color:var(--accent); }
+.output-row button:not(.project-row), .result-copies .secondary { flex:none; font-size:12px; padding:5px 8px; min-height:28px; }
+
+.compare-info { margin:12px var(--panel-gutter) 2px; padding:11px 13px; font-size:12px; color:var(--secondary); background:var(--soft); border-radius:10px; overflow-wrap:anywhere; }
+.compare-info strong { display:block; font-size:13px; color:var(--ink); margin-bottom:4px; }
+.compare-info p { margin:4px 0 6px; }
+.compare-info summary { cursor:pointer; }
+.compare-info code { display:block; margin-top:5px; }
+.compare-row small { display:block; margin:-2px var(--panel-gutter) 10px; color:var(--warning); font-size:12px; }
+@container (max-width:425px) { .bench-switch button { font-size:11px; padding-inline:6px; } }

@@ -21,7 +21,7 @@ const label = () => ({
 let account = null;
 let generation = 0;
 let current = '';
-let afterLogin = 'account';
+let afterLogin = 'chat';
 let toastTimer, chat, registration = false, started = false;
 let requestScope = new AbortController();
 const protectedPages = new Set(['account', 'devices', 'chat']);
@@ -41,6 +41,7 @@ function goto(name, replace = false) {
 function resetAccount() {
   account = null;
   registration = false;
+  preferredDevice = undefined;
   chat?.destroy();
   chat = null;
   requestScope.abort();
@@ -132,8 +133,8 @@ function homePage() {
     <section class="explain"><h2>${t('一段对话，<br>两种用法。','One conversation.<br>Two ways to work.')}</h2>
       <div class="explain-rows">
         <article><h3>${t('电脑负责执行','Work on the desktop')}</h3><p>${t('用单个模型，或按顺序设置备用模型。选定工作区后，你可以检查工具操作、从某条回复分支，或为项目启用加密快照。','Pick one model or set a fallback order. Choose a workspace, review tool actions, branch from a reply or enable encrypted project snapshots.')}</p></article>
-        <article><h3>${t('手机和网页只做对话','Talk on mobile and web')}</h3><p>${t('登录同一账户，用电脑上的配对码连接。原工作对话保持不变，继续讨论时会新建纯文本对话。电脑需要保持在线。','Sign in to the same account and pair with your online desktop. Continuing a work thread opens a text chat and leaves the original untouched.')}</p></article>
-        <article><h3>${t('由你决定共享范围','Control what travels')}</h3><p>${t('本机模式不连接设备网络。开启临时共享后，配对端可读取未归档的对话。模型请求仍会发送到你配置的模型服务。','Local mode leaves the device network off. Temporary sharing lets paired clients read unarchived chats. Model requests still go to the provider you choose.')}</p></article>
+        <article><h3>${t('手机和网页只做对话','Talk on mobile and web')}</h3><p>${t('登录同一账户，即可打开在线电脑上的对话。继续讨论工作会话时，Agrippa 会另开一个纯文本对话。','Sign in with the same account to open chats on your online computer. Continuing a work thread starts a separate text chat.')}</p></article>
+        <article><h3>${t('管理对话共享','Manage chat sharing')}</h3><p>${t('在联网模式下，你的账户默认可以加密访问电脑上未归档的对话。你可以在电脑的连接设置中关闭共享。模型请求会发送至你选择的服务。','In Connected mode, your account has encrypted access to unarchived chats by default. You can turn sharing off in your computer’s Connection settings. Model requests go to your chosen provider.')}</p></article>
       </div>
     </section>
     <footer><strong>Agrippa</strong><a href="#download">${label().download}</a><a href="#account">${t('管理账户','Manage account')}</a></footer>
@@ -150,7 +151,7 @@ function browserPlatform() {
 async function downloadPage() {
   const native = browserPlatform();
   const mobile = `<article class="package" id="mobile-download"><div><h2>iPhone · iPad · Android</h2>
-    <p>${t('用手机或平板打开网页对话，配对后即可查看和回复。iPhone 和 iPad 原生应用正在测试中。','Pair in your browser to read and reply from a phone or tablet. The iPhone and iPad app is in testing.')}</p></div>
+    <p>${t('在手机或平板浏览器登录同一账户，即可查看和回复在线电脑上的对话。iPhone 和 iPad 原生应用正在测试中。','Sign in with the same account on your phone or tablet to read and reply to chats on your online computer. The iPhone and iPad app is in testing.')}</p></div>
     <a href="#chat" class="button ${native === 'mobile' ? '' : 'secondary'}">${t('使用网页对话','Use web chat')} ↗</a></article>`;
   page.innerHTML = `<section class="wrap content downloads">
     <h1>${t('下载 Agrippa','Download Agrippa')}</h1>
@@ -158,7 +159,7 @@ async function downloadPage() {
     ${native === 'mobile' ? mobile : ''}
     <div id="packages" aria-live="polite"><p class="muted">${t('正在获取发布清单…','Loading releases…')}</p></div>
     ${native === 'mobile' ? '' : mobile}
-    <details class="help"><summary>${t('第一次使用','First steps')}</summary><p>${t('打开桌面应用，添加模型服务，选择模型。需要跨设备使用时，在此注册，然后在桌面端的连接设置中登录并开启配对。','Open the desktop app and choose a provider and model. To use another device, register here and sign in under Connection on the desktop.')}</p><a href="#register">${t('创建账户','Create account')}</a></details>
+    <details class="help"><summary>${t('第一次使用','First steps')}</summary><p>${t('打开桌面应用，添加模型服务，选择模型。如需跨设备对话，请在桌面端的「设置 → 连接」中选择联网模式，然后在两端登录同一账户。','Open the desktop app and choose a provider and model. For cross-device chat, choose Connected in Settings → Connection on your computer and sign in with the same account on both devices.')}</p><a href="#register">${t('创建账户','Create account')}</a></details>
   </section>`;
   const box = el('packages');
   try {
@@ -208,8 +209,8 @@ async function downloadPage() {
     for (const group of Object.values(groups)) group.sort((a,b)=>order.indexOf(a.platform) - order.indexOf(b.platform));
     const terminal = groups.cli.length ? `<section class="terminal-downloads" aria-labelledby="cli-title">
       <h2 id="cli-title" tabindex="-1">${t('独立命令行版（CLI）','Standalone command line (CLI)')}</h2>
-      <p>${t('轻量版仅用于配对和文字对话。需要另一端保持在线。Windows 和 Linux 桌面包已包含 agrippa-cli，无需重复下载。',
-        'Use the small CLI to pair and chat with an online desktop. Windows and Linux desktop packages already include agrippa-cli.')}</p>
+      <p>${t('登录同一账户，在终端里继续在线电脑上的文字对话。Windows 和 Linux 桌面包已包含 agrippa-cli，无需重复下载。',
+        'Sign in with the same account to continue text chats on an online desktop from your terminal. Windows and Linux desktop packages already include agrippa-cli.')}</p>
       ${groups.cli.map(p=>card(p,false)).join('')}</section>` : '';
     box.innerHTML = groups.desktop.map(p=>card(p,true)).join('') + terminal;
     if (terminal && groups.desktop.length) {
@@ -323,7 +324,7 @@ function authPage(signup) {
       account = data.account;
       registration = signup;
       const destination = signup ? 'account' : afterLogin;
-      afterLogin = 'account';
+      afterLogin = 'chat';
       goto(destination, true);
     } catch (error) {
       if (error.name !== 'AbortError') errorBox.textContent = errorMessage(error);
@@ -430,6 +431,7 @@ function accountPage() {
     try {
       await api('/v1/auth/password', 'POST', {current_password:existing.value,new_password:updated.value});
       resetAccount();
+      afterLogin = 'account';
       goto('login', true);
       notice(t('密码已更改，请重新登录。','Password changed. Sign in again.'));
     } catch (error) {
@@ -443,11 +445,11 @@ function accountPage() {
 
 function devicesPage() {
   accountLayout(t('设备管理','Your devices'), `<div class="device-intro">
-    <p class="muted">${t('只有登录过 Agrippa 桌面端或设备工具的主机才会列在这里。','Hosts enrolled through the desktop app or device bridge appear here.')}</p>
+    <p class="muted">${t('这里列出通过桌面应用或设备工具登录此账户的电脑。','Computers signed in to this account through the desktop app or device bridge appear here.')}</p>
     <button class="button small secondary" id="refresh">${t('刷新','Refresh')}</button></div>
     <div id="devices" aria-live="polite"></div>
-    <details class="help"><summary>${t('如何连接手机或网页？','How do I pair a phone or browser?')}</summary>
-    <p>${t('在电脑的 Agrippa 设置中打开「连接」，选择「配对设备」。登录同一账户后，进入「对话」，选择电脑并粘贴配对码。','Open Connection in Agrippa on your computer, then choose Pair a device. Sign in here with the same account, open Chat, select the computer and paste the code.')}</p></details>`);
+    <details class="help"><summary>${t('如何查看电脑上的对话？','How do I open my desktop chats?')}</summary>
+    <p>${t('在桌面端「设置 → 连接」中选择联网模式，登录同一账户并保持电脑在线。打开网页上的「对话」即可访问。要关闭共享，请前往该电脑的连接设置。','Choose Connected in Settings → Connection on your computer. Sign in with the same account, keep your computer online and open Chat here. To turn off sharing, use Connection settings on that computer.')}</p></details>`);
   const container = el('devices');
   const refreshButton = el('refresh');
   async function refresh() {
@@ -465,19 +467,20 @@ function devicesPage() {
       devices.sort((a,b) => Number(b.online) - Number(a.online) || b.last_seen_ms - a.last_seen_ms);
       container.innerHTML = devices.map((device,i) => {
         const when = new Date(device.last_seen_ms).toLocaleString(zh ? 'zh-CN' : 'en', {dateStyle:'medium',timeStyle:'short'});
-        const status = device.online ? device.chat_available ? t('可配对','Pairing available') : t('在线','Online')
+        const available = AgrippaCompanion.available(device);
+        const status = device.online ? available ? t('可对话','Chat available') : t('在线','Online')
           : t(`上次在线 ${when}`,`Last seen ${when}`);
         return `<article class="device">
           <div><h2>${esc(device.name)}</h2><p>${esc(device.platform)} · <span class="${device.online ? 'online' : ''}">${esc(status)}</span></p>
           <details><summary>${t('设备编号','Device ID')}</summary><code>${esc(device.id)}</code></details></div>
-          <div class="row">${device.chat_available ? `<a href="#chat" data-pair="${i}">${t('配对','Pair')}</a>` : ''}
+          <div class="row">${available ? `<a href="#chat" data-open-chat="${i}">${t('打开对话','Open chat')}</a>` : ''}
           <button class="link" data-rename="${i}">${t('改名','Rename')}</button>
           <button class="link remove" data-remove="${i}">${t('移除','Remove')}</button></div></article>`;
       }).join('');
       for (const [i, device] of devices.entries()) {
         const url = '/v1/devices/' + encodeURIComponent(device.id);
-        const pair = container.querySelector(`[data-pair="${i}"]`);
-        if (pair) pair.onclick = () => { preferredDevice = device.id; };
+        const openChat = container.querySelector(`[data-open-chat="${i}"]`);
+        if (openChat) openChat.onclick = () => { preferredDevice = device.id; };
         container.querySelector(`[data-rename="${i}"]`).onclick = () => modal(t('重命名设备','Rename device'),
           device.name, t('保存','Save'), async name => {
             await api(url,'PATCH',{name});

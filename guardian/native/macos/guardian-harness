@@ -1,8 +1,8 @@
 #!/bin/sh
 # Agrippa's private harness launcher. This is copied into the app bundle with
-# its source snapshot and Python environment; it never searches PATH, ~/.hermes,
-# or another Hermes installation. bootstrap routes only to Agrippa's native API,
-# never through hermes_cli.main or the dashboard/serve product assembly.
+# its source snapshot and Python environment; it never searches PATH, ~/.agrippa,
+# or another Agrippa installation. bootstrap routes only to Agrippa's native API,
+# never through agrippa_cli.main or the dashboard/serve product assembly.
 set -eu
 
 BASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -10,7 +10,7 @@ export PYTHONPATH="$BASE/source"
 export PYTHONNOUSERSITE=1
 export PYTHONDONTWRITEBYTECODE=1
 unset PYTHONHOME PYTHONSTARTUP
-export HERMES_HOME="${GUARDIAN_HARNESS_HOME:?Agrippa harness home is required}"
+export AGRIPPA_HOME="${GUARDIAN_HARNESS_HOME:?Agrippa harness home is required}"
 export GUARDIAN_HARNESS=1
 # Development fixtures use a venv; release bundles additionally carry a relocated
 # interpreter/stdlib and never depend on the build machine's framework Python.

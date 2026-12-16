@@ -1,9 +1,13 @@
 'use strict';
 
-const {BrowserWindow,Menu,app,ipcMain,safeStorage} = require('electron');
+const {BrowserWindow,Menu,app,ipcMain,safeStorage,nativeImage} = require('electron');
 const {join,resolve} = require('node:path');
 const {pathToFileURL} = require('node:url');
+const {ProjectBrowsers} = require('./browser.cjs');
+const {ProjectTerminals} = require('./terminal.cjs');
 const {Desktop} = require('./desktop.cjs');
+const {PastedFiles} = require('./pasted-files.cjs');
+const {systemClock} = require('./system-clock.cjs');
 const {dialogs,external} = require('./dialogs.cjs');
 
 function packagedPaths(resources,bin) {
@@ -35,13 +39,34 @@ async function createDesktopWindow({root,paths,icon,storage=safeStorage}) {
   contents.on('will-attach-webview',event=>event.preventDefault());
   const trustedFrame = event=>!contents.isDestroyed() && event.sender === contents &&
     event.senderFrame === contents.mainFrame && event.senderFrame.url === trusted;
+  const previews = new PastedFiles(nativeImage);
+  contents.ipc.handle('desktop:paste',(event,input)=>trustedFrame(event) ? previews.read(input) : []);
   let ready = false;
   const send = (channel,...values) => {
     if (ready && !contents.isDestroyed() && contents.getURL() === trusted) contents.send(channel,...values);
   };
+  let terminals,browsers;
   const host = {...dialogs(win,(en,zh)=>desktop.t(en,zh)),quit:()=>win.close(),
-    publish:(s,ui)=>send('desktop:view',s,ui),error:error=>send('desktop:error',error)};
+    publish:(s,ui)=>{terminals?.prune();browsers?.prune();send('desktop:view',s,ui);},error:error=>send('desktop:error',error)};
   const desktop = new Desktop({root,paths,storage,host,locale:app.getLocale()});
+  let readingClock = false;
+  const refreshClock = async () => {
+    if (readingClock) return;
+    readingClock = true;
+    try {
+      const clock = await systemClock(app.getSystemLocale());
+      if (win.isDestroyed() || JSON.stringify(clock) === JSON.stringify(desktop.ui.systemClock)) return;
+      desktop.ui.systemClock = clock;
+      if (ready) desktop.publish();
+    } finally { readingClock = false; }
+  };
+  void refreshClock();
+  win.on('focus',refreshClock);
+  terminals=new ProjectTerminals(desktop,paths);
+  browsers=new ProjectBrowsers(win,desktop);
+  contents.ipc.handle('desktop:browser',(event,input)=>trustedFrame(event) ? browsers.request(input) : {error:'unavailable'});
+  contents.ipc.handle('desktop:terminal',(event,input)=>trustedFrame(event) ? terminals.request(input) : {error:'unavailable'});
+  contents.ipc.handle('desktop:workspace',(event,input)=>trustedFrame(event) ? desktop.workspace(input) : {error:'unavailable'});
   const subscribed = event=>{
     if (!trustedFrame(event)) return;
     ready = true;
@@ -55,7 +80,7 @@ async function createDesktopWindow({root,paths,icon,storage=safeStorage}) {
   };
   ipcMain.on('desktop:ready',subscribed);
   ipcMain.on('desktop:action',dispatch);
-  contents.on('did-start-loading',()=>{ ready = false; });
+  contents.on('did-start-loading',()=>{ ready = false;browsers.close();void terminals.close(); });
   win.once('ready-to-show',()=>win.show());
   let closing = false;
   win.on('close',event=>{
@@ -65,11 +90,16 @@ async function createDesktopWindow({root,paths,icon,storage=safeStorage}) {
     void (async ()=>{
       const working = desktop.ui.transition.pending || Object.values(desktop.statuses).some(status=>status.active);
       if (working && !await host.confirmQuit()) { closing = false; return; }
+      browsers.close();
+      await terminals.close();
       await desktop.close();
       win.destroy();
     })().catch(()=>{ closing = false; });
   });
   win.once('closed',()=>{
+    browsers.close();
+    previews.clear();
+    void terminals.close();
     ipcMain.removeListener('desktop:action',dispatch);
     ipcMain.removeListener('desktop:ready',subscribed);
     void desktop.close();

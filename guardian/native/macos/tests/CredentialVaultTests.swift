@@ -498,7 +498,7 @@ private enum CredentialVaultTests {
             try f.replace(sealedFixture(Data(json.utf8), key: key))
             try assertRejected(f, .invalidFormat)
         }
-        let tooLarge = ["providers": ["alpha": String(repeating: "x", count: 65_537)]]
+        let tooLarge = ["providers": ["alpha": String(repeating: "x", count: 131_073)]]
         let invalidJSON = try JSONSerialization.data(withJSONObject: tooLarge)
         try f.replace(sealedFixture(invalidJSON, key: key))
         try assertRejected(f, .invalidFormat)
@@ -747,7 +747,7 @@ private enum CredentialVaultTests {
             try expect(.invalidInput) { try v.saveProvider(id, secret: "synthetic") }
             try expect(.invalidInput) { try v.deleteProvider(id) }
         }
-        try expect(.invalidInput) { try v.saveProvider("alpha", secret: String(repeating: "x", count: 65_537)) }
+        try expect(.invalidInput) { try v.saveProvider("alpha", secret: String(repeating: "x", count: 131_073)) }
         try expect(.invalidInput) { try v.saveAgrippa(Data(count: 262_145)) }
         try check(v.snapshot["status"] == "error")
         try check(try f.bytes() == original)
@@ -757,6 +757,9 @@ private enum CredentialVaultTests {
         try check(f.keychain.reads.count == reads, "snapshot must be pure memory access")
         try check(try v.readProvider("alpha") == "synthetic")
         try check(v.snapshot["status"] == "ready")
+        let largest = String(repeating: "x", count: 131_072)
+        try v.saveProvider("at-limit", secret: largest)
+        try check(try f.vault().readProvider("at-limit") == largest)
         // Exercise aggregate envelope limits without exceeding per-secret limits.
         let large = String(repeating: "x", count: 65_536)
         var reachedLimit = false

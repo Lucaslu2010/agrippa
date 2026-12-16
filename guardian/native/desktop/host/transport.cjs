@@ -80,10 +80,9 @@ class Runtime extends Requests {
     const routing = Object.entries(proposal)
       .map(([key,value]) => key + ': ' + JSON.stringify(value) + '\n').join('');
     demand(Buffer.byteLength(routing) <= 128 * 1024,'model');
-    this.account = account;
     const token = randomBytes(32).toString('hex');
     const env = {...environment(), ...secrets, GUARDIAN_HARNESS:'1',
-      HERMES_HOME:home, GUARDIAN_HARNESS_HOME:home, AGRIPPA_RUNTIME_TOKEN:token};
+      AGRIPPA_HOME:home, GUARDIAN_HARNESS_HOME:home, AGRIPPA_RUNTIME_TOKEN:token};
     const child = this.child = spawn(paths.python, ['-I','-S','-B','-u','-X','utf8', paths.launch,
       '--routing-stdin','runtime','--port','0','--parent-pid',String(process.pid)], {
       cwd:dirname(paths.launch), env, stdio:['pipe','pipe','pipe'], windowsHide:true,
@@ -139,7 +138,8 @@ class Runtime extends Requests {
 
   async connectAccount(account) {
     this.account = account;
-    return this.call('guardian.configure', account);
+    try { return await this.call('guardian.configure', account); }
+    catch (error) { this.account = null; throw error; }
   }
 
   send(message) {
@@ -158,7 +158,8 @@ class Runtime extends Requests {
 
   receive({id,method,params,result,error}) {
     if (!method && typeof id === 'number') {
-      const failure = error && (error.code === 4703 ? fault('recovery',error.data?.recovery_reason) :
+      const failure = error && (error.code === 4704 ? fault('project',error.data?.reason) :
+        error.code === 4703 ? fault('recovery',error.data?.recovery_reason) :
         fault(error.code === 4701 ? 'sync' : 'operation'));
       this.finish(id, result, failure);
       return;
@@ -167,6 +168,8 @@ class Runtime extends Requests {
       this.sync(id,params);
     } else if (method === 'approval' && typeof id === 'string') {
       this.emit('approval', {id, ...params, rpcID:id});
+    } else if (method === 'clarify' && typeof id === 'string' && this.listenerCount('clarify')) {
+      this.emit('clarify', {id,params});
     } else if (method === 'event') {
       this.emit('update', params);
     } else if (method === 'guardian.update') {
@@ -214,9 +217,9 @@ class Device extends Requests {
     this.ended = false;
     this.receiving = Promise.resolve();
   }
-  start() {
+  start(receiveModels = false) {
     demand(!this.child && !this.ended, 'offline');
-    const child = this.child = spawn(this.path, ['bridge'], {
+    const child = this.child = spawn(this.path, receiveModels ? ['bridge','--model-vault'] : ['bridge'], {
       env:environment(), stdio:['pipe','pipe','ignore'], windowsHide:true,
     });
     const stop = () => {
@@ -235,9 +238,12 @@ class Device extends Requests {
         switch (frame.event) {
           case 'credentials': await this.persist(frame.credentials ?? null); break;
           case 'state': this.emit('state', frame); break;
-          case 'result':
-            this.finish(frame.id, frame.result ?? {}, frame.ok === true ? null : fault('network'));
+          case 'result': {
+            const code = typeof frame.error === 'string' && /^model_[a-z_]{1,32}$/.test(frame.error) ? frame.error : 'network';
+            this.finish(frame.id, frame.result ?? {}, frame.ok === true ? null : fault(code));
             break;
+          }
+          case 'model_sync_incoming': this.emit('models',frame); break;
           case 'companion_request': this.emit('request', frame); break;
         }
       }).catch(stop);
@@ -246,7 +252,7 @@ class Device extends Requests {
   command(command, fields = {}) {
     demand(!this.ended && this.child?.stdin?.writable, 'offline');
     const id = randomUUID();
-    return this.track(id, command === 'sync' ? 90000 : 45000, () =>
+    return this.track(id, command === 'model_sync_send' ? 105000 : command === 'sync' ? 90000 : 45000, () =>
       this.child.stdin.write(JSON.stringify({...fields,command,id}) + '\n'));
   }
   stop() {

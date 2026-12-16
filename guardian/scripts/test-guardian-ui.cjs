@@ -15,6 +15,7 @@ const window = {
   matchMedia(query) { return { matches: query.includes('color-scheme') ? systemDark : systemReducedMotion, addEventListener(_type, callback) { mediaListeners.set(query, callback); } }; },
 };
 const context = vm.createContext({
+  TextEncoder,
   crypto: require('node:crypto').webcrypto,
   document, window, Element, navigator: { clipboard: { writeText: async () => {} } }, URL,
   location: { href: 'file:///synthetic/GuardianUI.html' }, innerWidth: 1280, innerHeight: 820,
@@ -222,7 +223,13 @@ assert.match(text(), /Conversation deleted/);
 receive(); chat();
 run("duplicateSession('first')"); lastAction('session.duplicate', { id: 'first' });
 clickAction('session.closeTab', payload => payload.id === 'first'); lastAction('session.closeTab', { id: 'first' });
-run("renameSession('first')"); byID('editor-title').value = 'Renamed conversation'; run('saveEditor()');
+run("renameSession('first')");
+for (const invalid of ['    ', '过长'.repeat(167)]) {
+  byID('editor-title').value = invalid;
+  run('saveEditor()');
+  assert.equal(byID('editor-title').value, invalid, 'Invalid titles must stay editable in the dialog');
+}
+byID('editor-title').value = '  Renamed conversation  '; run('saveEditor()');
 lastAction('session.rename', { id: 'first', title: 'Renamed conversation' });
 run("renameSession('other')");
 assert.equal(byID('editor-title').value, 'Other', 'a new editor must not inherit discarded prior form controls');
@@ -464,11 +471,32 @@ assert.equal(comparisonField(hostile).value, '', 'native candidate version must 
 comparisonField(hostile).value = '1.2.3'; comparisonButton(hostile).click(); lastAction('provider.compareModels', { id: hostile, version: '1.2.3' });
 console.log('PASS diagnostic comparison payload/version validation, native pending, draft preservation, independent failures, set differences, escaping and unchanged catalog/hierarchies');
 
+receive(base, online); settings('connection');
+assert.match(text(), /Turn off chat sharing/);
+receive(base, { ...online, companionEnabled: true, companionActive: true });
+assert.match(text(), /Your other devices can read conversations/);
+clickAction('companion.setEnabled'); lastAction('companion.setEnabled', { enabled: false });
+receive(base, { ...online, companionEnabled: false, companionActive: false });
+assert.match(text(), /Chat sharing is off for this desktop/);
+clickAction('companion.setEnabled'); lastAction('companion.setEnabled', { enabled: true });
+receive(base, { ...online, companionEnabled: true, companionActive: false, agrippa: { ...online.agrippa, status: 'offline' } });
+assert.match(text(), /available when this desktop is connected/);
+clickAction('companion.setEnabled'); lastAction('companion.setEnabled', { enabled: false });
+receive({ ...base, preferences: { language: 'Chinese' } }, { ...online, companionEnabled: false });
+assert.match(text(), /这台电脑的对话共享已关闭/);
+clickAction('companion.setEnabled'); lastAction('companion.setEnabled', { enabled: true });
+receive(base, { ...online, transition: { pending: true } });
+noAction(() => clickAction('companion.setEnabled'));
+receive(base, local);
+assert.equal($('[data-action="companion.setEnabled"]'), null);
+noAction(() => run("send('companion.setEnabled', { enabled: true })"));
+console.log('PASS encrypted chat Settings reflect availability and the account preference');
+
 // Sync, repair and extension state: absence never implies success.
 const revision = 'a'.repeat(64);
 const sync = { ...online, agrippa: { ...online.agrippa, token: 'never-render-token', seed: 'never-render-seed', devices: [{ id: hostile, name: '<img src=x onerror=alert(1)>', platform: 'linux', online: true }] }, guardian: {
   status: 'pending', extensions: { status: 'incomplete', pending_revision: revision },
-  sessions: [{ logical_session_id: hostile, title: '<script>session</script>', owner_device: 'device', revision: 4, status: 'recoverable', executor: 'hermes', runtime_version: 'guardian-hermes-snapshot-1' }, { logical_session_id: 'unknown', title: 'Unknown runtime', status: 'pending' }],
+  sessions: [{ logical_session_id: hostile, title: '<script>session</script>', owner_device: 'device', revision: 4, status: 'recoverable', executor: 'agrippa', runtime_version: 'agrippa-snapshot-2' }, { logical_session_id: 'unknown', title: 'Unknown runtime', status: 'pending' }],
   issues: [{ ticket_id: hostile, title: '<img src=x>', summary: '<script>issue</script>', status: 'blocked' }],
 } };
 receive(base, sync); settings('connection');

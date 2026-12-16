@@ -1,30 +1,15 @@
 import Foundation
 
-/// One interactive pairing. Never put the key or code in WebKit state,
-/// preferences, the transcript, or a URL.
 final class CompanionHost {
-    private var cipher: CompanionCipher?
-    private var expires = Date.distantPast
+    private let key: CompanionHostKey
+    var publicKey: String { key.publicKey }
     private var seen: [String: Date] = [:]
-    var active: Bool { cipher != nil && expires > Date() }
-    var pairingCode: String? { active ? cipher?.pairingCode : nil }
 
-    func enable(deviceID: String) {
-        cipher = CompanionCipher(deviceID: deviceID)
-        seen.removeAll()
-        expires = Date().addingTimeInterval(8 * 3600)
-    }
-
-    func disable() {
-        cipher = nil
-        expires = .distantPast
-        seen.removeAll()
-    }
+    init(deviceID: String) { key = CompanionHostKey(deviceID: deviceID) }
 
     func receive(deviceID: String, id: String, payload: String,
                  perform: (CompanionRequest) -> CompanionReply) -> String {
-        guard active, let cipher, cipher.deviceID == deviceID,
-              let request = try? cipher.open(CompanionRequest.self, from: payload, id: id, reply: false) else { return "" }
+        guard key.deviceID == deviceID, let (request, exchange) = try? key.receive(payload, id: id) else { return "" }
         let now = Date()
         seen = seen.filter { $0.value > now }
         guard seen[id] == nil, seen.count < 2048 else { return "" }
@@ -35,7 +20,7 @@ final class CompanionHost {
             seen[id] = now.addingTimeInterval(245)
             result = perform(request)
         }
-        return (try? cipher.seal(result, id: id, reply: true)) ?? ""
+        return (try? exchange.sealReply(result)) ?? ""
     }
 }
 
@@ -93,7 +78,7 @@ enum CompanionTranscript {
             }
             var line = CompanionLine(id: row.id, role: row.role,
                                      text: String(decoding: data.prefix(limit), as: UTF8.self),
-                                     state: row.completion.rawValue)
+                                     state: row.completion.rawValue, timestampMs: row.timestampMs)
             let size = (try? JSONEncoder().encode(line).count) ?? Int.max
             if size > 38_000 - bytes || lines.count == 60 {
                 if lines.isEmpty {
@@ -158,15 +143,22 @@ enum CompanionTranscript {
               text.utf8.count <= 16_384, let messageID = request.messageID, UUID(uuidString: messageID) != nil else {
             return (CompanionReply(error: "invalid_text"), nil)
         }
-        let id = "paired-" + messageID.lowercased()
+        guard request.action == "send" || request.action == "continue" else {
+            return (CompanionReply(error: "unavailable"), nil)
+        }
+        let receiptSuffix = "-" + messageID.lowercased()
+        let id = "companion" + receiptSuffix
+        func matchesReceipt(_ row: ChatMessage) -> Bool {
+            row.role == "user" && row.id.hasSuffix(receiptSuffix)
+        }
         if let match = store.sessions.first(where: { $0.effectiveRuntimeOwner == owner && $0.textOnly == true &&
-            $0.messages.contains(where: { $0.id == id }) }) {
-            guard !match.archived, match.messages.contains(where: { $0.id == id && $0.text == text }) else {
+            $0.messages.contains(where: matchesReceipt) }) {
+            guard !match.archived, match.messages.contains(where: { matchesReceipt($0) && $0.text == text }) else {
                 return (CompanionReply(error: "changed"), nil)
             }
             return (CompanionReply(thread: thread(match, busy: busy(match.id))), nil)
         }
-        var chat = Session(id: UUID().uuidString, title: String(text.prefix(40)), pinned: false,
+        var chat = Session(id: UUID().uuidString, title: "Untitled", pinned: false,
                            archived: false, messages: [], runtimeOwner: owner)
         chat.textOnly = true
         if let sourceID = request.session {
@@ -176,10 +168,11 @@ enum CompanionTranscript {
             if source.textOnly == true && request.action == "send" {
                 chat = source
             } else if source.textOnly != true && request.action == "continue" {
-                chat.messages = history(source).map { ChatMessage(role: $0.role, text: $0.text) }
+                chat.messages = history(source).map { ChatMessage(role: $0.role, text: $0.text, timestampMs: $0.timestampMs) }
             } else { return (CompanionReply(error: "read_only"), nil) }
         } else if request.action != "send" { return (CompanionReply(error: "unavailable"), nil) }
-        chat.messages.append(ChatMessage(id: id, role: "user", text: text))
+        chat.messages.append(ChatMessage.authoredUser(id: id, text: text))
+        chat.fillDefaultTitle()
         return (CompanionReply(thread: thread(chat, busy: true)), chat)
     }
 }

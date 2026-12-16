@@ -39,7 +39,19 @@ async function sessionAction(app,action,p) {
     case 'session.rename':
       item.title = userText(p.title,1000);
       item.untitled = false;
-      break;
+      app.commit();
+      if (item.logicalSessionID === item.id && item.syncAccountID === app.account?.account_id &&
+          app.ui.agrippa.status === 'online' && !app.ui.agrippa.upgrade_required) {
+        try {
+          const runtime = await app.runtime();
+          if (app.history === h && app.engine === runtime && h.sessions.includes(item)) {
+            await runtime.call('agrippa.conversation.rename',{conversation_id:item.id,display_title:item.title});
+          }
+        } catch {
+          if (app.history === h && h.sessions.includes(item)) throw fault('title_sync');
+        }
+      }
+      return;
     case 'session.pin': item.pinned = !item.pinned; break;
     case 'session.archive':
       demand(!app.turns.busy(item.id),'busy');
@@ -49,6 +61,7 @@ async function sessionAction(app,action,p) {
       break;
     case 'session.delete': {
       demand(!app.turns.busy(item.id),'busy');
+      demand(!h.sessions.some(row=>row.fork?.parentSessionID === item.id || row.canonicalParentID === item.id),'children');
       const ids = new Set([item.id,...h.sideTasks.filter(s => s.sessionID === item.id).map(s=>s.id)]);
       closeTab(h,item.id);
       h.sideTasks = h.sideTasks.filter(t => !ids.has(t.id));
@@ -61,9 +74,9 @@ async function sessionAction(app,action,p) {
     }
     case 'session.duplicate': {
       demand(!item.repairTicketID && !app.turns.busy(item.id),'busy');
-      const copy = session(item.title + app.t(' (copy)','（副本）'));
+      const copy = {...session(item.title + app.t(' (copy)','（副本）')),untitled:false};
       copy.messages = visible(item).filter(m => m.completion === 'complete' && ['user','assistant'].includes(m.role))
-        .map(m => complete(m.role,m.text));
+        .map(m => complete(m.role,m.text,m.timestampMs));
       if (item.textOnly) copy.textOnly = true;
       app.add(copy);
       break;
@@ -75,14 +88,19 @@ async function sessionAction(app,action,p) {
   app.commit();
 }
 
-async function chooseWorkspace(app,row) {
+async function chooseWorkspace(app,row,create=false) {
+  const previous = row;
+  demand(app.history.selectedSessionID === row.id && !row.textOnly && !row.repairTicketID,'changed');
+  if (create) row={...session(app.untitled()),untitled:true};
   demand(!row.canonicalBinding && !row.fork && !row.logicalSessionID && !row.textOnly &&
     !row.repairTicketID && !row.messages.length && !app.turns.busy(row.id),'changed');
   const chosen = await app.host.workspace();
   if (!chosen) return false;
   const path = realpathSync.native(chosen);
   demand(statSync(path).isDirectory() && path !== parse(path).root && path !== resolve(homedir()),'workspace');
-  demand(row === app.turns.row(row.id) && !row.canonicalBinding && !row.messages.length && !app.turns.busy(row.id),'changed');
+  demand(app.history.selectedSessionID===previous.id && previous===app.turns.row(previous.id) &&
+    !row.canonicalBinding && !row.messages.length && !app.turns.busy(row.id),'changed');
+  if (create) app.add(row);
   row.workspacePath = path;
   row.workspaceID = randomUUID();
   app.commit();
