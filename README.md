@@ -12,6 +12,26 @@ The official website is [agrippa.wh1spered.com](https://agrippa.wh1spered.com). 
 
 ## Download and start
 
+### Install the CLI from a terminal
+
+The website source lists this CLI installer command for macOS on Apple silicon and Linux x64:
+
+```bash
+curl -fsSL https://agrippa.wh1spered.com/install.sh | bash
+```
+
+On Windows x64, use PowerShell:
+
+```powershell
+irm https://agrippa.wh1spered.com/install.ps1 | iex
+```
+
+These commands download and immediately run a remote script; review the script first if you prefer. Install Node.js 22 or later and Python 3.13 with pip, then open a new terminal in your project and run `agrippa`. Inside Agrippa, use `/setup` and `/settings` to configure a model provider. The installers may update your user PATH.
+
+The installer URLs returned HTTP 403 when last checked, so their live availability and behavior could not be verified. If they are unavailable, use the manual download instructions below.
+
+### Download manually
+
 1. Open the [official downloads page](https://agrippa.wh1spered.com/#download) and choose the desktop application or standalone CLI for your operating system. Check the available version and platform before downloading.
 2. For the desktop application, extract the package and open Agrippa. Windows and Linux packages keep their resources alongside the executable; on macOS, move `Agrippa.app` to Applications.
 3. For the standalone CLI, extract the `-cli` archive and add its `Agrippa-CLI` directory to your PATH. Install Node.js 22 or later; if you are not using a bundled desktop runtime, also install Python 3.13 with pip.

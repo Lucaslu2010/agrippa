@@ -51,6 +51,24 @@ Adding a file keeps it in the draft. On **Send** or **Queue**, the local paths b
 
 ## CLI only
 
+### Install from a terminal
+
+For macOS on Apple silicon or Linux x64, the website lists:
+
+```bash
+curl -fsSL https://agrippa.wh1spered.com/install.sh | bash
+```
+
+For Windows x64, use PowerShell:
+
+```powershell
+irm https://agrippa.wh1spered.com/install.ps1 | iex
+```
+
+These commands download and immediately execute a remote script. Review the script before running it if you prefer; the installers may update your user PATH. Install Node.js 22 or later and Python 3.13 with pip, open a new terminal, and run `agrippa` in your project. Use `/setup` and `/settings` to configure it.
+
+The installer URLs returned HTTP 403 when last checked, so their live availability and behavior could not be verified. If they are unavailable, use the manual archive instructions below.
+
 ### Run the local agent
 
 Install Node.js 22 or later. If you use the standalone archive, install Python 3.13 with pip. The CLI can also use the Python runtime in a desktop package. On macOS it looks in `/Applications/Agrippa.app`. For another installation, set `AGRIPPA_TUI_RUNTIME` to the absolute path of `Contents/Resources/AgrippaRuntime` on macOS or `resources/runtime` on Windows and Linux.
