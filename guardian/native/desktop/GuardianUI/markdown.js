@@ -1,7 +1,7 @@
 'use strict';
 
 // Agrippa's local, intentionally small Markdown renderer. Model HTML is never
-// trusted. Media is represented as a link, not a remote image or embedded frame.
+// trusted. Local image previews use the scoped file reader.
 function guardianSafeHref(raw) {
   try {
     const value = String(raw || '').trim();
@@ -9,14 +9,8 @@ function guardianSafeHref(raw) {
     return /^(https?:|mailto:)$/.test(url.protocol) || value.startsWith('#') ? url.href : null;
   } catch (_) { return null; }
 }
-function guardianMath(source) {
-  let text = String(source || ''), prior;
-  do {
-    prior = text;
-    text = text.replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g,
-      '<span class="fraction"><span class="top">$1</span><span class="bottom">$2</span></span>');
-  } while (text !== prior);
-  return text;
+function guardianMath(source, display = false) {
+  return AgrippaMath.render(source, display);
 }
 function guardianStripOrphanMathCloser(source) {
   let raw = String(source ?? '');
@@ -26,7 +20,7 @@ function guardianStripOrphanMathCloser(source) {
   return raw;
 }
 function markdownLink(label, rawURL) {
-  const project = projectLink(rawURL,label);
+  const project = projectLink(rawURL,label,true);
   if (project) return project;
   const href = guardianSafeHref(rawURL);
   if (!href) return esc(label);
@@ -40,13 +34,18 @@ function guardianInline(source) {
   const stash = html => `\u0000GUARDIAN_MD_${slots.push(html) - 1}\u0000`;
   let raw = guardianStripOrphanMathCloser(source).replace(/\u0000/g, '');
   raw = raw.replace(/`([^`\n]+)`/g, (_match, code) => stash(projectLink(code) || localPreviewLink(code) || `<code>${esc(code)}</code>`));
-  raw = raw.replace(/!\[([^\]]*)\]\(([^\s)]+)\)/g, (_match, label, url) =>
-    stash(`<span class="md-media">Image: ${markdownLink(label || url, url)}</span>`));
-  raw = raw.replace(/\[([^\]]+)\]\(([^\s)]+)\)/g, (_match, label, url) => stash(markdownLink(label, url)));
+  const decodeTarget = (angle, target) => (angle || target || '').trim();
+  raw = raw.replace(/!\[([^\]]*)\]\((?:<([^>\n]+)>|([^)\n]+))\)/g, (_match, label, angle, target) => {
+    const url = decodeTarget(angle,target);
+    return stash(conversationImage(url,label) || `<span class="md-media">Image: ${markdownLink(label || url,url)}</span>`);
+  });
+  raw = raw.replace(/\[([^\]]+)\]\((?:<([^>\n]+)>|([^)\n]+))\)/g, (_match, label, angle, target) =>
+    stash(markdownLink(label,decodeTarget(angle,target))));
+  raw = raw.replace(/\bfile:\/\/[^\s<>]+/g, url => stash(projectLink(url) || esc(url)));
   raw = raw.replace(/<(https?:\/\/[^>\s]+|mailto:[^>\s]+|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,})>/g, (_match, url) =>
     stash(markdownLink(url.replace(/^mailto:/, ''), url.includes('@') && !url.includes(':') ? 'mailto:' + url : url)));
   raw = raw.replace(/(?<!\$)\$([^\s$](?:[^$\n]*?[^\s$])?)\$(?!\$)|\\\(([^\n]+?)\\\)/g, (_match, dollar, slash) =>
-    stash(`<span class="math-inline">${guardianMath(esc(dollar || slash))}</span>`));
+    stash(`<span class="math-inline">${guardianMath(dollar || slash)}</span>`));
   raw = raw.replace(/\b(https?:\/\/[^\s<]+)/g, (_match, url) => {
     const tail = (url.match(/[),.;:!?]+$/) || [''])[0];
     const clean = tail ? url.slice(0, -tail.length) : url;
@@ -119,7 +118,7 @@ function renderModelText(source) {
         if (j < lines.length) { parts.push(lines[j].trimEnd().slice(0, -closer.length)); i = j; }
         else { out.push(`<p class="md-paragraph">${guardianInline(line)}</p>`); i++; continue; }
       }
-      out.push(`<div class="md-math-block">${guardianMath(esc(parts.join('\n')))}</div>`); i++; continue;
+      out.push(`<div class="md-math-block">${guardianMath(parts.join('\n'), true)}</div>`); i++; continue;
     }
     const heading = line.match(/^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+\s*)?$/);
     if (heading) {

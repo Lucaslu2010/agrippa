@@ -14,6 +14,51 @@ use tokio_tungstenite::{
 };
 
 #[tokio::test]
+async fn math_assets_are_self_hosted_and_match_the_shared_renderer() {
+    let f = Fixture::configured(60_000, true).await;
+    for (path, expected) in [
+        (
+            "/math.js",
+            include_str!("../../../native/desktop/GuardianUI/math.js"),
+        ),
+        (
+            "/katex.min.js",
+            include_str!("../../../native/desktop/GuardianUI/vendor/katex.min.js"),
+        ),
+        (
+            "/LICENSE.katex",
+            include_str!("../../../native/desktop/GuardianUI/vendor/LICENSE.katex"),
+        ),
+    ] {
+        let response = f
+            .client
+            .get(format!("{}{}", f.url, path))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response.headers()["content-security-policy"]
+                .to_str()
+                .unwrap()
+                .contains("script-src 'self'")
+        );
+        assert_eq!(response.text().await.unwrap(), expected);
+    }
+    let html = f
+        .client
+        .get(format!("{}/", f.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(html.find("/katex.min.js").unwrap() < html.find("/math.js").unwrap());
+    assert!(html.find("/math.js").unwrap() < html.find("/chat.js").unwrap());
+}
+
+#[tokio::test]
 async fn trusted_proxy_separates_client_budgets_and_shares_login_register_budget() {
     let f = Fixture::configured(60_000, true).await;
     for n in 0..12 {

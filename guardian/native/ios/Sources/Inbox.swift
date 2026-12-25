@@ -79,7 +79,7 @@ struct Inbox: View {
                             VStack(alignment: .leading, spacing: 5) {
                                 Text(item.title.isEmpty ? words("未命名", "Untitled") : item.title)
                                     .font(.body.weight(.medium)).lineLimit(2)
-                                Text(item.busy ? words("正在回复…", "Working…") :
+                                Text(item.waiting == true ? words("等待你处理", "Needs attention") : item.busy ? words("正在回复…", "Working…") :
                                      item.chat ? words("纯文本对话", "Text chat") : words("工作会话", "Work thread"))
                                     .font(.footnote).foregroundStyle(.secondary)
                             }
@@ -173,7 +173,9 @@ private struct Reader: View {
                     ForEach(model.lines) { line in
                         MessageRow(line: line).id(line.id)
                     }
-                    if model.current?.busy == true {
+                    if let item = model.interaction {
+                        RemoteRequest(model:model, item:item).id(item.id)
+                    } else if model.current?.busy == true {
                         HStack { ProgressView(); Text(words("正在等待电脑回复…", "Waiting for your computer…")) }
                             .font(.footnote).foregroundStyle(.secondary)
                     }
@@ -198,7 +200,18 @@ private struct Reader: View {
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
             WarningText(text: model.warning)
-            if model.current?.chat == false {
+            if model.agentEnabled, let turn = model.current?.turnID {
+                Button(words("停止本轮", "Stop turn"), role: .destructive) {
+                    Task { await model.respond("stop",id:turn) }
+                }.disabled(model.sending)
+            }
+            if model.agentEnabled && model.current?.chat != true && model.current?.busy != true {
+                Toggle(words("使用电脑上的智能体和工具", "Use desktop agent and tools"), isOn:$model.useAgent)
+                    .font(.subheadline).disabled(model.sending || model.retry)
+            }
+            if model.agentMode {
+                EmptyView()
+            } else if model.current?.chat == false {
                 Text(short ? words("发送会新建纯文本对话", "Sends in a new text chat") :
                         words("发送会新建纯文本对话，带入最近最多 20 轮，长消息会节选。原会话不变。",
                               "Opens a text chat with up to 20 recent turns. Long messages may be excerpted. The original stays unchanged."))
@@ -268,8 +281,12 @@ private struct MessageRow: View {
                     }
                 }
             }
-            Text(verbatim: line.text).lineSpacing(4).textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
+            if !user && MathMessage.containsMath(line.text) {
+                MathMessage(text: line.text)
+            } else {
+                Text(verbatim: line.text).lineSpacing(4).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if line.state == "interrupted" {
                 Text(words("回复已中断", "Response interrupted")).font(.footnote).foregroundStyle(.secondary)
             }
@@ -289,5 +306,76 @@ private extension View {
         } else {
             defaultScrollAnchor(.bottom)
         }
+    }
+}
+
+private struct RemoteRequest: View {
+    let model: ChatModel
+    let item: CompanionInteraction
+    @State private var notes: [String:String] = [:]
+    @State private var selected: [String:Set<String>] = [:]
+
+    private func answers() -> [String:String] {
+        var values = item.answers ?? [:]
+        for q in item.questions ?? [] where values[q.qid] == nil {
+            var entries = q.choices.filter { selected[q.qid]?.contains($0) == true }
+            let extra = (notes[q.qid] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !extra.isEmpty { entries.append(extra) }
+            if q.multi_select, !entries.isEmpty, let data = try? JSONEncoder().encode(entries) {
+                values[q.qid] = String(decoding:data,as:UTF8.self)
+            } else { values[q.qid] = entries.first ?? "" }
+        }
+        return values
+    }
+
+    @ViewBuilder private func question(_ q: CompanionQuestion) -> some View {
+        Text(q.question).font(.headline)
+        if let locked = item.answers?[q.qid] {
+            Text(locked.isEmpty ? words("已跳过","Skipped") : locked).foregroundStyle(.secondary)
+        } else {
+            ForEach(q.choices.indices, id: \.self) { index in
+                let option = q.choices[index]
+                let checked = selected[q.qid]?.contains(option) == true
+                Button {
+                    if checked { selected[q.qid]?.remove(option) }
+                    else if q.multi_select { selected[q.qid,default:[]].insert(option) }
+                    else { selected[q.qid] = [option]; notes[q.qid] = "" }
+                } label: {
+                    Label(option,systemImage:checked ? "checkmark.circle.fill" : "circle")
+                        .frame(maxWidth:.infinity, minHeight:40, alignment:.leading)
+                }
+            }
+            TextField(words("输入回答，留空则跳过","Type an answer or leave blank to skip"),
+                      text:Binding(get:{ notes[q.qid] ?? "" },set:{ value in
+                          notes[q.qid] = value
+                          if !q.multi_select { selected[q.qid] = [] }
+                      }),axis:.vertical).textFieldStyle(.roundedBorder)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment:.leading, spacing:12) {
+            if let task = item.task { Text(task).font(.caption).foregroundStyle(.secondary) }
+            if item.kind == "approval", let command = item.command {
+                Text(words("命令审批","Command approval")).font(.headline)
+                if let reason = item.reason { Text(reason).font(.subheadline) }
+                Text(command).font(.system(.body, design:.monospaced)).textSelection(.enabled)
+                    .fixedSize(horizontal:false, vertical:true)
+                HStack {
+                    Button(words("拒绝","Deny"), role:.destructive) { Task { await model.respond("deny",id:item.id) } }
+                    Spacer()
+                    Button(words("允许一次","Allow once")) { Task { await model.respond("approve",id:item.id) } }
+                        .buttonStyle(.bordered)
+                }
+            } else if item.kind == "question" {
+                ForEach(item.questions ?? [],id: \.qid) { q in question(q) }
+                Button(words("提交回答","Submit answers")) {
+                    let values = answers()
+                    Task { await model.respond("answer",id:item.id,answers:values) }
+                }.buttonStyle(.borderedProminent)
+            }
+        }
+        .padding().background(Color.secondary.opacity(0.09),in:RoundedRectangle(cornerRadius:16))
+        .disabled(model.sending)
     }
 }

@@ -1,0 +1,10 @@
+body { overflow: auto; }
+.setup { max-width: 620px; margin: 0 auto; padding: 44px 24px; }
+.setup > header { display: flex; align-items: center; gap: 14px; }
+.setup h1 { margin: 0; }
+.setup .caption { font-size: 14px; margin: 16px 0; }
+.setup progress { width: 100%; accent-color: var(--action); }
+.setup ul { list-style: none; padding: 0; margin: 10px 0 20px; }
+.setup li { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.setup details { margin-top: 20px; }
+.setup pre { max-height: 200px; padding: 10px; white-space: pre-wrap; overflow: auto; color: var(--ink); background: var(--soft); }

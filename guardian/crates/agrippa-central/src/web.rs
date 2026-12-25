@@ -48,6 +48,24 @@ pub async fn chat() -> impl IntoResponse {
         include_str!("../web/chat.js"),
     )
 }
+pub async fn math() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../../../native/desktop/GuardianUI/math.js"),
+    )
+}
+pub async fn katex() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../../../native/desktop/GuardianUI/vendor/katex.min.js"),
+    )
+}
+pub async fn katex_license() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        include_str!("../../../native/desktop/GuardianUI/vendor/LICENSE.katex"),
+    )
+}
 pub async fn mark() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "image/png")],

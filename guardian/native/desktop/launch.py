@@ -9,9 +9,11 @@ def prepare():
     root = Path(__file__).resolve().parent
     if not sys.flags.isolated or not sys.flags.no_site:
         raise SystemExit("Launch with Agrippa's isolated interpreter")
-    site.addsitedir(str(root / "packages"))
-    sys.path.insert(0, str(root / "source"))
-    os.environ['SSL_CERT_FILE'] = str(root / 'packages/certifi/cacert.pem')
+    packages = Path(os.environ.pop("AGRIPPA_TUI_PACKAGES", root / "packages"))
+    source = Path(os.environ.pop("AGRIPPA_TUI_SOURCE", root / "source"))
+    site.addsitedir(str(packages))
+    sys.path.insert(0, str(source))
+    os.environ['SSL_CERT_FILE'] = str(packages / 'certifi/cacert.pem')
     if os.name == 'nt':
         # Python children and JSON-lines RPC must use the same encoding on non-UTF-8 PCs.
         os.environ['PYTHONUTF8'] = '1'

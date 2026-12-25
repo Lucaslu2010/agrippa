@@ -39,6 +39,7 @@ def _redact_terminal_error_text(value: Any) -> str:
 
 
 from tools.registry import tool_error
+from tools.readonly_python import ReadonlyPython, is_readonly_python_candidate, readonly_python_command
 from tools.terminal_tool_lifecycle import (
     _check_disk_usage_warning, _cleanup_inactive_envs, _create_configured_env,
     _evict_environment_for_task, cleanup_all_environments, ensure_task_env,
@@ -145,11 +146,12 @@ def _docker_has_host_access(config: Dict[str, Any]) -> bool:
 
 
 def _check_all_guards(command: str, env_type: str,
-                      has_host_access: bool = False) -> dict:
+                      has_host_access: bool = False, *, readonly_python: bool = False) -> dict:
     """Delegate to consolidated guard (tirith + dangerous cmd) with CLI callback."""
     return _check_all_guards_impl(command, env_type,
                                   approval_callback=_get_approval_callback(),
-                                  has_host_access=has_host_access)
+                                  has_host_access=has_host_access,
+                                  readonly_python=readonly_python)
 
 
 from tools.environments.base import EnvironmentConnectionError
@@ -159,6 +161,7 @@ from tools.environments.base import EnvironmentConnectionError
 TERMINAL_TOOL_DESCRIPTION = """Execute shell commands. The host OS, shell, and terminal backend are stated in your environment section — write commands for THAT platform. Filesystem, current working directory, and exported environment variables persist between calls.
 
 Do NOT use cat/head/tail (use read_file), grep/rg/find/ls (use search_files), sed/awk (use patch), or echo/heredoc file creation (use write_file). Reserve terminal for: builds, installs, git, processes, scripts, network, package managers — anything that needs a shell. Output is auto-truncated with the full text saved to a file — never pipe through tail/head to shorten it.
+When a script is needed to inspect or analyze data, plan related read-only checks together so the user can review one complete script rather than a series of incremental snippets.
 Environment state persists: activate a virtualenv or export variables once per session, not before every command.
 
 Foreground (default): returns INSTANTLY when the command finishes, even with a high timeout — set timeout generously for long builds and fixed waits.
@@ -846,15 +849,29 @@ class _ApprovalVerdict:
     """
     note: Optional[str] = None
     approved_run: bool = False
+    readonly_command: Optional[ReadonlyPython] = None
 
 
-def _run_approval_guards(command: str, env_type: str, config: Dict[str, Any], *, force: bool) -> _ApprovalVerdict:
+def _readonly_python_workspace(command: str, env_type: str, session_key: str) -> str | None:
+    if env_type != "local" or not is_readonly_python_candidate(command):
+        return None
+    from tools.approval_context import _get_approval_mode
+
+    workspace = resolve_task_overrides(session_key).get("analysis_workspace")
+    return workspace if workspace and _get_approval_mode() == "smart" else None
+
+
+def _run_approval_guards(command: str, env_type: str, config: Dict[str, Any], *, force: bool,
+                         readonly_command: Optional[ReadonlyPython] = None) -> _ApprovalVerdict:
     """Run tirith + dangerous-command guards; ``force`` skips them entirely.
     Raises :class:`_Rejected` when the command may not run (denied, or pending
     gateway approval)."""
     if force:
         return _ApprovalVerdict(approved_run=True)
-    approval = _check_all_guards(command, env_type, has_host_access=_docker_has_host_access(config))
+    approval = _check_all_guards(
+        command, env_type, has_host_access=_docker_has_host_access(config),
+        readonly_python=readonly_command is not None,
+    )
     if not approval["approved"]:
         if approval.get("status") == "pending_approval":  # gateway ask mode
             raise _Rejected(_error_json(
@@ -881,6 +898,9 @@ def _run_approval_guards(command: str, env_type: str, config: Dict[str, Any], *,
         )
     if approval.get("smart_approved"):
         return _ApprovalVerdict(note=f"Command was flagged ({desc}) and auto-approved by smart approval.")
+    if approval.get("readonly_python") and readonly_command:
+        return _ApprovalVerdict(note="Python analysis is restricted to read-only project access with networking disabled.",
+                                readonly_command=readonly_command)
     return _ApprovalVerdict()
 
 
@@ -1072,6 +1092,7 @@ def _run_foreground(
     command: str, env: Any, plan: _ExecPlan, *,
     task_id: Optional[str], session_id: Optional[str], session_key: str,
     workdir: Optional[str], approval_note: Optional[str], clear_interrupt: bool,
+    readonly_command: Optional[ReadonlyPython] = None,
 ) -> str:
     """Execute in the foreground with retry on transient errors, then finalize."""
     max_retries = 3
@@ -1091,6 +1112,14 @@ def _run_foreground(
             command_cwd = _resolve_command_cwd(
                 workdir=workdir, default_cwd=plan.cwd, session_key=session_key, env_type=env_type,
             )
+            if readonly_command is not None:
+                proc = readonly_command.spawn()
+                result = env._wait_for_process(proc, timeout=effective_timeout, bounded_capture=True)
+                # A successful chdir still carries forward when the original
+                # command used cd and the caller did not pass an explicit workdir.
+                if result.get("returncode") == 0:
+                    result.update(cwd=str(readonly_command.cwd), cwd_observed=True)
+                break
             # bounded_capture: model-facing output keeps a head/tail window
             # while streaming so a verbose command can't OOM the gateway;
             # internal env.execute() consumers stay unbounded.
@@ -1261,7 +1290,13 @@ def terminal_tool(
             ))
         # Pre-exec security checks (tirith + dangerous command detection);
         # force=True means the user already confirmed.
-        verdict = _run_approval_guards(command, env_type, plan.config, force=force)
+        readonly_command = None
+        if not (force or background or pty or _host_local or plan.promoted_from_foreground_timeout):
+            if workspace := _readonly_python_workspace(command, env_type, session_key):
+                command_cwd = _resolve_command_cwd(workdir=workdir, default_cwd=plan.cwd, session_key=session_key,
+                                                   env_type=env_type)
+                readonly_command = readonly_python_command(command, workspace, command_cwd)
+        verdict = _run_approval_guards(command, env_type, plan.config, force=force, readonly_command=readonly_command)
 
         pty_disabled = pty and _command_requires_pipe_stdin(command)
         if plan.promoted_from_foreground_timeout is not None:
@@ -1283,6 +1318,7 @@ def terminal_tool(
             command, env, plan,
             task_id=task_id, session_id=session_id, session_key=session_key,
             workdir=workdir, approval_note=verdict.note, clear_interrupt=verdict.approved_run,
+            readonly_command=verdict.readonly_command,
         )
     except _Rejected as r:
         return r.result_json

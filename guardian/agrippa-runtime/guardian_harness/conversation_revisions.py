@@ -34,13 +34,11 @@ def before_turn(manager, row, params):
                 return None
             if _replay(current) != _replay(anchor['state']):
                 return None
-            manager.validate_route(anchor['state'])
             return aid, None
         if row['parent_id']:
             origin = fork_origin(current)
             if not origin or origin['conversation_id'] != cid or origin['parent_conversation_id'] != row['parent_id']:
                 return None
-            manager.validate_route(current)
         elif any(segment['messages'] for segment in current['segments']):
             return None
         else:
@@ -50,7 +48,6 @@ def before_turn(manager, row, params):
             if url:
                 config['base_url'] = url
             tip['model'], tip['model_config'] = model, json.dumps(config)
-            manager.validate_route(current)
         return uuid.uuid4().hex, current
     except (OSError, ValueError, RuntimeError):
         return None
@@ -80,7 +77,7 @@ def revision_origin(manager, parent, params):
     source = manager.store.operation(oid)
     origins = manager.store.rows('SELECT * FROM agrippa_turn_origins WHERE operation_id=?', (oid,))
     if (not source or source['kind'] != 'submit' or source['purpose'] != 'normal'
-            or source['conversation_id'] != parent['conversation_id'] or source['status'] not in ('complete', 'failed')
+            or source['conversation_id'] != parent['conversation_id']
             or not origins or origins[0]['message_id'] != params['source_message_id']
             or origins[0]['cwd'] != parent['cwd'] or str(Path(parent['cwd']).resolve()) != parent['cwd']):
         raise ValueError('the original turn has no matching revision boundary')

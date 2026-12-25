@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: "Choose clients (cli builds only the Windows and Linux terminal packages)"
+        description: "Choose clients (cli builds only the standalone terminal packages)"
         type: choice
         required: true
         default: all
@@ -21,23 +21,13 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build relay binaries
-        run: cargo build --locked --release -p gap
-      - name: Package Windows relay
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Build and package the Windows relay
         shell: pwsh
-        run: |
-          $out = "build/guardian-server-windows"
-          New-Item -ItemType Directory -Force $out | Out-Null
-          Copy-Item target/release/gap-bus.exe $out
-          Copy-Item target/release/gap-probe.exe $out
-          Copy-Item scripts/run-gap-bus.cmd $out
-          Copy-Item scripts/allow-firewall.cmd $out
-          Copy-Item README.md "$out/README-guardian.md"
-          & scripts/verify-windows-server.ps1 $out
-          Compress-Archive -Path "$out/*" -DestinationPath "build/guardian-server-windows.zip"
-          $hash = (Get-FileHash "build/guardian-server-windows.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  guardian-server-windows.zip" | Set-Content "build/guardian-server-windows.zip.sha256"
+        run: .\scripts\build-windows-server.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: guardian-server-windows
@@ -49,43 +39,31 @@ jobs:
     if: github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'windows' || inputs.target == 'cli'
     runs-on: windows-latest
     env:
-      CLIENT_TARGET: ${{ inputs.target }}
-      CARGO_PROFILE_RELEASE_STRIP: symbols
       PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v6
         with:
-          targets: x86_64-pc-windows-msvc
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
       - uses: actions/setup-node@v4
-        if: inputs.target != 'cli'
         with:
           node-version: "24"
       - name: Install the shared desktop dependencies
-        if: inputs.target != 'cli'
         run: npm ci --prefix native/desktop --ignore-scripts
       - name: Test the shared Windows host
         if: inputs.target != 'cli'
         run: npm test --prefix native/desktop
       - name: Build Windows clients
-        shell: pwsh
-        run: |
-          $target = 'x86_64-pc-windows-msvc'
-          $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build --remap-path-prefix=$env:GITHUB_WORKSPACE=/src"
-          cargo test --locked --release --target $target -p agrippa-device --bin agrippa-device
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo build --locked --release --target $target -p agrippa-device
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $exe = "target/$target/release/agrippa-device.exe"
-          & $exe --version
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $options = @()
-          if ($env:CLIENT_TARGET -eq 'cli') { $options = @('--kind', 'cli') }
-          python -B scripts/package-agrippa-release.py --out build/client --platform windows --binary $exe --triple $target @options
-      - name: Exercise the packaged Windows runtime, UI and both CLI copies
+        if: inputs.target != 'cli'
+        run: python -B scripts/package-agrippa-release.py --out build/client --platform windows
+      - name: Build the standalone Windows CLI
+        if: inputs.target == 'cli'
+        run: python -B scripts/package-agrippa-release.py --out build/client --platform windows --kind cli
+      - name: Exercise the packaged Windows runtime, UI and terminal clients
         if: inputs.target != 'cli'
         run: python -B scripts/test-native-desktop.py --archives build/client
       - name: Keep rendered Windows checks separate from downloads
@@ -109,50 +87,40 @@ jobs:
   linux-client:
     if: github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'linux' || inputs.target == 'cli'
     runs-on: ubuntu-22.04
-    env:
-      CLIENT_TARGET: ${{ inputs.target }}
-      CARGO_PROFILE_RELEASE_STRIP: symbols
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v6
         with:
-          targets: x86_64-unknown-linux-musl
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Test the Go terminal client
+        working-directory: go
+        run: go test -mod=readonly ./...
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
       - uses: actions/setup-node@v4
-        if: inputs.target != 'cli'
         with:
           node-version: "24"
       - name: Install and test the shared Linux desktop host
-        if: inputs.target != 'cli'
         run: |
           npm ci --prefix native/desktop --ignore-scripts
           npm test --prefix native/desktop
       - name: Build Linux clients and test the account service
+        if: inputs.target != 'cli'
         run: |
-          dependencies=(musl-tools)
-          options=()
-          if [[ "$CLIENT_TARGET" == cli ]]; then
-            options=(--kind cli)
-          else
-            dependencies+=(xvfb xauth libgtk-3-0 libnss3 libasound2 fonts-noto-cjk fonts-noto-color-emoji)
-          fi
           sudo apt-get update
-          sudo apt-get install -y "${dependencies[@]}"
-          export RUSTFLAGS="--remap-path-prefix=$HOME=/build"
-          export CFLAGS_x86_64_unknown_linux_musl="-ffile-prefix-map=$HOME=/build"
-          target=x86_64-unknown-linux-musl
-          cargo test --locked --release --target "$target" -p agrippa-central -p agrippa-protocol -p agrippa-device
-          # Rebuild with the release dependency features after integration tests.
-          cargo build --locked --release --target "$target" -p agrippa-device -p agrippa-central
-          "target/$target/release/agrippa-device" --version
-          python3 -B scripts/package-agrippa-release.py --out build/client --platform linux "${options[@]}"
+          sudo apt-get install -y xvfb xauth libgtk-3-0 libnss3 libasound2 fonts-noto-cjk fonts-noto-color-emoji
+          python3 -B scripts/build-agrippa-go.py central --target linux/amd64 --out build/server/agrippa-central
+          python3 -B scripts/package-agrippa-release.py --out build/client --platform linux
+      - name: Build the standalone Linux CLI
+        if: inputs.target == 'cli'
+        run: python3 -B scripts/package-agrippa-release.py --out build/client --platform linux --kind cli
       - name: Exercise both archives, the desktop UI and a two-machine recovery
         if: inputs.target != 'cli'
         run: |
           xvfb-run -a -s "-screen 0 1366x910x24" python3 -B scripts/test-native-desktop.py \
-            --archives build/client --central target/x86_64-unknown-linux-musl/release/agrippa-central
+            --archives build/client --central build/server/agrippa-central
       - name: Keep rendered Linux checks separate from downloads
         if: always() && inputs.target != 'cli'
         uses: actions/upload-artifact@v4
@@ -175,34 +143,51 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: agrippa-central-linux
-          path: target/x86_64-unknown-linux-musl/release/agrippa-central
+          path: build/server/agrippa-central
           if-no-files-found: error
 
   macos-desktop:
-    if: github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'macos'
+    if: github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'macos' || inputs.target == 'cli'
     runs-on: macos-latest
     env:
       AGRIPPA_BUILD_VENV: ${{ github.workspace }}/build/agrippa-python
       AGRIPPA_FRAMEWORK_PYTHON: python3
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v6
         with:
-          targets: aarch64-apple-darwin
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13.3"
           architecture: arm64
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm ci --prefix native/desktop --ignore-scripts
       - name: Prepare the Python framework and agent runtime
+        if: inputs.target != 'cli'
         run: |
           test "$(uname -m)" = arm64
           python3 -c 'from pathlib import Path; import sys; assert (Path(sys.base_prefix) / "Python").is_file()'
           ./scripts/setup-macos-runtime.sh
       - name: Build and verify the Apple silicon preview
+        if: inputs.target != 'cli'
         run: |
           ./scripts/build-macos-app.sh
           python3 -I scripts/check-agrippa-recovery.py build/Agrippa-macos-aarch64.zip
           python3 -B scripts/package-agrippa-release.py --out build/client --platform macos --mac build/Agrippa-macos-aarch64.zip
+      - name: Build the standalone macOS CLI
+        if: inputs.target == 'cli'
+        run: python3 -B scripts/package-agrippa-release.py --out build/client --platform macos --kind cli
+      - name: Check the standalone macOS CLI
+        run: python3 -B scripts/test-native-desktop.py --archives build/client --cli-only
+      - name: Exercise terminal agent tools
+        if: inputs.target != 'cli'
+        run: |
+          unzip -q build/client/*-cli.zip -d build/terminal-check
+          python3 -B scripts/test-terminal-agent.py build/terminal-check/Agrippa-CLI/agrippa --runtime "$PWD/build/Agrippa.app/Contents/Resources/AgrippaRuntime"
       - uses: actions/upload-artifact@v4
         with:
           name: agrippa-client-macos
@@ -244,7 +229,7 @@ jobs:
           pattern: agrippa-client-*
           path: build/archives
           merge-multiple: true
-      - name: Validate three desktop and two standalone terminal clients and generate the website manifest
+      - name: Validate desktop and standalone terminal clients and generate the website manifest
         run: |
           python3 -B scripts/package-agrippa-release.py --out build/downloads --archives build/archives
           cd build/downloads

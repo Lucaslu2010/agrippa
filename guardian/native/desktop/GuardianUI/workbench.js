@@ -66,7 +66,7 @@ function projectError(code) {
   return Object.hasOwn(reasons,code) ? reasons[code] : reasons.unavailable;
 }
 async function workspaceCall(item,method,params={}) {
-  if (!isHere(item) || !item.root) throw new Error('changed');
+  if (!isHere(item)) throw new Error('changed');
   const desktop = window.agrippaDesktop;
   const request = {sessionID:item.id,method,params};
   let result;
@@ -78,7 +78,7 @@ async function workspaceCall(item,method,params={}) {
   return result;
 }
 async function loadPanel(item,method,params,apply) {
-  if (!isHere(item) || !item.root) return;
+  if (!isHere(item)) return;
   const seq = ++item.seq;
   item.error = '';
   item.loading = true;
@@ -185,7 +185,7 @@ function benchMarkup(item) {
   const body = !item.root && !spec.independent ? noProject(item) : spec.markup(item);
   return `<aside class="workbench" aria-label="${localText('Workspace','工作区')}">
     <div class="bench-resize" role="separator" tabindex="0" aria-label="${localText('Resize workspace','调整工作区宽度')}" aria-orientation="vertical" aria-valuenow="${benchWidth(item)}"></div>
-    <header class="bench-bar"><nav aria-label="${localText('Workspace tabs','工作区页签')}">${tabs}</nav>${uiButton(icon('close'),'closeBench',[],'secondary bench-close',tip(localText('Hide workspace','收起工作区')))}</header>
+    <header class="bench-bar"><nav data-scroll-key="workspace-tabs" aria-label="${localText('Workspace tabs','工作区页签')}">${tabs}</nav>${uiButton(icon('close'),'closeBench',[],'secondary bench-close',tip(localText('Hide workspace','收起工作区')))}</header>
     ${benchNotice(item)}${error}${status}<div class="bench-body" aria-busy="${!!item.loading}">${body}</div>
   </aside>`;
 }

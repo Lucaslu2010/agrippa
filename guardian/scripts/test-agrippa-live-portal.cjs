@@ -2,7 +2,7 @@
 // Explicitly opt-in public-site QA. One synthetic account per run.
 // Its exact id and name are recorded privately for a scoped server-side cleanup.
 const assert = require('node:assert/strict');
-const {mkdirSync,existsSync,readFileSync,writeFileSync} = require('node:fs');
+const {mkdirSync,existsSync,writeFileSync} = require('node:fs');
 const {randomBytes} = require('node:crypto');
 const {join} = require('node:path');
 const {spawn} = require('node:child_process');
@@ -47,18 +47,20 @@ async function main() {
     await page.locator('#top a[href="#download"]').click();
     const links=page.locator('#packages a[download]');
     await links.first().waitFor();
-    const expected = JSON.parse(readFileSync(join(base,'release/releases.json'),'utf8')).packages;
+    const releases = await page.request.get(origin + '/downloads/releases.json');
+    assert.equal(releases.ok(),true);
+    const expected = (await releases.json()).packages;
     const hrefs = await links.evaluateAll(nodes=>nodes.map(a=>a.getAttribute('href')));
     assert.deepEqual(hrefs.sort(),expected.map(p=>'/downloads/'+p.file).sort());
     assert.equal(expected.filter(item=>item.kind === 'desktop').length,3);
-    assert.equal(expected.filter(item=>item.kind === 'cli').length,2);
+    assert.equal(expected.filter(item=>item.kind === 'cli').length,3);
     if (!live) await shot('download',390,844);
     await page.goto(origin+'/#register');
     await node('repeat').waitFor();
     if (!live) {
       await shot('sign-up',390,844);
       assert.equal(errors.length,0);
-      console.log('PASS public homepage, three desktop and two terminal downloads, responsive signup form');
+      console.log('PASS public homepage, three desktop and three terminal downloads, responsive signup form');
       return;
     }
     step='signup';

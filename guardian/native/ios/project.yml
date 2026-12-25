@@ -22,6 +22,18 @@ targets:
     sources:
       - path: Sources
       - path: ../macos/CompanionProtocol.swift
+      - path: ../desktop/GuardianUI/vendor/katex.min.js
+        buildPhase: resources
+      - path: ../desktop/GuardianUI/vendor/LICENSE.katex
+        buildPhase: resources
+      - path: ../desktop/GuardianUI/math.js
+        buildPhase: resources
+      - path: ../desktop/GuardianUI/math-mobile.html
+        buildPhase: resources
+      - path: ../desktop/GuardianUI/math-mobile.js
+        buildPhase: resources
+      - path: ../desktop/GuardianUI/math-mobile.css
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.wh1spered.agrippa.mobile

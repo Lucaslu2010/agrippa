@@ -41,7 +41,7 @@ class WorkspaceReadParams(ConversationParams):
 class WorkspaceReadResult(WorkspaceResult):
     path: str
     size: int
-    version: str
+    version: str | None = None
     kind: Literal['text', 'image', 'binary']
     text: str | None = None
     start_line: int | None = None
@@ -193,3 +193,49 @@ method('agrippa.workspace.restore.undo', params=WorkspaceUndoParams, result=Work
 method('agrippa.workspace.worktree', params=ConversationParams, result=WorkspaceWorktreeResult)
 method('agrippa.workspace.history', params=ConversationParams, result=WorkspaceHistoryResult)
 method('agrippa.workspace.history.clear', params=WorkspaceClearParams, result=WorkspaceHistoryResult)
+
+
+class SubagentTranscriptParams(ConversationParams):
+    subagent_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class SubagentRow(Result):
+    id: str
+    parent_id: str | None
+    model: str | None
+    title: str
+    status: Literal['running', 'finished', 'stopped']
+
+
+class SubagentMessage(Result):
+    role: Literal['user', 'assistant']
+    text: str
+
+
+class SubagentTranscripts(WorkspaceResult):
+    subagents: list[SubagentRow]
+    messages: list[SubagentMessage]
+    truncated: bool
+
+
+method('agrippa.workspace.home.list', params=WorkspaceListParams, result=WorkspaceEntries)
+method('agrippa.workspace.home.search', params=WorkspaceSearchParams, result=WorkspaceEntries)
+method('agrippa.workspace.home.read', params=WorkspaceReadParams, result=WorkspaceReadResult)
+method('agrippa.workspace.subagents', params=SubagentTranscriptParams, result=SubagentTranscripts)
+
+class WorkspaceStageParams(ConversationParams):
+    path: str = Field(min_length=1, max_length=1024)
+    version: str | None = Field(default=None, max_length=128)
+
+
+class WorkspaceStaged(WorkspaceResult):
+    path: str
+    staged_file: str
+    size: int
+
+
+method('agrippa.workspace.stage', params=WorkspaceStageParams, result=WorkspaceStaged)
+method('agrippa.workspace.home.stage', params=WorkspaceStageParams, result=WorkspaceStaged)
+
+method('agrippa.workspace.artifact.read', params=WorkspaceReadParams, result=WorkspaceReadResult)
+method('agrippa.workspace.artifact.stage', params=WorkspaceStageParams, result=WorkspaceStaged)

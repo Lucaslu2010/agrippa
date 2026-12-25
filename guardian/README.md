@@ -1,6 +1,7 @@
 # Agrippa
 
 [First conversation](../README.md) · [Desktop and CLI](native/desktop/README.md) · [Website](https://agrippa.wh1spered.com)
+
 Windows, Linux and macOS can each host Agrippa work conversations. The [shared interface](native/desktop/GuardianUI/) talks to a desktop host, which runs the bundled agent and manages device connections. Start with a model in **Local only** mode. Registration is only available on the website. Sign in under **Settings → Connection** for same-account chat and synchronization.
 
 An online desktop shares chat with devices on the same account by default. Choose **Turn off chat sharing** in **Settings → Connection** to stop access for this account on this computer. File recovery still requires approval from a device that holds the archive keys. Back up archive keys before upgrading and check compatibility of X-Wing archive grants and AES-256-GCM encryption.
@@ -11,16 +12,21 @@ Desktop work chats and side tasks support [local file and photo previews](native
 
 ## Build the clients
 
-Run commands from this directory. Check out the full `agrippa-runtime/` source, use stable Rust and install the build tools for the selected platform. A single-platform build does not require the other operating systems.
+Run commands from this directory. Check out the full `agrippa-runtime/` source, use Go 1.26 or newer and install the build tools for the selected platform. A single-platform build does not require the other operating systems.
 
 | Target | Source build | Package contents |
 | --- | --- | --- |
-| Windows x64 | [PowerShell and MSVC](native/desktop/README.md#windows-x64) | Desktop ZIP with `Agrippa.exe` and `agrippa-cli.exe`, plus an optional standalone CLI ZIP |
-| Linux x64 | [Rust and musl](native/desktop/README.md#linux-x64) | Desktop tarball with `agrippa` and `agrippa-cli`, plus an optional standalone CLI tarball |
-| macOS 14+ on Apple silicon | [Xcode and the Python framework](#apple-silicon) | ZIP containing `Agrippa.app` with its Rust helper |
+| Windows x64 | [PowerShell and Go](native/desktop/README.md#windows-x64) | Desktop ZIP with `Agrippa.exe` and `agrippa-cli.exe`, plus an optional standalone CLI ZIP |
+| Linux x64 | [Go and Python](native/desktop/README.md#linux-x64) | Desktop tarball with `agrippa` and `agrippa-cli`, plus an optional standalone CLI tarball |
+| macOS 14+ on Apple silicon | [Xcode and the Python framework](#apple-silicon) | Desktop ZIP containing `Agrippa.app` and an optional standalone CLI ZIP |
 | iPhone and iPad | [Xcode project and simulator tests](native/ios/README.md) | Development build for iOS and iPadOS 17+ |
 
-For desktop packaging on Windows or Linux install Node.js 22 or newer, Python 3.13 with pip, curl and the locked JavaScript dependencies. For just the CLI, use the native Rust build and the platform packaging command with `--kind cli`. CLI packages use the same Rust device binary as the desktop. They work as text clients for the same account in a terminal, including headless Linux systems.
+For desktop packaging on Windows or Linux install Node.js 22 or newer, Python 3.13 with pip, curl and the locked JavaScript dependencies. The terminal agent uses the same locked Node dependencies. Install Go 1.26 or newer and Python 3.13. Choose `macos`, `linux` or `windows` for `--platform`. This command cross-compiles the Go CLI and creates its archive and checksum without invoking Cargo.
+
+```sh
+npm ci --prefix native/desktop --ignore-scripts
+python3 -B scripts/package-agrippa-release.py --platform macos --kind cli --out build/macos-cli
+```
 
 ### Apple silicon
 
@@ -38,16 +44,25 @@ The build uses a local signature by default. A distribution build needs an exist
 
 ### Optional cross-build
 
-On a POSIX build machine with Zig 0.14.1, supply `ZIG` or put `zig` in PATH. The following builds both x64 desktop and terminal packages independently of the Apple build. Choose fresh output directories.
+With Go, Python and the desktop JavaScript dependencies installed, build either x64 client from the same checkout. Choose fresh output directories.
 
 ```sh
 npm ci --ignore-scripts --prefix native/desktop
-rustup target add x86_64-unknown-linux-musl x86_64-pc-windows-gnu
-./scripts/build-cross.sh windows
-./scripts/build-cross.sh linux
 python3 -B scripts/package-agrippa-release.py --platform windows --out build/windows
 python3 -B scripts/package-agrippa-release.py --platform linux --out build/linux
+python3 -B scripts/build-agrippa-go.py central --target linux/amd64 --out build/server/agrippa-central
 ```
+
+### Runtime setup application
+
+The optional setup application uses [Agrippa’s setup page](native/desktop/installer/index.html), the shared desktop styles, and the Go installer. It runs pinned runtime install scripts and delegates updates to the installed runtime’s hand-off script. Build on macOS with Xcode or build the Windows executable from either host.
+
+```sh
+python3 -B scripts/build-agrippa-go.py setup --out 'build/Setup/Agrippa Setup.app'
+python3 -B scripts/build-agrippa-go.py setup --target windows/amd64 --out build/Setup/Agrippa-Setup.exe
+```
+
+Set `AGRIPPA_RUNTIME_OWNER` to the trusted runtime fork owner when running setup. Set `AGRIPPA_BUILD_PIN_COMMIT` when building an installer tied to a specific runtime revision.
 
 ### Combined downloads
 
@@ -56,18 +71,18 @@ The [build workflow definition](.github/workflows/build-artifacts.yml) describes
 | Target | What runs |
 | --- | --- |
 | `windows` or `linux` | Only that platform's desktop and standalone CLI. The Linux job also tests recovery with a local account service. |
-| `cli` | Windows and Linux terminal packages with checksums. Both jobs skip Node setup and all graphical runtime downloads. |
+| `cli` | Windows, Linux and Apple silicon terminal packages with checksums. The jobs build the Go client. |
 | `macos` or `ios` | The Apple silicon package or the iOS simulator checks. |
 | `all` | Full build, interoperability checks and combined downloads. |
 
-Manual runs only create workflow artifacts. Publishing requires a pushed version tag. To assemble the five client archives from a directory of verified CI outputs, run the following commands on Linux.
+If configured and run, the workflow produces artifacts; a pushed version tag is needed for its publishing path. To assemble the client archives from a directory of verified build outputs, run the following commands on Linux.
 
 ```sh
 python3 -B scripts/package-agrippa-release.py --archives build/archives --out build/downloads
 (cd build/downloads && sha256sum --check SHA256SUMS)
 ```
 
-The packaging command validates archive layout, CPU architecture and runtime files. It checks that each desktop includes the exact binary in the matching standalone CLI. After running integration tests, rerun the normal release build before packaging so Cargo uses the release dependency features. The output contains the five packages, individual hashes, `SHA256SUMS` and `releases.json`. The manifest distinguishes `desktop` and `cli` for each platform. The account server stays outside the downloads directory. Website deployment is separate from client packaging.
+The packaging command validates archive layout, CPU architecture and runtime files. The standalone packages embed the shared host, agent source and dependency locks in the Go executable. See [Run the local agent](native/desktop/README.md#run-the-local-agent). The desktop packages include the Go device helper with the same terminal command. The output contains the packages, individual hashes, `SHA256SUMS`, `releases.json` and the two CLI installer scripts. The manifest distinguishes `desktop` and `cli` for each platform. The account server stays outside the downloads directory. Website deployment is separate from client packaging.
 
 ## Verify the clients
 
@@ -80,11 +95,11 @@ npm test --prefix native/desktop
 AGRIPPA_TEST_DOWNLOADS=build/downloads node scripts/test-agrippa-portal.cjs
 ```
 
-On Windows, run the npm commands and [native package validation](native/desktop/README.md#verify-the-packages) in PowerShell. The workspace gate includes the Unix account service. The browser checks require Chrome and the locked `playwright-core` dependency in `agrippa-runtime/node_modules`. Linux and macOS exercise the local website, shared desktop host and interactive CLI with disposable peers. Apple hosts also check Swift interoperability. The native package tests verify the shipped runtime, the UI and both CLI copies on Windows or Linux.
+On Windows, run the npm commands and [native package validation](native/desktop/README.md#verify-the-packages) in PowerShell. The workspace gate includes the Unix account service. The browser checks require Chrome and the locked `playwright-core` dependency in `agrippa-runtime/node_modules`. Linux and macOS exercise the local website, shared desktop host and interactive CLI with disposable peers. Apple hosts also check Swift interoperability. The native package tests verify the shipped runtime, the UI and both CLI executables on Windows or Linux.
 
 ## Accounts and compatibility
 
-[agrippa-central](crates/agrippa-central/README.md) provides account management, device enrollment, signalling, the companion relay and synchronization. A signed-in computer can explicitly share conversation text with the web, mobile or CLI client. The host retains project and approval controls. Verify protocol compatibility across devices before an upgrade.
+[agrippa-central](crates/agrippa-central/README.md) provides account management, device enrollment, signalling, the companion relay and synchronization. A signed-in computer can explicitly share conversation text with the web, mobile or CLI client. The host retains project and approval controls. Back up keys and verify protocol compatibility across devices before an upgrade.
 
 Historical directory names, profile paths and credential identifiers remain for compatibility. The [upstream MIT license](agrippa-runtime/LICENSE) and attribution ship with the runtime.
 
@@ -119,20 +134,13 @@ private SQLite path (default `~/.guardian/relay/bus-v2.sqlite3`). Separate archi
 cursors are transport resume positions, not authenticated event order. Legacy
 JSON is refused unless explicitly quarantined; v1/v2 cannot be mixed.
 
-Rust Hub credentials and provider administration are **local-only**. Public
+Hub credentials and provider administration are **local-only**. Public
 GAP replies contain explicit metadata, not secret envelopes or private settings.
 
 ## Build the legacy roles
 
 ```sh
-# Legacy GAP worker and relay on Linux
-cargo build --release --target x86_64-unknown-linux-musl -p guardian-agent -p gap
-
-# Windows — all three roles
-cargo build --release --target x86_64-pc-windows-gnu
-
-# macOS
-cargo build --release
+go -C go build -mod=readonly -trimpath -o ../build/gap/ ./cmd/gap-bus ./cmd/gap-probe ./cmd/guardian-client ./cmd/guardian-agent ./cmd/guardian-hub
 ```
 
 ### Windows relay package
@@ -146,16 +154,12 @@ On a Windows build machine, from PowerShell:
 The same build can be started from `cmd.exe` with
 `scripts\build-windows-server.cmd`.
 
-The script fails early with a useful toolchain error if Cargo cannot produce
-`gap-bus.exe`; no Claude or Codex installation is needed on the relay host.
+Build with Go 1.26 or newer. The relay host does not require Claude or Codex.
 
-The legacy relay has its own build artifact. The Agrippa site offers the three desktop applications and two standalone terminal clients.
+The legacy relay has its own build artifact. The Agrippa site offers desktop applications and standalone terminal clients for Windows, Linux and macOS.
 
 The Windows script creates `build\guardian-server-windows.zip` containing `gap-bus.exe`,
-`gap-probe.exe`, `run-gap-bus.cmd`, and `allow-firewall.cmd`. The script uses
-the native Windows Cargo toolchain by default; set
-`$env:GUARDIAN_CARGO_TARGET` only when deliberately cross-compiling. The
-Windows relay forwards encrypted GAP frames. Legacy project agents use
+`gap-probe.exe`, `run-gap-bus.cmd`, and `allow-firewall.cmd`. The script builds Windows x64 with Go. The relay forwards encrypted GAP frames. Legacy project agents use
 `claude` or `codex` from the host `PATH`. All three Agrippa desktop apps
 carry their own harness.
 
@@ -195,11 +199,7 @@ Run the reproducible project gate from the repository root:
 ./scripts/check.sh
 ```
 
-It checks Rust formatting, selected dependency security-version baselines,
-strict Clippy and workspace tests. When available it also runs Node/UI resource
-checks and, on macOS, Swift type checking. Python harness tests and real
-cross-device deployment are separate; the version baseline is not a full
-vulnerability scan.
+The gate checks Go formatting, vet, workspace tests, and Node and UI resources. On macOS it also runs Swift checks. Use `./scripts/check.sh --rust-reference` to include the original Rust comparison suite.
 
 The ignored Hub forwarding/workspace process suite uses isolated loopback
 processes, temporary state and synthetic keys. It needs prebuilt relay and agent
@@ -286,15 +286,14 @@ or oversized legacy state requires an explicit offline migration preserving
 identities, not an automatic empty-state reset. Retained event counts describe
 available history, not lifetime event totals.
 
-Auto-mode smart approval is intentionally conservative: a reviewer APPROVE is
-necessary but not sufficient. Only a small deterministically supported grammar
-may skip human approval (inert shell output and literal-print-only fresh Python
-invocations with mandatory `-I -S` to disable untrusted startup imports). Redirects,
-heredocs, execution flags and unsupported commands go
-to the existing human path. Persistent `execute_code` kernels can rebind even
-`print`, so their automatic ceiling permits only inert literal/pass statements;
-other code requires the configured human approval flow. Explicit user bypass
-and existing hard-deny floors are unchanged.
+Smart Approval evaluates a flagged operation's effects, scope and reversibility.
+A reviewer can approve a small set of inert shell commands and isolated Python
+literal output on the host. On macOS, selected desktop projects also support
+one-shot Python analysis in a fresh interpreter under a read-only project sandbox
+with networking disabled. Quoted inline scripts and heredocs can use this path
+when the sandbox starts successfully and the command passes the existing security
+checks. Persistent `execute_code` kernels retain the inert literal/pass limit for
+automatic approval. The usual approval flow handles other flagged operations.
 
 Workspace mutations use pinned Unix directory descriptors, no-follow component
 traversal and descriptor-relative rename/deletion, including staging paths.
@@ -375,7 +374,7 @@ for example:
 guardian-client list-tasks '{}'
 guardian-client list-models '{}'
 guardian-client sync-conversation '{"conversation_id":"...","cursor":12}'
-guardian-hub settings refresh  # offline local administration; stop Rust Hub first
+guardian-hub settings refresh  # offline local administration; stop Hub first
 guardian-client enable-model '{"provider_id":"gateway","model_id":"strong-model"}'
 guardian-client send-message '{"conversation_id":"...","content":"Continue"}'
 guardian-client get-artifact '{"device_id":"agent-...","artifact_id":"...","offset":0}'

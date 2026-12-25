@@ -1,9 +1,10 @@
 'use strict';
 
 const {randomUUID} = require('node:crypto');
+const {homedir} = require('node:os');
 const {Store,Vault,demand,fault,emptyHistory} = require('./storage.cjs');
 const {Runtime} = require('./transport.cjs');
-const {Providers,editRoutes,executionEffort,launchConfig,routes} = require('./providers.cjs');
+const {Providers,editRoutes,executionEffort,launchConfig,routes,composerRoute} = require('./providers.cjs');
 const {Conversations,pending} = require('./conversations.cjs');
 const {Companion} = require('./companion.cjs');
 const {message} = require('./errors.cjs');
@@ -25,14 +26,93 @@ class Desktop {
     this.store = new Store(root);
     this.data = this.store.data;
     this.vault = new Vault(root,storage);
-    this.ui = {transition:{pending:false},mode:this.data.mode,companionEnabled:true,companionActive:false,
-      agrippa:{status:'signed_out',devices:[]},guardian:{},credentialVault:{status:'uninitialized'}};
-    this.providers = new Providers({data:this.data,vault:this.vault,ui:this.ui,request,
-      commit:(...args)=>this.commit(...args), publish:()=>this.publish(), idle:()=>this.idle(), restart:()=>this.restart(),
+    this.sharedUI = {credentialVault:{status:'uninitialized'}};
+    this.profiles = new Map();
+    this.providers = new Providers({data:this.data,vault:this.vault,ui:this.sharedUI,request,
+      commit:(...args)=>this.commit(...args), publish:()=>this.publish(), idle:()=>this.idle(), restart:()=>this.restartAll(),
       external:url=>host.external(url), report:(action,e)=>this.report(action,e)});
+    this.server = server;
+    this.active = this.profile(this.data.mode);
+  }
+  profile(mode) {
+    if (!this.profiles.has(mode)) this.profiles.set(mode,new Profile(this,mode));
+    return this.profiles.get(mode);
+  }
+  async switchMode(mode) {
+    demand(['localOnly','connected'].includes(mode));
+    const previous = this.active;
+    if (previous.ui.mode === mode) return;
+    demand(!previous.ui.transition.pending && !previous.project.writes.size,'busy');
+    const next = this.profile(mode);
+    this.store.save({...this.data,mode});
+    this.data.mode = mode;
+    previous.network.suspend();
+    this.active = next;
+    this.publish();
+    if (mode === 'connected') await next.network.resume();
+  }
+  get working() {
+    return [...this.profiles.values()].some(p=>p.ui.transition.pending || p.approvals.size ||
+      Object.values(p.statuses).some(status=>status.active));
+  }
+  idle() {
+    for (const profile of this.profiles.values()) profile.idle();
+  }
+  restartAll() { return Promise.all([...this.profiles.values()].map(p=>p.restart())); }
+  async close() {
+    if (!this.closing) {
+      for (const controller of this.providers.signins.values()) controller.abort();
+      this.closing = Promise.all([this.vault.flush(),...[...this.profiles.values()].map(p=>p.close())]);
+    }
+    return this.closing;
+  }
+  get ui() { return this.active.ui; }
+  get history() { return this.active.history; }
+  get network() { return this.active.network; }
+  get turns() { return this.active.turns; }
+  get statuses() { return this.active.statuses; }
+  get approvals() { return this.active.approvals; }
+  get companion() { return this.active.companion; }
+  get home() { return this.active.home; }
+  get account() { return this.active.account; }
+  get engine() { return this.active.engine; }
+  setOwner(key) { this.active.setOwner(key); }
+  publish() { this.active.publish(); }
+  report(...args) { this.active.report(...args); }
+  commit(...args) { return this.active.commit(...args); }
+  add(row) { this.active.add(row); }
+  restart() { return this.active.restart(); }
+  runtime() { return this.active.runtime(); }
+  t(...args) { return this.active.t(...args); }
+  canWork() { return this.active.canWork(); }
+  open() { return this.active.open(); }
+  async workspace(input) {
+    const profile = this.active;
+    const result = await profile.workspace(input);
+    return profile === this.active ? result : {error:'changed'};
+  }
+  async action(action,p) {
+    const profile = this.active;
+    try { return await profile.action(action,p); }
+    catch (error) {
+      if (this.active === profile || action === 'connection.setMode') throw error;
+      profile.report(action,error);
+    }
+  }
+}
+
+// Async work, event handlers and approvals keep this object for their entire
+// lifetime. Only the window follows Desktop.active across profile switches.
+class Profile {
+  constructor(desktop,mode) {
+    this.desktop = desktop;
+    const {paths,host,locale,makeRuntime,store,data,vault,providers,server} = desktop;
+    Object.assign(this,{paths,host,locale,makeRuntime,store,data,vault,providers});
+    this.ui = {homeFolder:homedir(),transition:{pending:false},mode,companionEnabled:true,companionActive:false,
+      agrippa:{status:'signed_out',devices:[]},guardian:{},...desktop.sharedUI};
     this.companion = new Companion(this);
     this.network = new Network(this,server);
-    this.setOwner(this.data.mode === 'localOnly' ? 'local' : null);
+    this.setOwner(mode === 'localOnly' ? 'local' : null);
   }
   t(en,zh) {
     const lang = this.data.preferences.language;
@@ -46,7 +126,7 @@ class Desktop {
   }
   async authorize() {
     await this.vault.open();
-    this.ui.credentialVault = {status:this.vault.status,transient:!!this.vault.transient};
+    this.desktop.sharedUI.credentialVault = {status:this.vault.status,transient:!!this.vault.transient};
     this.publish();
     if (this.vault.status !== 'ready') this.report('credentialVault',fault('vault'));
   }
@@ -57,6 +137,7 @@ class Desktop {
     this.history = key ? this.store.selectProfile(key,this.untitled()) :
       {...emptyHistory(''),sessions:[],selectedSessionID:null,openSessionIDs:[]};
     this.ui.companionEnabled = this.history.companionEnabled !== false;
+    this.ui.agentSharing = this.history.agentSharing === true;
     this.home = key && this.store.runtimeHome(key);
     this.ui.runtimeOwner = key;
     this.statuses = {};
@@ -67,14 +148,21 @@ class Desktop {
   }
   project = new Workspace(this);
   workspace(input) { return this.project.request(input); }
+  composerRoute(key,effort) { return composerRoute(this.data,this.vault,key,effort); }
   canWork() {
     demand(!this.closed && !this.store.locked,'storage');
     demand(!this.ui.transition.pending,'busy');
-    demand(this.ui.runtimeOwner && (this.data.mode === 'localOnly' || this.account),'offline');
+    demand(this.ui.runtimeOwner && (this.ui.mode === 'localOnly' || this.account),'offline');
+  }
+  get busyReason() {
+    if (this.history.conversationIntents.some(pending)) return 'Reconcile saved conversation operations before changing profiles.';
+    if (this.approvals.size) return 'Resolve the pending command approvals first.';
+    if (this.project.writes.size || Object.values(this.statuses).some(s=>s.active))
+      return 'Wait for all running work to finish.';
+    return null;
   }
   idle() {
-    demand(!this.project.writes.size && !this.ui.transition.pending && !this.approvals.size &&
-      !Object.values(this.statuses).some(s=>s.active) && !this.history.conversationIntents.some(pending),'busy');
+    demand(!this.ui.transition.pending && !this.busyReason,'busy');
   }
   add(row) {
     this.history.sessions.unshift(row);
@@ -84,14 +172,17 @@ class Desktop {
     this.store.save(candidate);
     if (install) install();
     else if (candidate !== this.data) Object.assign(this.data,candidate);
-    if (changed) this.restart();
+    if (changed) this.desktop.restartAll();
     this.publish();
   }
   publish() {
     clearTimeout(this.paint);
     this.paint = null;
-    if (this.closed) return;
+    if (this.closed || this.desktop.active !== this) return;
+    Object.assign(this.ui,this.desktop.sharedUI);
+    this.ui.transition.modeBusyReason = this.project.writes.size ? 'Finish workspace selection before changing profiles.' : null;
     const {preferences,capabilities,modelHierarchy} = this.data;
+    this.ui.transition.busyReason = this.busyReason;
     this.ui.missingCredential = this.providers.missingCredential()?.id;
     const {sessions,selectedSessionID,openSessionIDs,sideTasks,selectedSideTaskID,memories,
       skills,activities,conversationIntents,hatchReceipts} = this.history;
@@ -110,11 +201,17 @@ class Desktop {
       this.restart();
       error = fault('storage');
     }
-    this.host.error({action,message:message(this,error)});
+    if (this.desktop.active === this || this.store.locked) this.host.error({action,message:message(this,error)});
   }
-  toolProgress(id,payload) {
+  toolProgress(id,payload,started=true) {
     const tool = String(payload.name || payload.tool || '').slice(0,160);
-    this.progress(id,'tool',tool,fileSubject(tool,payload.args?.path));
+    const subject=fileSubject(tool,payload.args?.path);
+    this.progress(id,'tool',tool,subject);
+    if (!started) return;
+    const messageID = this.turns.executing.get(id)?.messageID || this.tasks.active.get(id)?.reply.id;
+    this.history.activities.unshift({tool,summary:'',state:'running',sessionID:id,
+      ...(messageID && {messageID}),...(subject && {subject})});
+    this.history.activities.length = Math.min(120,this.history.activities.length);
   }
   progress(id,phase,detail = '',subject) {
     const old = this.statuses[id];
@@ -126,10 +223,6 @@ class Desktop {
       const step = {phase,detail,active:true,...(subject && {subject})};
       steps.push(step);
       this.statuses[id] = {startedAt:old?.active ? old.startedAt : now,...step,steps};
-      if (phase === 'tool') {
-        this.history.activities.unshift({tool:detail,summary:'',state:'running',sessionID:id});
-        this.history.activities.length = Math.min(120,this.history.activities.length);
-      }
     }
     this.paint ??= setTimeout(()=>this.publish(),40);
   }
@@ -246,11 +339,20 @@ class Desktop {
     }
   }
   resolveApproval(id,allow) {
-    const prompt = this.approvals.get(id);
-    demand(prompt && this.engine,'changed');
-    this.engine.reply(prompt.rpcID,{choice:allow ? 'once':'deny'});
-    this.approvals.delete(id);
-    this.progress(prompt.gatewaySessionID,'thinking');
+    return this.resolveApprovals([id],allow);
+  }
+  resolveApprovals(ids,allow,sessionID) {
+    demand(Array.isArray(ids) && ids.length && new Set(ids).size === ids.length,'changed');
+    const prompts = ids.map(id => this.approvals.get(id));
+    demand(this.engine && prompts.every(prompt => prompt &&
+      (sessionID === undefined || prompt.gatewaySessionID === sessionID)),'changed');
+    for (const prompt of prompts) {
+      this.engine.reply(prompt.rpcID,{choice:allow ? 'once':'deny'});
+      this.approvals.delete(prompt.id);
+    }
+    const owner = prompts[0].gatewaySessionID;
+    if (![...this.approvals.values()].some(prompt => prompt.gatewaySessionID === owner))
+      this.progress(owner,'thinking');
     this.publish();
   }
   async action(action,p = {}) {
@@ -258,13 +360,18 @@ class Desktop {
     if (action === 'app.quit') return this.host.quit();
     if (action === 'credentialVault.authorize') return this.authorize();
     if (action === 'command.approve' || action === 'command.reject') return this.resolveApproval(p.id,action === 'command.approve');
+    if (action === 'command.approveShown') {
+      demand(typeof p.sessionID === 'string' && p.sessionID && p.ids?.length >= 2,'changed');
+      return this.resolveApprovals(p.ids,true,p.sessionID);
+    }
     demand(!this.store.locked,'storage');
     demand(!this.ui.transition.pending,'busy');
-    if (/^(connection|agrippa|guardian|companion)\./.test(action)) return this.network.action(action,p);
+    if (action === 'connection.setMode') return this.desktop.switchMode(p.mode);
+    if (/^(agrippa|guardian|companion)\./.test(action)) return this.network.action(action,p);
     if (action === 'preference.update') return preference(this,p);
     if (/^(provider\.|models\.refresh$|codex\.version\.refresh$)/.test(action)) return this.providers.action(action,p);
     if (/^(model|approvalReviewer)\./.test(action)) {
-      this.idle();
+      this.desktop.idle();
       const {preferences,modelHierarchy} = this.data;
       const candidate = {...this.data,modelHierarchy:[...modelHierarchy],preferences:{...preferences,
         approvalReviewerHierarchy:[...preferences.approvalReviewerHierarchy],modelEfforts:{...preferences.modelEfforts}}};
@@ -276,6 +383,34 @@ class Desktop {
     this.canWork();
     const turns = this.turns;
     if (['clarify.answer','clarify.lock','clarify.cancel'].includes(action)) return this.interactions.respond(action,p);
+    if (action === 'runtime.restart') {
+      demand(!this.project.writes.size,'busy');
+      const job = this.history.conversationIntents.find(item=>item.id === p.operationID);
+      demand(job?.kind === 'submit' && ['unknown','not_found','cancel_requested'].includes(job.status),'changed');
+      const retirement = this.restart();
+      turns.disconnected();
+      this.tasks.disconnected();
+      this.approvals.clear();
+      this.publish();
+      await retirement;
+      if (this.turns === turns && pending(job)) await turns.cancel({operationID:job.id,sessionID:job.conversationID});
+      return;
+    }
+    if (action === 'composer.route') {
+      const row = turns.row(p.sessionID);
+      demand(row.id === this.history.selectedSessionID && !row.textOnly && !row.repairTicketID,'changed');
+      const route = this.composerRoute(p.model,p.effort);
+      const previous = [row.composerModel,row.composerEffort,row.composerRouteRevision];
+      route.revision = (row.composerRouteRevision || 0) + 1;
+      row.composerModel = p.model;
+      row.composerEffort = p.effort;
+      row.composerRouteRevision = route.revision;
+      try { this.commit(); }
+      catch (error) { [row.composerModel,row.composerEffort,row.composerRouteRevision] = previous; throw error; }
+      if (turns.executing.has(row.id) && this.engine)
+        await this.engine.call('agrippa.conversation.route',{conversation_id:row.id,route});
+      return;
+    }
     if (action.startsWith('session.')) return sessionAction(this,action,p);
     if (action.startsWith('task.')) return this.tasks.action(action,p);
     if (/^(memory|skill|capability)\./.test(action)) return libraryAction(this,action,p);
@@ -313,8 +448,7 @@ class Desktop {
     if (this.closed) return this.closing;
     this.closed = true;
     clearTimeout(this.paint);
-    for (const controller of this.providers.signins.values()) controller.abort();
-    this.closing = Promise.all([this.network.stop(),this.restart(),this.vault.flush()]);
+    this.closing = Promise.all([this.network.stop(),this.restart()]);
     return this.closing;
   }
 }

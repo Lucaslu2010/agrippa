@@ -1,4 +1,5 @@
 import XCTest
+import WebKit
 @testable import Agrippa
 
 @MainActor
@@ -10,6 +11,49 @@ final class ChatTests: XCTestCase {
         await model.login(" studio ", password: "example")
         XCTAssertEqual(model.stage, .inbox)
         return model
+    }
+
+    func testMathResourcesAndDelimiterDetection() throws {
+        XCTAssertTrue(MathMessage.containsMath(#"\[\text{MSB} = \text{MPB}\]"#))
+        XCTAssertTrue(MathMessage.containsMath("Inline $x_i^2$"))
+        XCTAssertFalse(MathMessage.containsMath("Costs $5.00 today and $10.00 tomorrow"))
+        for (name, ext) in [("math-mobile", "html"), ("math-mobile", "js"), ("math-mobile", "css"),
+                            ("math", "js"), ("katex.min", "js"), ("LICENSE", "katex")] {
+            let url = try XCTUnwrap(Bundle.main.url(forResource: name, withExtension: ext))
+            XCTAssertFalse(try Data(contentsOf: url).isEmpty)
+        }
+    }
+
+    private final class MathPageDelegate: NSObject, WKNavigationDelegate {
+        let loaded: XCTestExpectation
+        init(_ loaded: XCTestExpectation) { self.loaded = loaded }
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { loaded.fulfill() }
+    }
+
+    func testOfflineMathActuallyRendersInWebKitAtPhoneAndTabletWidths() async throws {
+        let page = try XCTUnwrap(Bundle.main.url(forResource: "math-mobile", withExtension: "html"))
+        for width in [320.0, 1024.0] {
+            let view = WKWebView(frame: CGRect(x: 0, y: 0, width: width, height: 600))
+            let loaded = expectation(description: "Bundled math loaded at \(width)")
+            let delegate = MathPageDelegate(loaded)
+            view.navigationDelegate = delegate
+            view.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
+            await fulfillment(of: [loaded], timeout: 20)
+            let source = #"\[\text{MSB} = \text{MPB} + \text{marginal external benefit}\] Inline $x_i^2 + \frac{1}{2}$ <img src=https://example.invalid/tracker>"#
+            let raw = try await view.callAsyncJavaScript("""
+                window.renderMessage(source, 17);
+                return {count: document.querySelectorAll('math').length,
+                        label: document.querySelector('mtext').textContent,
+                        images: document.querySelectorAll('img').length,
+                        fits: document.documentElement.scrollWidth <= window.innerWidth};
+                """, arguments: ["source": source], in: nil, contentWorld: .page)
+            let result = try XCTUnwrap(raw as? [String: Any])
+            XCTAssertEqual(result["count"] as? Int, 2)
+            XCTAssertEqual(result["label"] as? String, "MSB")
+            XCTAssertEqual(result["images"] as? Int, 0)
+            XCTAssertEqual(result["fits"] as? Bool, true)
+            withExtendedLifetime(delegate) {}
+        }
     }
 
     func testSignInOpensTheOnlyDesktop() async {
@@ -196,6 +240,25 @@ final class ChatTests: XCTestCase {
         let loggedOut = await peer.didLogout
         XCTAssertTrue(loggedOut)
         XCTAssertNil(try cache.read())
+    }
+
+    func testJoinExistingAgentTask() async {
+        let desktop = PreviewDesktop()
+        let q = CompanionQuestion(qid:"q0",question:"Where?",choices:["Here","There"],multi_select:false)
+        await desktop.present(CompanionInteraction(kind:"question",id:"q",questions:[q]))
+        let model = await setupModel(desktop)
+        await model.select(model.threads.first)
+        XCTAssertTrue(model.agentMode)
+        XCTAssertEqual(model.interaction?.questions,[q])
+        await model.respond("answer",id:"q",answers:["q0":"Here"])
+        XCTAssertNil(model.interaction)
+        await desktop.present(CompanionInteraction(kind:"approval",id:"a",command:"pwd"))
+        await model.refresh()
+        XCTAssertEqual(model.interaction?.command,"pwd")
+        await model.respond("deny",id:"q")
+        XCTAssertEqual(model.interaction?.id,"a")
+        await model.respond("deny",id:"a")
+        XCTAssertNil(model.interaction)
     }
 
     func testGeometryForWindowsAndLargeText() {

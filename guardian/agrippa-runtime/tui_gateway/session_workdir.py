@@ -202,7 +202,11 @@ def _register_session_cwd(session: dict | None) -> None:
     with contextlib.suppress(Exception):
         from tools.terminal_tool import register_task_env_overrides
         cwd, cwd_source = _terminal_task_cwd_with_source(session)
-        register_task_env_overrides(session["session_key"], {"cwd": cwd, "cwd_source": cwd_source})
+        overrides = {"cwd": cwd, "cwd_source": cwd_source}
+        if (session.get("explicit_cwd") and not session.get("cwd_from_settle")
+                and _session_source(session) in {"desktop", "guardian_side_task"}):
+            overrides["analysis_workspace"] = cwd
+        register_task_env_overrides(session["session_key"], overrides)
 
 
 def _workdir_row_model_config(session: dict) -> tuple[str, dict]:

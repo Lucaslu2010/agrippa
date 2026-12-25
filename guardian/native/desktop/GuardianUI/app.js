@@ -21,8 +21,9 @@ let pendingArchiveFocusID = null;
 let editor = null;
 let confirmProviderID = null;
 let returnFocus = null;
-let composing = false;
+let composing = null;
 let hatchChoice = null;
+let restartChoice = null;
 let summaryPreview = null;
 // One WebKit handoff at a time, only until native publishes its saved user row.
 // This is ephemeral UI state, not a runtime operation or permission to retry.
@@ -277,6 +278,9 @@ function conversationContext(session) {
   const remoteParent = !session.fork && session.canonicalParentID ? `<div class="notice"><p>${tr("Recovered canonical child. Its inherited display prefix is not available on this device.")}</p>${state.sessions.some(item => item.id === session.canonicalParentID) ? button(tr("Back to parent"), 'session.select', { id: session.canonicalParentID }) : `<p class="caption">${tr("The immediate parent is not available in this profile on this device.")}</p>`}${button(tr("Generate return summary"), 'conversation.summary.generate', { sessionID: session.id }, { reason: conversationBusy(session) ? tr("Wait for current operations.") : '' })}</div>` : '';
   return inherited + remoteParent;
 }
+function interruptionNotice() {
+  return `<div class="notice warning" role="status">${tr("This step didn’t finish. Check any changes before you try again.")}</div>`;
+}
 function conversationUpdates(session) {
   if (!session) return '';
   const operations = conversationOperations(session);
@@ -291,13 +295,16 @@ function conversationUpdates(session) {
     const status = active ? inProgress : canceling
       ? tr('Waiting for cancellation. Any changes already made will remain.')
       : tr('We haven’t received confirmation. Check the status before sending again.');
-    const check = active ? '' : button(tr('Check status'), 'conversation.reconcile', {operationID: item.id});
-    const cancel = item.kind === 'submit' && !canceling ? button(tr('Cancel this turn'), 'conversation.cancel',
+    const check = button(tr('Check status'), 'conversation.reconcile', {operationID: item.id});
+    const cancel = item.kind === 'submit' ? button(canceling ? localText('Retry cancel','重试取消') : tr('Cancel this turn'), 'conversation.cancel',
       {sessionID: item.conversationID, operationID: item.id}) : '';
-    return `<section class="notice${active ? ' in-progress' : ' warning'}" role="status"><p>${esc(status)}</p>${check || cancel ? `<div class="row-actions">${check}${cancel}</div>` : ''}</section>`;
+    const restart = item.kind === 'submit' && !active ? uiButton(localText('Restart runtime…','重启运行时…'),
+      'confirmRuntimeRestart',[item.id],'secondary') : '';
+    return `<section class="notice${active ? ' in-progress' : ' warning'}" role="status"><p>${esc(status)}</p><div class="row-actions">${check}${cancel}${restart}</div></section>`;
   }).join('');
-  const failure = operations.at(-1)?.status === 'failed';
-  const failureNotice = failure ? `<div class="notice warning" role="status">${tr("This step didn’t finish. Check any changes before you try again.")}</div>` : '';
+  const latest = operations.at(-1);
+  const failureNotice = latest?.status === 'failed' && !list(session.messages).some(message =>
+    message.id && message.id === latest.messageID && message.completion === 'interrupted') ? interruptionNotice() : '';
   const summaries = operations.filter(item => item.conversationID === session.id && item.kind === 'submit' && item.purpose === 'summary' && item.status === 'complete' && item.text);
   const summary = summaries.at(-1);
   const returned = summary && operations.some(item => item.kind === 'summaryAttach' && item.summaryOperationID === summary.id);
@@ -307,6 +314,12 @@ function queuePredecessor(session) {
   if (!session || session.textOnly || session.repairTicketID || session.archived) return null;
   return conversationOperations(session).find(item => item.kind === 'submit' && item.purpose === 'normal' &&
     item.conversationID === session.id && ['pending', 'running'].includes(item.status))?.id;
+}
+function queueTarget(session) {
+  if (!session || session.textOnly || session.repairTicketID || session.archived) return null;
+  return queuePredecessor(session) || conversationOperations(session).find(item=>
+    item.kind==='submit' && item.purpose==='normal' && item.conversationID===session.id &&
+    ['unknown','not_found','cancel_requested'].includes(item.status))?.id;
 }
 function queuedPrompts(session) {
   const items = list(session?.followUps?.items);
@@ -350,7 +363,7 @@ function mainSendBlockReason(session = active()) {
     modelSignInReason() ||
     (pendingMainSend ? tr("Sending…") : '') ||
     (session?.fork && !session.canonicalBinding ? tr("This legacy hatch contains display provenance only; execution is unavailable.") : '') ||
-    (queuePredecessor(session)
+    (queueTarget(session)
       ? list(session.followUps?.items).length >= 8 ? tr("Queue full. Remove a message to make room.") : ''
       : session?.followUps?.items?.length ? tr("Resume or remove the paused messages first.")
       : conversationBusy(session) ? tr("Wait for the current work to finish.") : '');
@@ -554,7 +567,7 @@ function chat(frame) {
   const session = active(), side = task(), blocked = executionBlockReason();
   const panel = bench(session);
   const asking = !!questionFor(session?.id);
-  const sendBlocked = mainSendBlockReason(session), queueing = !asking && queuePredecessor(session);
+  const sendBlocked = mainSendBlockReason(session), queueing = !asking && queueTarget(session);
   const files = previewFiles(draftNodes.get('prompt:' + session?.id));
   const sendReason = sendBlocked || (previewPending(files) ? tr("Preparing preview…") : '');
   const open = list(state.openSessionIDs).map(id => state.sessions.find(item => item.id === id && !item.archived)).filter(Boolean);
@@ -569,10 +582,10 @@ function chat(frame) {
   const taskBlock = blocked || modelSignInReason() || (!session || session.fork ? tr("Use Continue on a completed reply to start a new branch.") : '');
   const starting = pendingTaskStart?.sessionID === session?.id && !!pendingTaskStart;
   const draft = sideTaskDraftOpen ? `<div class="side-task-draft"><label for="side-task-title">${tr("New side task")}</label><input id="side-task-title" data-draft="task-title:${esc(session?.id)}" placeholder="${tr("What should this task investigate?")}"><div class="row-actions"><span class="caption">${tr("Only the summary returns to this chat when you merge.")}</span>${uiButton(tr("Cancel"), 'cancelTaskDraft')}${uiButton(starting ? tr("Sending…") : tr("Start task"), 'createSideTask', [], 'primary', taskBlock || starting ? 'disabled' : '')}</div></div>` : '';
-  const approvals = list(state.pendingApprovals).filter(item => item.gatewaySessionID === session?.id).map(safetyApprovalCard).join('');
+  const approvals = session ? safetyApprovals(session.id) : '';
   const updates = conversationUpdates(session) + approvals + steeringSummary(session);
   const empty = !session?.messages?.length && !updates && !asking && !session?.fork?.revisionMode;
-  const key = currentModel(), model = key ? modelLabel(key) : tr("Models");
+  const key = session?.composerModel || currentModel(), model = key ? modelLabel(key) : tr("Models");
   return `<main class="workspace">
     <header class="workspace-header tabs">${sidebarToggle()}<nav class="tab-strip" data-scroll-key="tabs" aria-label="${tr("Open conversations")}">${tabs}</nav>${versionPicker(session)}${sessionSyncSummary(session)}${quickButton(session)}${benchToggle(session)}</header>
     <div class="content ${side ? 'has-side' : ''} ${benchContainer(panel)}" style="--bench-width:${panel?benchWidth(panel):0}px">
@@ -591,7 +604,7 @@ function chat(frame) {
             <div class="composer-actions">
               <div class="composer-model">
                 ${uiButton(`<span>${esc(key ? key.slice(key.indexOf('/') + 1) : tr("Models"))}</span>${icon('down')}`, 'toggleHierarchyPreview', [], 'secondary model-toggle', `aria-expanded="${hierarchyPopoverOpen}" ${tip(model)}`)}
-                ${effortSetting(key, true)}
+                ${benchEligible(session) ? effortSetting(key, true) : ''}
               </div>
               ${uiButton(icon('settings') + tr("Agent"), 'openView', ['settings', 'agent'], 'secondary', tip(tr("Global agent settings")))}
               ${session?.textOnly ? '' : uiButton(icon('branch') + tr("Side task"), 'startTask', [], 'secondary', taskBlock ? `disabled title="${esc(taskBlock)}"` : '')}
@@ -599,7 +612,7 @@ function chat(frame) {
               ${uiButton((queueing ? localText('Queue','下轮再做') : tr("Send")) + icon('up'), 'sendMain', [], 'primary send', sendReason ? `disabled title="${esc(sendReason)}"` : '')}
             </div>
           </div>
-          <div class="composer-meta">${sourceCount(session,files)}<span>${asking ? localText('Your draft stays here while you answer','回答问题时，草稿会保留') : queueing ? session.followUps?.items?.length && !session.followUps.after ? tr("Enter to queue · Paused until you resume") : tr("Enter to queue · Sends after a successful reply") : tr("Enter to send · Shift+Enter for a new line")}</span></div>
+          <div class="composer-meta">${sourceCount(session,files)}<span>${asking ? localText('Your draft stays here while you answer','回答问题时，草稿会保留') : queueing ? !queuePredecessor(session) || session.followUps?.items?.length && !session.followUps.after ? tr("Enter to queue · Paused until you resume") : tr("Enter to queue · Sends after a successful reply") : tr("Enter to send · Shift+Enter for a new line")}</span></div>
         </div>
       </section>${side ? sidePane(side) : benchMarkup(panel)}
     </div>
@@ -617,7 +630,7 @@ function sidePane(item) {
   const label = { ending: tr("Finishing reply…"), summarizing: tr("Summarizing…"), merged: tr("Merged") }[item.state] || tr("End & merge");
   const visible = list(item.transcript).filter(message => message.role !== 'system');
   return `<aside class="side" aria-label="${tr("Side task")}"><header class="sidehead"><div><strong>${tr("Side task")}</strong><span class="badge">${esc(tr(item.state))}</span></div>${button(tr("Back to conversation"), 'task.closePane', {}, { label: tr("Hide side task") })}</header>
-    <div class="sidebody" data-scroll-key="side:${esc(item.id)}" data-follow="true"><h2>${esc(item.title)}</h2>${visible.length ? messages(visible, item.id) : `<p class="caption">${tr("Preparing this side task…")}</p>${runtimeStatusMarkup(item.id)}`}${list(state.pendingApprovals).filter(approval => approval.gatewaySessionID === item.id).map(safetyApprovalCard).join('')}</div>
+    <div class="sidebody" data-scroll-key="side:${esc(item.id)}" data-follow="true"><h2>${esc(item.title)}</h2>${visible.length ? messages(visible, item.id) : `<p class="caption">${tr("Preparing this side task…")}</p>${runtimeStatusMarkup(item.id)}`}${safetyApprovals(item.id)}</div>
     <div class="side-composer-wrap">
       ${item.state === 'merged' ? `<p>${tr('The summary is in the parent conversation.')}</p>${button(tr('Back to conversation'), 'task.closePane')}` : `
       ${needsModel ? modelSetup() : ''}
@@ -628,16 +641,17 @@ function sidePane(item) {
 function messages(items, owner, frame) {
   const xs = list(items);
   const session = state.sessions.find(item => item.id === owner);
-  const busy = session && conversationBusy(session);
   const disabled = session && revisionBlock(session,'edit');
   const rewindDisabled = session && revisionBlock(session,'rewind');
   const markup = xs.map((message, index) => {
     const role = ['assistant', 'user', 'system'].includes(message.role) ? message.role : 'system';
-    if (role === 'assistant' && !message.text?.trim() && state.runtimeStatuses?.[owner]?.active) return '';
+    const interrupted = role === 'assistant' && message.completion === 'interrupted' &&
+      !(session && conversationOperations(session).some(op => op.messageID === message.id && operationUnresolved(op)));
+    if (role === 'assistant' && !interrupted && !message.text?.trim() && state.runtimeStatuses?.[owner]?.active) return '';
     const content = role === 'assistant' ? (frame ? frame.markdown(index,message.text) : renderModelText(message.text)) :
       role === 'user' ? userMessage(message) : esc(message.text).replace(/\n/g, '<br>');
     const canHatch = session && message.canonicalAnchor?.conversationID === owner && message.completion === 'complete' && role === 'assistant' && message.text?.trim();
-    const hatch = canHatch ? uiButton(tr("Continue…"), 'chooseContinuation', [owner, message.id], 'secondary', busy ? `disabled title="${tr('Wait for this conversation to become idle.')}"` : '') : '';
+    const hatch = canHatch ? uiButton(tr("Continue…"), 'chooseContinuation', [owner, message.id], 'secondary') : '';
     const revise = role === 'assistant' && message.text?.trim() ? regenerateAction(session,xs,index,disabled) : '';
     const actions = role === 'user' ? messageActions(session,message,index,disabled,rewindDisabled) : '';
     const source = xs[index-1];
@@ -646,7 +660,7 @@ function messages(items, owner, frame) {
     const copy = message.text && role === 'assistant' ? uiButton(tr("Copy reply"), 'copyReply', [owner, index], 'copy-reply') : '';
     const author = role === 'assistant' ? 'Agrippa' : role === 'user' ? tr("You") : tr('System') + sourceReceipt(message);
     const time = role === 'system' ? '' : messageTime(message.timestampMs);
-    const html = `<div tabindex="-1" data-owner="${esc(owner)}" data-index="${index}" class="message ${role}" data-message-id="${esc(message.id || '')}"><span class="message-role">${author}${time}</span>${content}${hatch || copy || revise || review ? `<div class="row-actions">${copy}${review}${revise}${hatch}</div>` : ''}</div>${actions}`;
+    const html = `<div tabindex="-1" data-owner="${esc(owner)}" data-index="${index}" class="message ${role}" data-message-id="${esc(message.id || '')}"><span class="message-role">${author}${time}</span>${content}${interrupted ? interruptionNotice() : ''}${hatch || copy || revise || review ? `<div class="row-actions">${copy}${review}${revise}${hatch}</div>` : ''}</div>${actions}`;
     return frame ? frame.message(index,html) : html;
   }).join('');
   return markup + (owner ? runtimeStatusMarkup(owner) : '');
@@ -660,6 +674,14 @@ function processElapsed(iso) {
   const seconds = Math.max(0, Math.floor((Date.now() - date) / 1000));
   return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 }
+function safetyApprovals(sessionID) {
+  const approvals = list(state.pendingApprovals).filter(item => item.gatewaySessionID === sessionID);
+  const cards = approvals.map(safetyApprovalCard).join('');
+  if (approvals.length < 2) return cards;
+  const ids = approvals.map(item => item.id);
+  const label = tr("Approve all {count} shown commands").replace('{count}', String(ids.length));
+  return `${cards}<div class="row-actions">${button(label, 'command.approveShown', { sessionID, ids })}</div>`;
+}
 function safetyApprovalCard(approval) {
   return `<section tabindex="-1" class="command-approval ${approval.reviewerFailure ? 'review-failed' : ''}"><div class="section-heading"><strong>${approval.reviewerFailure ? tr("Review failed — approval required") : tr("Command approval required")}</strong></div><pre>${esc(approval.command)}</pre><p>${esc(approval.reason)}</p>${approval.reviewerFailure ? `<p><strong>${tr("Reviewer unavailable:")}</strong> ${esc(approval.reviewerFailure)}</p>` : ''}<details data-detail-key="approval:${esc(approval.id)}"><summary>${tr("Why does Agrippa want this?")}</summary><p>${esc(approval.context || tr("No additional context."))}</p></details><div class="row-actions">${button(tr("Reject"), 'command.reject', { id: approval.id })}${button(tr("Approve command"), 'command.approve', { id: approval.id }, { className: 'primary' })}</div></section>`;
 }
@@ -668,13 +690,43 @@ function copyReply(owner, index) {
   const message = items?.[index];
   if (message?.role === 'assistant') copyText(message.text);
 }
+function composerModelOptions(row) {
+  const reason = executionBlockReason();
+  const configuredCodex = [...executionKeys(), ...list(state.preferences.approvalReviewerHierarchy)]
+    .map(key=>state.providers.find(provider=>key.startsWith(provider.id+'/')))
+    .find(provider=>provider?.adapter === 'openai_codex' && !provider.paused);
+  const search = modelSearch.trim().toLocaleLowerCase();
+  const options = modelCatalog().filter(({provider,label}) => !provider.paused &&
+    (provider.adapter !== 'openai_codex' || provider.id === configuredCodex?.id) &&
+    label.toLocaleLowerCase().includes(search));
+  return uiButton(localText('Use app default','使用应用默认值'),'selectComposerModel',[''],'secondary',
+    `aria-pressed="${!row.composerModel}" ${reason ? 'disabled' : ''}`) +
+    options.map(({key,label})=>uiButton(esc(label),'selectComposerModel',[key],'secondary',
+      `aria-pressed="${row.composerModel === key}" ${reason ? 'disabled' : ''}`)).join('');
+}
 function hierarchyPreview() {
+  const row = active();
+  if (benchEligible(row)) {
+    const search = tr("Search models or providers");
+    return `<section class="hierarchy-popover" aria-label="${tr("Execution models")}">
+      <div class="section-heading"><h2>${localText('Conversation model','对话模型')}</h2>${uiButton(tr("Close"), 'toggleHierarchyPreview')}</div>
+      <p class="caption">${localText('Changes apply on the next model request.','更改将在下一次模型请求时生效。')}</p>
+      <input type="search" id="model-search" data-draft="model-search" value="${esc(modelSearch)}" aria-label="${search}" placeholder="${search}">
+      <div class="composer-model-options catalog-results">${composerModelOptions(row)}</div>
+      ${uiButton(tr("Model settings"), 'openView', ['settings', 'models'])}</section>`;
+  }
   return `<section class="hierarchy-popover" aria-label="${tr("Execution models")}">
     <div class="section-heading"><h2>${tr("Execution models")}</h2>${uiButton(tr("Close"), 'toggleHierarchyPreview')}</div>
     ${modelModes()}
     ${state.preferences.singleModelMode ? '' : routeRows(state.modelHierarchy)}
     ${catalogPicker()}
     ${uiButton(tr("Model settings"), 'openView', ['settings', 'models'])}</section>`;
+}
+function selectComposerModel(model) {
+  const row = active();
+  if (!benchEligible(row) || executionBlockReason()) return;
+  const effort = state.preferences.modelEfforts?.[model] || 'default';
+  if (send('composer.route',{sessionID:row.id,model,effort})) toggleHierarchyPreview();
 }
 function fitModelPicker() {
   const picker = document.querySelector('.hierarchy-popover');
@@ -743,7 +795,7 @@ function sendMain() {
   const draft = messageDraft('prompt'), session = active();
   if (!draft || mainSendBlockReason(session)) return;
   const { text } = draft;
-  const after = queuePredecessor(session), itemID = after ? operationID() : null;
+  const after = queueTarget(session), itemID = after ? operationID() : null;
   pendingMainSend = { ...draft, owner: connection.runtimeOwner, sessionID: session?.id, itemID,
     count: list(session?.messages).length, messageIDs: new Set(list(session?.messages).map(item => item.id).filter(Boolean)) };
   const payload = {text, sessionID:session?.id, ...attachmentPayload(draft.files), ...sourcePayload(session,after)};
@@ -899,10 +951,10 @@ function saveEditor() {
 function chooseContinuation(sessionID, messageID) {
   const session = state.sessions.find(item => item.id === sessionID);
   const message = session?.messages.find(item => item.id === messageID);
-  if (!session || !message?.canonicalAnchor || conversationBusy(session)) return;
+  if (!session || !message?.canonicalAnchor || executionBlockReason()) return;
   rememberFocus();
   hatchChoice = { operationID: operationID(), parentSessionID: sessionID, parentMessageID: messageID,
-    expectedRevision: session.transcriptRevision, title: `Hatched: ${session.title || 'conversation'}`.slice(0, 200) };
+    expectedRevision: session.transcriptRevision, boundary:savedBoundary(session,message), title: `Hatched: ${session.title || 'conversation'}`.slice(0, 200) };
   render(); document.querySelector('[data-call="continueHere"]')?.focus();
 }
 function continueHere() {
@@ -913,7 +965,10 @@ function continueHere() {
 }
 function continueHatched() {
   if (!hatchChoice) return;
-  send('conversation.hatch', { ...hatchChoice });
+  const {boundary,...request} = hatchChoice;
+  const parent = state.sessions.find(row=>row.id===request.parentSessionID);
+  if (savedBoundary(parent,{id:request.parentMessageID}) !== boundary) return;
+  send('conversation.hatch', {...request,expectedRevision:parent.transcriptRevision});
 }
 function previewSummary(sessionID, summaryOperationID) {
   const item = list(state.conversationIntents).find(item => item.id === summaryOperationID && item.conversationID === sessionID && item.purpose === 'summary' && item.status === 'complete');
@@ -953,13 +1008,24 @@ function confirmSummaryReturn() {
   const { sessionID, summaryOperationID, operationID, parentID, targetRevision } = summaryPreview;
   send('conversation.summary.attach', { sessionID, summaryOperationID, operationID, parentID, targetRevision });
 }
+function confirmRuntimeRestart(id) {
+  if (executionBlockReason()) return;
+  rememberFocus();
+  restartChoice = id;
+  render();
+}
+function restartRuntime() {
+  if (!restartChoice) return;
+  const operationID = restartChoice;
+  if (send('runtime.restart',{operationID})) closeDialog();
+}
 function closeDialog() {
   if (recoveryBusy()) return;
   clearModelSync();
   quick=null;
   projectDialogClosed();
   clearRevision();
-  hatchChoice = null; summaryPreview = null;
+  hatchChoice = null; summaryPreview = null; restartChoice = null;
   pendingDeleteSessionID = null;
   confirmProviderID = null;
   editor = null;
@@ -968,6 +1034,10 @@ function closeDialog() {
   render(); restoreFocus();
 }
 function menu() {
+  if (restartChoice) return dialogMarkup(localText('Restart the runtime?','重启运行时？'),
+    panelHint(localText('This interrupts all running conversations and side tasks. Work already done stays in place. Check the affected turns before sending again.',
+      '这会中断所有正在运行的对话和支线任务。已经完成的操作会保留，请先检查受影响的轮次，再发送消息。')),
+    uiButton(tr('Cancel'),'closeDialog',[],'secondary') + uiButton(localText('Restart runtime','重启运行时'),'restartRuntime',[],'primary'));
   if (modelSyncDialog) return modelSyncMarkup();
   if (quick) return quickMarkup();
   if (projectDialog?.kind==='sources') return sourceDialog();
@@ -977,7 +1047,7 @@ function menu() {
   if (hatchChoice) {
     const pending = list(state.conversationIntents).find(item => item.id === hatchChoice.operationID);
     const session = state.sessions.find(item => item.id === hatchChoice.parentSessionID);
-    const stale = session?.transcriptRevision !== hatchChoice.expectedRevision;
+    const stale = savedBoundary(session,{id:hatchChoice.parentMessageID}) !== hatchChoice.boundary;
     return dialogMarkup(tr("Where do you want to continue?"), `<p>${tr("The child inherits canonical model and tool context through this completed reply. Creating it sends no prompt. Your parent draft stays here; the child starts with its own empty draft.")}</p><p class="caption">${tr("Workspace references are shared; active processes and approvals are not copied.")}</p>${pending ? `<p role="status">${tr("Saved operation:")} ${esc(tr(pending.status))}${tr(". Close this dialog to check its status in the parent.")}</p>` : stale ? `<p role="alert">${tr("The parent changed. Close and choose a reply again.")}</p>` : ''}`, `${uiButton(tr("Continue here"), 'continueHere')}${uiButton(tr("Continue in hatched conversation"), 'continueHatched', [], 'primary', pending || stale ? 'disabled' : '')}`);
   }
   if (summaryPreview) {
@@ -1021,7 +1091,40 @@ function discardDrafts(prefix) {
     if (node.dataset.draft.startsWith(prefix)) { draftFiles.delete(node); node.value = ''; node.removeAttribute('data-draft'); }
   });
 }
+// Keep only conversation composers across a mode switch. Account changes
+// and sign-out discard the old account's drafts, including any attachments.
+const profileDrafts = new Map();
+function switchPrivateSurface(previous) {
+  const owner = previous.runtimeOwner;
+  if (previous.mode !== connection.mode && owner && owner !== 'connected:signed-out') {
+    document.querySelectorAll('[data-draft]').forEach(node => draftNodes.set(node.dataset.draft,node));
+    const drafts = new Map();
+    for (const [key,node] of draftNodes) {
+      if (!/^(prompt|taskprompt|task-title):/.test(key) || node === pendingMainSend?.field ||
+          node === pendingSideSend?.field || node === pendingTaskStart?.field) continue;
+      if (!node.value && !draftFiles.get(node)?.length) continue;
+      drafts.set(key,node);
+      draftNodes.delete(key);
+      node.removeAttribute('data-draft');
+    }
+    profileDrafts.set(owner,{drafts,sources:new Map(draftSources)});
+  } else if (owner) profileDrafts.delete(owner);
+  composing = null;
+  resetPrivateSurface();
+  const restored = profileDrafts.get(connection.runtimeOwner);
+  if (!restored) return;
+  profileDrafts.delete(connection.runtimeOwner);
+  for (const [key,node] of restored.drafts) {
+    node.setAttribute('data-draft',key);
+    draftNodes.set(key,node);
+  }
+  for (const [id,selection] of restored.sources) draftSources.set(id,selection);
+}
 function resetPrivateSurface() {
+  actionNotice = null;
+  awaitingDeletedSessionID = null;
+  pendingOperation = null;
+  clearTimeout(pendingTimer);
   clearModelSync();
   quick=null;
   draftSources.clear();
@@ -1049,15 +1152,30 @@ function noticeMarkup() {
   if (pendingOperation) return `<div class="noticebar pending" role="status"><span>${tr("Request sent:")} ${esc(pendingOperation.action)}${tr(". Waiting for native confirmation.")}</span></div>`;
   return '';
 }
-function dismissNotice() { actionNotice = null; render(); }
+let displayedNotice = '';
+function renderNotice() {
+  const markup = noticeMarkup();
+  if (markup === displayedNotice) return;
+  document.getElementById('notice-slot').innerHTML = markup;
+  displayedNotice = markup;
+}
+function dismissNotice() {
+  actionNotice = null;
+  renderNotice();
+}
 function fitPrompt(field) {
   if (!field) return;
   field.style.height = 'auto';
   if (field.value) field.style.height = `${field.scrollHeight}px`;
 }
 function render() {
-  if (composing) { renderDeferred = true; return; }
   const root = document.getElementById('root');
+  if (!document.getElementById('notice-slot')) {
+    root.innerHTML = '<div class="app-shell"><div id="notice-slot" style="display:contents"></div><div class="app"></div></div><div id="menu-slot" style="display:contents"></div>';
+  }
+  renderNotice();
+  if (composing) { renderDeferred = true; return; }
+  renderDeferred = false;
   const focused = document.activeElement;
   const identity = focusIdentity(focused);
   const selection = focused && typeof focused.selectionStart === 'number' ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] : null;
@@ -1069,7 +1187,12 @@ function render() {
     follow: node.dataset.follow === 'true' && node.scrollHeight - node.scrollTop - node.clientHeight < 40,
   }));
   const frame = transcriptFrame();
-  root.innerHTML = `<div class="app-shell">${noticeMarkup()}<div class="app ${sidebarOpen ? 'sidebar-open' : ''} ${sidebarFolded?'sidebar-folded':''}">${sidebar()}${view === 'settings' ? settings() : chat(frame)}</div></div>${menu()}`;
+  const main = document.querySelector('.app');
+  const content = sidebar() + (view === 'settings' ? settings() : chat(frame));
+  const overlay = menu();
+  main.className = `app ${sidebarOpen ? 'sidebar-open' : ''} ${sidebarFolded?'sidebar-folded':''}`;
+  main.innerHTML = content;
+  document.getElementById('menu-slot').innerHTML = overlay;
   frame.restore();
   document.querySelectorAll('[data-draft]').forEach(placeholder => {
     const existing = draftNodes.get(placeholder.dataset.draft);
@@ -1094,7 +1217,9 @@ function render() {
     else existing.value = '';
   });
   document.querySelectorAll('[data-detail-key]').forEach(node => { if (details.has(node.dataset.detailKey)) node.open = details.get(node.dataset.detailKey); });
-  if (modelSyncDialog || pendingDeleteSessionID || confirmProviderID || editor || hatchChoice || summaryPreview || revisionDialog || projectDialog || quick) document.querySelector('.app-shell')?.setAttribute('inert', '');
+  const shell = document.querySelector('.app-shell');
+  if (document.querySelector('.confirm-card')) shell.setAttribute('inert', '');
+  else shell.removeAttribute('inert');
   const focus = findFocus(identity);
   if (focus && !focus.disabled) {
     focus.focus({ preventScroll: true });
@@ -1117,6 +1242,7 @@ function render() {
   revealMatch();
   updateTurnJump();
   syncBench();
+  mountConversationImages();
   if (continueHereSessionID && continueHereSessionID === active()?.id && view === 'chat') {
     const thread = document.querySelector('.thread');
     if (thread) thread.scrollTop = thread.scrollHeight;
@@ -1184,8 +1310,8 @@ function dropHierarchy(event, index) {
 }
 
 const uiHandlers = {
-  showQuick, runQuick, ...sourceHandlers, ...flowHandlers, ...revisionHandlers, ...benchHandlers, ...browserHandlers, ...terminalHandlers, ...projectHandlers, ...recoveryHandlers,
-  locateMessage, copyReply, editQueued, showTurn, chooseContinuation, continueHere, continueHatched, previewSummary, confirmSummaryReturn,
+  showQuick, runQuick, selectComposerModel, ...sourceHandlers, ...flowHandlers, ...revisionHandlers, ...benchHandlers, ...browserHandlers, ...terminalHandlers, ...projectHandlers, ...subagentHandlers, ...recoveryHandlers,
+  locateMessage, copyReply, editQueued, showTurn, chooseContinuation, continueHere, continueHatched, confirmRuntimeRestart, restartRuntime, previewSummary, confirmSummaryReturn,
   openView, openModelSync, toggleSidebar, toggleConversationChildren, requestMode, showProviderForm, showProviderCredentials, createCodexProvider, authorizeCredentialVault,
   copyProviderCode, copySetupCommand, compareProviderModels, renameProvider, confirmDeleteProvider,
   toggleHierarchyPreview, startTask, cancelTaskDraft, createSideTask, sendMain, sendTask, removePastedFile, dismissFileWarning,
@@ -1249,8 +1375,13 @@ document.addEventListener('change', event => {
     const model = node.dataset.model, effort = node.value;
     // Keep both selectors on the host-confirmed value if a route change is rejected.
     node.value = node.dataset.current;
-    if (!node.disabled && effort !== node.value && state.preferences.singleModelMode &&
-        model === currentModel() && !routeBusyReason()) send('model.effort', {model, effort});
+    if (!node.disabled && effort !== node.value) {
+      const row = active();
+      if (node.id === 'composer-effort' && benchEligible(row) && !executionBlockReason() &&
+          model === (row.composerModel || currentModel())) send('composer.route',{sessionID:row.id,model,effort});
+      else if (node.id === 'model-effort' && state.preferences.singleModelMode &&
+          model === currentModel() && !routeBusyReason()) send('model.effort',{model,effort});
+    }
     return;
   }
   if (node.dataset.preference) send('preference.update', { [node.dataset.preference]: node.type === 'checkbox' ? node.checked : node.value });
@@ -1279,8 +1410,15 @@ document.addEventListener('input', event => {
     else renderDeferred = true;
   }
 });
-document.addEventListener('compositionstart', () => { composing = true; });
-document.addEventListener('compositionend', () => { composing = false; if (renderDeferred) { renderDeferred = false; render(); } });
+function finishComposition(event) {
+  if (!composing || event.target !== composing) return;
+  composing = null;
+  if (renderDeferred) render();
+}
+document.addEventListener('compositionstart', event => { composing = event.target; });
+document.addEventListener('compositionend', finishComposition);
+// An IME may lose focus to the notice bar without sending compositionend.
+document.addEventListener('focusout', finishComposition);
 document.addEventListener('keydown', event => {
   if (event.isComposing || composing || event.keyCode === 229) return;
   if (event.target.closest?.('.terminal-island')) return;
@@ -1306,7 +1444,7 @@ document.addEventListener('keydown', event => {
     if (picker?.open) { picker.open=false; picker.querySelector('summary')?.focus(); return; }
     const sync = document.querySelector('.session-sync');
     if (sync?.open) { sync.open = false; sync.querySelector('summary')?.focus(); return; }
-    if (modelSyncDialog || pendingDeleteSessionID || confirmProviderID || editor || hatchChoice || summaryPreview || revisionDialog || projectDialog || quick || openMenu) { event.preventDefault(); closeDialog(); }
+    if (modelSyncDialog || pendingDeleteSessionID || confirmProviderID || editor || hatchChoice || restartChoice || summaryPreview || revisionDialog || projectDialog || quick || openMenu) { event.preventDefault(); closeDialog(); }
     else if (providerForm) { event.preventDefault(); showProviderForm(null); }
     else if (hierarchyPopoverOpen) { event.preventDefault(); toggleHierarchyPreview(); }
     else if (sideTaskDraftOpen) { event.preventDefault(); cancelTaskDraft(); }

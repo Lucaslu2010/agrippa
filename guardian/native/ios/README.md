@@ -16,7 +16,9 @@
 
 ## Interface
 
-The app follows the system language and appearance. It selects one or two panes using the actual window width, size class and accessibility text size. A compact window opens one conversation at a time. On a wide iPad, the conversation list stays visible beside the reader. iPhone supports portrait and both landscape orientations. iPad also supports upside-down portrait. A hardware keyboard supports Command-N and Command-Return.
+The app follows the system language and appearance. Assistant messages with delimited LaTeX formulas use the bundled offline KaTeX/MathML renderer in a nonpersistent WebKit view, with Dynamic Type sizing and horizontal scrolling for wide equations. User text, code examples and copied source stay literal; no remote scripts, fonts or message requests are permitted by the math view. Other messages retain native selectable text.
+
+It selects one or two panes using the actual window width, size class and accessibility text size. A compact window opens one conversation at a time. On a wide iPad, the conversation list stays visible beside the reader. iPhone supports portrait and both landscape orientations. iPad also supports upside-down portrait. A hardware keyboard supports Command-N and Command-Return.
 
 Only the login session is stored in a device-local Keychain item accessible while unlocked. Desktop sharing is enabled by default for each account. Turn it off in Settings → Connection on that computer. Requests and replies are encrypted between the app and the desktop. Drafts and encryption keys stay in memory. After a restart, the app restores sign-in and opens the only available desktop, or lets you choose among several. Backgrounding covers the transcript. An online desktop with a configured model generates replies.
 
@@ -40,4 +42,4 @@ xcodebuild -project Agrippa.xcodeproj -scheme Agrippa -configuration Release \
 
 [ChatTests](Tests/ChatTests.swift) exercises authentication, replies, receipt reuse, paging, stale responses, sign-out and window geometry. [FlowTests](UITests/FlowTests.swift) drives login, device selection, typing with the keyboard open, rotation, sending and reading earlier messages. The offline peer and launch option are compiled only into Debug. These tests use synthetic data.
 
-[PortalTests](Tests/PortalTests.swift) is a separate opt-in interoperation test for an authorized disposable site account. It skips when no temporary fixture is supplied. For local interoperability without a public account, run `./scripts/check-agrippa-clients.sh` from the [Cargo workspace](../../README.md).
+[PortalTests](Tests/PortalTests.swift) is a separate opt-in interoperation test for an authorized disposable site account. It skips when no temporary fixture is supplied. For local interoperability without a public account, run `./scripts/check-agrippa-clients.sh` from the [project workspace](../../README.md).

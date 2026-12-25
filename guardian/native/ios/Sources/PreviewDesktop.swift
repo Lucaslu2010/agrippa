@@ -41,6 +41,11 @@ actor PreviewDesktop: MobileTransport {
         CompanionLine(id: "b", role: "assistant", text: "先让大家看到成品。\n\n00–02   从用户的问题讲起\n02–10   演示一次完整操作\n10–15   提问和下一步", state: "complete",
                       timestampMs: PreviewDesktop.nowMs - 60_000)
     ]
+    private var pending: CompanionInteraction?
+    func present(_ item: CompanionInteraction?) {
+        pending = item
+        existing[0].waiting = item != nil
+    }
     func dropReply() { lostReply = true }
     func expire() { invalidated = true }
     func slowRead() { readDelay = 120_000_000 }
@@ -64,7 +69,15 @@ actor PreviewDesktop: MobileTransport {
         case "list":
             let start = max(0, request.offset ?? 0)
             let page = Array(existing.dropFirst(start).prefix(pageSize))
-            response = CompanionReply(threads: page, more: start + page.count < existing.count)
+            response = CompanionReply(threads: page, more: start + page.count < existing.count, agentEnabled: existing.first?.waiting != nil)
+        case "agent.inspect":
+            response = CompanionReply(interaction: pending)
+        case "agent.answer", "agent.deny":
+            guard let pending, request.session == existing[0].id, request.requestID == pending.id,
+                  pending.kind == "approval" ? request.action == "agent.deny" : request.answers?["q0"] == "Here"
+            else { throw ServiceIssue("changed") }
+            present(nil)
+            response = CompanionReply(thread:existing[0])
         case "read":
             if readDelay > 0 { try await Task.sleep(nanoseconds: readDelay) }
             let match = existing.first { $0.id == request.session }

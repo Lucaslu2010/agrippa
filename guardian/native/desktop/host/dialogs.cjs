@@ -1,7 +1,7 @@
 'use strict';
 
 const {dialog,Notification,shell} = require('electron');
-const {writeFile} = require('node:fs/promises');
+const {writeFile,copyFile} = require('node:fs/promises');
 const {join} = require('node:path');
 const {demand} = require('./storage.cjs');
 
@@ -53,6 +53,11 @@ function dialogs(win,t) {
     confirmQuit:()=>confirm(t('Work is still running. Quit Agrippa?','仍有任务正在运行，要退出 Agrippa 吗？'),
       t('Current replies may be interrupted. Queued messages will wait for you to resume them.',
         '当前回复可能中断。排队中的消息会暂停，等你确认后再发送。'),t('Quit','退出')),
+    async saveFile(source,name) {
+      const result = await dialog.showSaveDialog(win,{title:t('Save file','保存文件'),
+        defaultPath:name,properties:['showOverwriteConfirmation','createDirectory']});
+      if (!result.canceled && result.filePath) await copyFile(source,result.filePath);
+    },
     async export(title,body) {
       const result = await dialog.showSaveDialog(win,{title:t('Export conversation','导出对话'),
         defaultPath:filename(title) + '.md',filters:[{name:'Markdown',extensions:['md']}],

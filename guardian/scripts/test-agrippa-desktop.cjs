@@ -99,31 +99,36 @@ async function exercise(browser, width, height) {
   await at('[data-action="session.export"]').click();
   assert.deepEqual(await last(), {action:'session.export',payload:{id:'fixture-local'}});
   await page.keyboard.press('Escape');
-  // Select a single model, then switch back to the unchanged priority list.
+  // Switch the next model request while the current turn is still active.
+  await page.evaluate(() => {
+    const {state} = window.GuardianFixture.snapshot();
+    state.runtimeStatuses = {[state.selectedSessionID]:{active:true,phase:'thinking'}};
+    window.GuardianFixture.push({state});
+  });
   await at('.model-toggle').click();
-  const modes = at('.hierarchy-popover .mode-choice');
-  await modes.filter({hasText:'单个模型'}).click();
-  await at('.hierarchy-popover .mode-choice.selected').filter({hasText:'单个模型'}).waitFor();
   await at('#model-search').fill('reviewer');
-  assert.equal(await at('.catalog-results .model-row').count(), 1);
+  const choose = at('.composer-model-options [data-call="selectComposerModel"]').filter({hasText:'model-reviewer'});
+  await choose.waitFor();
+  assert.equal(await choose.count(),1);
   await shot('model-single');
-  await at('.catalog-results [data-action="model.select"]').click();
-  await page.waitForFunction(() => window.GuardianFixture.snapshot().state.preferences.singleModel === 'fixture-api/model-reviewer');
-  await at('#model-effort').selectOption('high');
-  await page.waitForFunction(() => document.getElementById('composer-effort')?.value==='high');
-  await at('.hierarchy-popover [data-call="toggleHierarchyPreview"]').click();
+  await choose.click();
+  await page.waitForFunction(() => document.querySelector('.model-toggle span')?.textContent==='model-reviewer');
+  await at('#composer-effort').selectOption('high');
+  await page.waitForFunction(() => document.getElementById('composer-effort')?.dataset.current==='high');
   await shot('effort');
   assert(await at('.composer-actions').evaluate(actions=>actions.scrollWidth <= actions.clientWidth+1));
   await at('#composer-effort').selectOption('default');
   await page.waitForFunction(() => document.getElementById('composer-effort')?.dataset.current==='default');
-  if (!await at('.hierarchy-popover').isVisible()) await at('.model-toggle').click();
-  await modes.filter({hasText:'优先级列表'}).click();
-  await at('.hierarchy-popover .mode-choice.selected').filter({hasText:'优先级列表'}).waitFor();
-  await at('#model-search').fill('');
+  await at('.model-toggle').click();
+  await at('.composer-model-options [data-call="selectComposerModel"]').first().click();
+  await page.waitForFunction(() => document.querySelector('.model-toggle span')?.textContent==='model-primary');
   assert.deepEqual(await page.evaluate(() => window.GuardianFixture.snapshot().state.modelHierarchy),
       ['fixture-api/model-primary','fixture-local-model/local-model']);
-  await shot('model-order');
-  await at('.hierarchy-popover [data-call="toggleHierarchyPreview"]').click();
+  await page.evaluate(() => {
+    const {state} = window.GuardianFixture.snapshot();
+    state.runtimeStatuses = {};
+    window.GuardianFixture.push({state});
+  });
   // Hold the bridge receipt to verify the draft stays until native acceptance.
   await page.evaluate(() => {
     window.GuardianFixture.setAutoRespond(false);
@@ -189,7 +194,7 @@ async function exercise(browser, width, height) {
   assert.equal((await last()).action,'conversation.summary.attach');
   assert.equal((await last()).payload.summaryOperationID,'sum');
   assert.deepEqual(problems,[]);
-  console.log('PASS desktop '+width+'×'+height+' · message search, copy, export request, both model modes, queue, editing and return confirmation');
+  console.log('PASS desktop '+width+'×'+height+' · message search, copy, export request, live model switching, queue, editing and return confirmation');
   await page.close();
 }
 

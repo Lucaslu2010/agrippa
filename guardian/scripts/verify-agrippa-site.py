@@ -69,6 +69,9 @@ def main():
     for name in ('releases.json', 'SHA256SUMS'):
         if read('/downloads/' + name) != (directory / name).read_bytes():
             raise ValueError('Manifest changed')
+    for name in ('install.sh', 'install.ps1'):
+        if read('/' + name) != (directory / name).read_bytes():
+            raise ValueError('Installer changed: ' + name)
     for item in json.loads((directory / 'releases.json').read_text())['packages']:
         name = item['file']
         if not re.fullmatch(r'Agrippa-[a-zA-Z0-9._-]+\.(zip|tar\.gz)', name):

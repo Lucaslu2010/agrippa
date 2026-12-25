@@ -5,6 +5,8 @@ const {session, demand} = require('./storage.cjs');
 const {complete, setReplyText, visible, newID, revision} = require('./conversations.cjs');
 const {assignAutomaticTitle} = require('./titles.cjs');
 
+const {itemAvailable} = require('./turn-actions.cjs');
+
 const domain = 'agrippa-companion-v3';
 
 class CompanionHost {
@@ -124,8 +126,91 @@ function history(row) {
 
 class Companion {
   constructor(desktop) { this.app = desktop; }
+  get enabled() {
+    const app = this.app;
+    return app.history.agentSharing === true && app.history.companionEnabled !== false &&
+      app.ui.mode === 'connected' && !!app.account && !app.ui.transition.pending;
+  }
+  // Look up the live request every time, including requests started locally.
+  // Only expose presentation fields. Runtime RPC handles stay on the desktop.
+  interaction(row) {
+    const app = this.app;
+    const side = app.history.sideTasks.filter(t=>t.sessionID === row.id);
+    for (const sessionID of [row.id,...side.map(t=>t.id)]) {
+      if (!app.statuses[sessionID]?.active) continue;
+      const task = side.find(t=>t.id === sessionID)?.title;
+      const approval = [...app.approvals.values()].find(a=>a.gatewaySessionID===sessionID);
+      if (approval) return {kind:'approval',id:approval.id,task,command:approval.command,reason:approval.reason};
+      const pending = [...app.interactions.requests.values()].find(r=>r.prompt.gatewaySessionID===sessionID);
+      if (pending) {
+        const {id,questions,answers} = pending.prompt;
+        return {kind:'question',id,task,questions,answers};
+      }
+    }
+  }
+  controls(row) {
+    if (!this.enabled || row.textOnly) return {};
+    const op = this.app.history.conversationIntents.find(job=>job.kind==='submit' &&
+      job.conversationID===row.id && ['running','pending'].includes(job.status));
+    return {waiting:!!this.interaction(row),turnID:op?.id};
+  }
+  agent(request,source) {
+    const app = this.app;
+    if (!this.enabled) return {error:'agent_disabled'};
+    const {action,requestID,answers} = request;
+    if (action === 'agent.send') {
+      const text = typeof request.text==='string' && request.text.trim();
+      if (!text || Buffer.byteLength(text)>16384 || !newID(request.messageID)) return {error:'invalid_text'};
+      const operationID = request.messageID.toLowerCase();
+      const saved = app.history.conversationIntents.find(job=>job.id===operationID);
+      if (saved) {
+        const row = app.history.sessions.find(s=>s.id===saved.conversationID && !s.archived);
+        return row && saved.remote && (!request.session || row===source) &&
+          row.messages.some(m=>m.id===saved.userMessageID && m.text===text) ?
+          {thread:this.thread(row)} : {error:'changed'};
+      }
+      if (!itemAvailable(app.history,operationID)) return {error:'changed'};
+      if (request.session!=null && (!source || source.textOnly || source.transcriptRevision!==request.revision))
+        return {error:'changed'};
+      if (source && (app.turns.busy(source.id) || source.followUps?.items.length)) return {error:'busy'};
+      try { app.providers.ready(); } catch { return {error:'model'}; }
+      const row = source || {...session(app.untitled()),untitled:true};
+      if (!source) app.history.sessions.unshift(row);
+      try { app.turns.submit(row,text,'normal',undefined,{operationID,remote:true}); }
+      catch (e) {
+        if (!source && !row.messages.length) app.history.sessions = app.history.sessions.filter(s=>s!==row);
+        throw e;
+      }
+      return {thread:this.thread(row)};
+    }
+    if (!source || source.textOnly) return {error:'changed'};
+    const thread = this.thread(source);
+    if (action==='agent.stop' && requestID && thread.turnID===requestID) {
+      void app.turns.cancel({sessionID:source.id,operationID:requestID}).catch(e=>app.report('conversation.cancel',e));
+      return {thread:this.thread(source)};
+    }
+    const item = this.interaction(source);
+    if (action==='agent.inspect') {
+      if (item && Buffer.byteLength(JSON.stringify(item))>40000) return {error:'desktop_required'};
+      return {thread,interaction:item};
+    }
+    if (!item || item.id!==requestID) return {error:'changed'};
+    if (item.kind==='approval' && ['agent.approve','agent.deny'].includes(action)) {
+      app.resolveApproval(item.id,action==='agent.approve');
+    } else if (item.kind==='question' && action==='agent.answer') {
+      const pending = [...app.interactions.requests.values()].find(r=>r.prompt.id===item.id);
+      if (!pending || pending.locking || !answers || Array.isArray(answers) || typeof answers!=='object' ||
+          Object.keys(answers).length!==item.questions.length ||
+          !item.questions.every(q=>Object.hasOwn(answers,q.qid) && typeof answers[q.qid]==='string' &&
+            (!Object.hasOwn(item.answers,q.qid) || item.answers[q.qid]===answers[q.qid]))) return {error:'changed'};
+      void app.interactions.respond('clarify.answer',{id:item.id,sessionID:pending.prompt.gatewaySessionID,answers})
+        .catch(e=>app.report('clarify.answer',e));
+      if (app.interactions.requests.has(pending.rpcID)) return {error:'changed'};
+    } else return {error:'changed'};
+    return {thread:this.thread(source)};
+  }
   thread(row) {
-    return {id:row.id,title:Buffer.from(row.title).subarray(0,256).toString(),chat:!!row.textOnly,
+    return {...this.controls(row),id:row.id,title:Buffer.from(row.title).subarray(0,256).toString(),chat:!!row.textOnly,
       busy:!!this.app.turns.busy(row.id),revision:row.transcriptRevision};
   }
   request(request) {
@@ -135,9 +220,10 @@ class Companion {
     if (request.action === 'list') {
       const i = request.offset ?? 0;
       if (!Number.isInteger(i) || i < 0 || i > rows.length) return {error:'changed'};
-      return {threads:rows.slice(i,i+20).map(r => this.thread(r)),more:i+20 < rows.length};
+      return {agentEnabled:this.enabled,threads:rows.slice(i,i+20).map(r => this.thread(r)),more:i+20 < rows.length};
     }
     const source = rows.find(r => r.id === request.session);
+    if (typeof request.action === 'string' && request.action.startsWith('agent.')) return this.agent(request,source);
     if (request.action === 'read') return source ? page(source,request,this.thread(source)) : {error:'unavailable'};
     if (!['continue','send'].includes(request.action) || app.ui.transition.pending) return {error:'unavailable'};
     const text = typeof request.text === 'string' && request.text.trim();

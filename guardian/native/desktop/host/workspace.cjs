@@ -1,18 +1,19 @@
 'use strict';
 const {randomUUID}=require('node:crypto');
-const {realpath,lstat}=require('node:fs/promises');
-const {resolve,relative,sep,isAbsolute}=require('node:path');
+const {realpath,lstat,rm}=require('node:fs/promises');
+const {resolve,relative,sep,isAbsolute,dirname,basename}=require('node:path');
+const {tmpdir}=require('node:os');
 const {session,demand}=require('./storage.cjs');
 
 const allowed = new Set(['list','read','search','changes','outputs','locate','history','history.clear',
-  'worktree','restore.preview','restore.apply','restore.undo','reveal','edit']);
+  'worktree','restore.preview','restore.apply','restore.undo','reveal','edit','subagents','download']);
 const exclusive = new Set(['history.clear','worktree','restore.apply','restore.undo']);
 
-function projectRow(app,id) {
+function projectRow(app,id,readOnly = false) {
   app.canWork();
   const row=app.turns.row(id);
   demand(row.id===app.history.selectedSessionID && !row.textOnly && !row.repairTicketID,'changed');
-  demand(row.workspacePath && isAbsolute(row.workspacePath) && !(!row.canonicalBinding && row.fork),'unavailable');
+  if (!readOnly) demand(row.workspacePath && isAbsolute(row.workspacePath) && !(!row.canonicalBinding && row.fork),'unavailable');
   if (row.logicalSessionID) demand(row.syncAccountID === app.account?.account_id && !app.ui.agrippa.upgrade_required,'unavailable');
   return row;
 }
@@ -39,10 +40,26 @@ class Workspace {
     try {
       demand(allowed.has(method) && params && typeof params==='object' && !Array.isArray(params) &&
         !Object.hasOwn(params,'conversation_id'),'invalid');
-      const row=projectRow(app,id);
+      const row=projectRow(app,id,true);
       const root=row.workspacePath;
       const turns=app.turns;
-      const valid=()=>demand(app.turns===turns && projectRow(app,id)===row && row.workspacePath===root,'changed');
+      const stage=method==='download';
+      const artifact=typeof params.path==='string' && params.path.startsWith('artifact:');
+      demand(!artifact || stage || method==='read','invalid');
+      const readOnly=artifact || method==='subagents' || !root && ['list','search','read','download'].includes(method);
+      const valid=()=>demand(app.turns===turns && projectRow(app,id,readOnly)===row && row.workspacePath===root,'changed');
+      valid();
+      if (readOnly) {
+        if (method==='subagents' && !row.canonicalBinding) return {conversation_id:id,subagents:[],messages:[],truncated:false};
+        const runtime=await app.runtime();
+        valid();
+        const reply=await runtime.call('agrippa.workspace.'+(method==='subagents'?method:(artifact?'artifact.':'home.')+(stage?'stage':method)),
+          {...params,conversation_id:id});
+        if (stage) return await this.download(id,params,reply,valid);
+        valid();
+        demand(runtime===app.engine && reply?.conversation_id===id,'changed');
+        return reply;
+      }
       if (write) {
         demand(!this.writes.has(root) && !app.history.sessions.some(s=>s.workspacePath===root && turns.busy(s.id)),'busy');
         this.writes.add(root);
@@ -55,8 +72,9 @@ class Workspace {
         valid();
       }
       const external=method==='reveal' || method==='edit';
-      const reply=await runtime.call('agrippa.workspace.'+(external?'read':method),
+      const reply=await runtime.call('agrippa.workspace.'+(stage?'stage':external?'read':method),
         {...params,conversation_id:id});
+      if (stage) return await this.download(id,params,reply,valid);
       valid();
       demand(runtime===app.engine && reply?.conversation_id===id,'changed');
       if (external) {
@@ -83,5 +101,18 @@ class Workspace {
       if(locked) this.writes.delete(locked);
     }
   }
+  async download(id,params,reply,valid) {
+    demand(reply?.conversation_id===id && reply.path===params.path && typeof reply.staged_file==='string','changed');
+    const file=reply.staged_file, folder=dirname(file);
+    const root=await realpath(tmpdir());
+    demand(basename(folder).startsWith('agrippa-file-') && await realpath(dirname(folder))===root &&
+      await realpath(file)===resolve(root,basename(folder),basename(file)) && (await lstat(file)).isFile(),'path');
+    try {
+      valid();
+      await this.app.host.saveFile(file,basename(file));
+      return {conversation_id:id};
+    } finally { await rm(folder,{recursive:true,force:true}); }
+  }
+
 }
 module.exports={Workspace,projectRow};

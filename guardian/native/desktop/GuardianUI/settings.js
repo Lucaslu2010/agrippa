@@ -35,9 +35,33 @@ function credentialVaultNotice() {
     ${uiButton(pending ? tr("Authorizing…") : status === 'error' ? tr("Retry authorization") : tr("Authorize credential storage"), 'authorizeCredentialVault', [], 'primary', pending ? 'disabled' : '')}${credentialMigrationCopy()}
   </section>`;
 }
+function connectionRecovery() {
+  const operations = list(state.conversationIntents).filter(operationUnresolved);
+  if (!operations.length) return '';
+  const rows = operations.map(item => {
+    const session = state.sessions.find(row => row.id === item.conversationID) ||
+      state.sessions.find(row => row.id === item.parentID);
+    const uncertain = !['pending', 'running'].includes(item.status);
+    const label = uncertain ? localText('Confirmation needed', '待确认') : localText('In progress', '进行中');
+    const open = session ? button(localText('Open conversation', '打开对话'), 'session.select', {id:session.id}) : '';
+    const branch = item.kind === 'hatch' && ['unknown','not_found'].includes(item.status) && !item.revisionRequest?.restore;
+    const draft = branch && item.revisionRequest?.mode === 'edit' ? originalText(item.revisionRequest) : '';
+    const preview = draft ? `<details><summary>${localText('View edited text', '查看编辑内容')}</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(draft)}</pre></details>` : '';
+    const explain = branch ? `<p>${localText('Check for the branch. If it was never created, the pending request will be closed. No message will be sent.', '检查分支是否已创建。若未创建，将结束这次请求，不会发送消息。')}</p>` : '';
+    const check = button(tr('Check status'), 'conversation.reconcile', {operationID:item.id});
+    const cancel = item.kind === 'submit' ? button(tr('Cancel this turn'), 'conversation.cancel',
+      {sessionID:item.conversationID, operationID:item.id}) : '';
+    const restart = item.kind === 'submit' && uncertain ? uiButton(localText('Restart runtime…', '重启运行时…'),
+      'confirmRuntimeRestart', [item.id], 'secondary') : '';
+    return `<li><strong>${esc(session?.title || localText('Saved conversation', '已保存的对话'))}</strong> · ${label}${explain}${preview}<div class="row-actions">${open}${check}${cancel}${restart}</div></li>`;
+  }).join('');
+  return `<section class="notice warning connection-recovery" aria-label="${localText('Saved operations', '已保存的操作')}"><p>${localText(
+    'You can switch modes. Running tasks continue in this profile. Confirmation needed does not mean work is still running. Check their status; cancel a turn or restart a stalled runtime if necessary. Restarting the app alone does not clear an uncertain operation.',
+    '可以切换模式。运行中的任务会在原模式下继续。“待确认”不代表任务仍在运行。请检查状态，必要时取消本轮或重启卡住的运行时。仅重启应用不会清除状态不明的操作。')}</p><ul>${rows}</ul></section>`;
+}
 function connectionSettings() {
-  const status = connectionStatus(), busy = workBusyReason();
-  const pending = modeRequest || (connection.transition?.pending ? 'change' : null);
+  const status = connectionStatus(), busy = modeBusyReason();
+  const pending = modeRequest || (connection.transition?.pending && !connection.transition?.canReturnLocal ? 'change' : null);
   const choices = [
     ['localOnly', tr("Local only"), tr("Work on this device. Agrippa device networking and cross-device sync stay off.")],
     ['connected', tr("Connected"), tr("Use your account device network. Choose which workspaces to sync.")],
@@ -46,9 +70,10 @@ function connectionSettings() {
     <div class="mode-choices" role="group" aria-label="${tr("Connection mode")}">${choices}</div>
     <p id="mode-description" class="mode-description">${isConnectedMode() ? tr("Use your account device network. Choose which workspaces to sync.") : tr("Work on this device. Agrippa device networking and cross-device sync stay off.")}</p>
     ${pending ? `<div class="notice pending" role="status">${tr("Switch requested")}${pending === 'change' ? '' : `: ${pending === 'connected' ? tr("Connected") : tr("Local only")}`}${tr(". Waiting for native confirmation; the selected mode has not changed yet.")}</div>` : ''}
-    ${busy && !pending ? `<p class="notice warning">${tr("Mode change unavailable:")} ${esc(busy)}</p>` : ''}
+    ${busy && !pending ? `<p class="notice warning" role="status"><strong>${tr("Mode change unavailable:")}</strong><br>${esc(busy)}</p>` : ''}
+    ${!pending ? connectionRecovery() : ''}
     <p class="scope-note"><strong>${tr("Local only is not a network ban.")}</strong> ${tr("Separately configured remote model APIs remain available in either mode. Agrippa sign-in is independent of model-provider authentication.")}</p>
-    <p class="caption">${tr("History stays in its local or account profile. Switching does not delete history or move local conversations into an account. Switch back to the corresponding mode and account to see them again.")}</p>
+    <p class="caption">${localText('Switching keeps your chats, running tasks and pending requests in their original profile. Switch back to see replies or answer a request.', '切换模式后，对话和待处理的请求会保留在原模式下，运行中的任务会继续。切换回来即可查看回复或处理请求。')}</p>
     ${credentialVaultStatus() === 'ready' ? credentialMigrationCopy() : ''}
     <section class="settings-section connection-status"><div class="section-heading"><h2>${tr("Device network")}</h2><span class="badge ${status.tone}">${status.label}</span></div><p>${status.detail}</p>
     ${isConnectedMode() ? agrippaPanel() : `<div class="empty-row">${tr("Saved sign-in is not used in Local only. Devices, recovery and extension sync remain unavailable until you choose Connected.")}</div>`}</section>
@@ -61,8 +86,12 @@ function companionSettings() {
     centralUpgradeReason() ? tr("Sharing will resume when Central is updated.") :
     connection.companionActive ? tr("Your other devices can read conversations and send messages using this account.") :
     tr("Sharing is on. Chat will be available when this desktop is connected.");
+  const agent = connection.agentSharing === true;
+  const remote = enabled ? `<div class="companion-chat"><div><h3>${localText('Remote agent access','远程智能体权限')}</h3>
+    <p class="caption">${localText('Web and mobile clients signed in to your account can run tasks with this computer’s tools, answer questions and approve commands, including for existing tasks. Only enable this if you trust every signed-in device.', '登录同一账户的网页和移动设备可以使用本机工具运行任务、回答问题和批准命令，包括已开始的任务。请仅在信任所有登录设备时开启。')}</p></div>
+    ${button(agent ? localText('Disable remote agent','关闭远程智能体') : localText('Enable remote agent','开启远程智能体'),'companion.setAgent',{enabled:!agent},{reason:transportReason(false)})}</div>` : '';
   return `<div class="companion-chat"><div><h3>${tr("Encrypted chat on your other devices")}</h3><p class="caption">${status}</p></div>
-    ${button(enabled ? tr("Turn off chat sharing") : tr("Turn on chat sharing"), 'companion.setEnabled', { enabled: !enabled }, { reason: transportReason(false) })}</div>`;
+    ${button(enabled ? tr("Turn off chat sharing") : tr("Turn on chat sharing"), 'companion.setEnabled', { enabled: !enabled }, { reason: transportReason(false) })}</div>${remote}`;
 }
 // Confirmation holds IDs only. The password stays in the live input until
 // submit and is cleared before crossing the native action boundary.
@@ -412,16 +441,16 @@ function routeBusyReason() {
   return workBusyReason() || (list(state.conversationIntents).some(operationUnresolved) ? tr("Check unfinished turns before changing models.") : '');
 }
 function effortSetting(key, compact = false) {
-  if (!key || !state.preferences.singleModelMode) return '';
+  if (!key || (!compact && !state.preferences.singleModelMode)) return '';
   const slash = key.indexOf('/');
   const provider = state.providers.find(item => item.id === key.slice(0,slash));
   if (!provider) return '';
   const model = key.slice(slash+1), levels = effortLevels(provider,model);
   const label = tr("Reasoning effort");
   if (!levels.length) return compact ? '' : `<p class="caption">${tr("This model has no adjustable reasoning effort.")}</p>`;
-  const saved = state.preferences.modelEfforts?.[key];
+  const saved = compact && active()?.composerModel ? active().composerEffort : state.preferences.modelEfforts?.[key];
   const current = levels.includes(saved) ? saved : 'default';
-  const reason = routeBusyReason();
+  const reason = compact ? executionBlockReason() : routeBusyReason();
   const id = compact ? 'composer-effort' : 'model-effort';
   const options = ['default',...levels].map(level =>
     `<option value="${level}" ${current === level ? 'selected' : ''}>${tr(effortLabels[level])}</option>`).join('');
@@ -458,6 +487,11 @@ function catalogRows() {
   }).join('') || `<p class="empty-row">${query ? tr("No matching models") : tr("No models discovered yet.")}</p>`;
 }
 function refreshCatalog() {
+  const composer = document.querySelector('.composer-model-options');
+  if (composer) {
+    composer.innerHTML = composerModelOptions(active());
+    return;
+  }
   const target = document.querySelector('.catalog-results');
   if (!target) return;
   target.innerHTML = catalogRows();
@@ -543,7 +577,8 @@ function models() {
     <div role="status" aria-live="polite">${refreshResults}</div></div>${catalogPicker()}</section></div>
     ${state.providers.length ? uiButton(tr("Manage providers"), 'openView', ['settings', 'providers']) : ''}
     <section class="settings-section"><div class="section-heading"><h2>${tr("Smart Approval")}</h2>${button(state.preferences.autoMode ? tr("Turn off") : tr("Turn on"), 'preference.update', { autoMode: !state.preferences.autoMode })}</div><p>${state.preferences.autoMode ? reviewers.length ? tr("Automatic review is enabled. Unavailable reviewers fall through in this order; if review cannot complete, Agrippa asks you.") : tr("Automatic review is waiting for a reviewer route. Commands still require your decision.") : tr("Automatic review is off. Commands requiring approval show Approve and Reject controls.")}</p>
-    <h3>${tr("Approval reviewer hierarchy")}</h3><p class="caption">${tr("Separate from execution-model priority. A BLOCK stops the command; a missing or unavailable reviewer never means approval.")}</p>${routeRows(reviewers, true) || `<p class="empty-row">${tr("No reviewer route selected.")}</p>`}
+    ${!window.agrippaDesktop && state.preferences.autoMode && reviewers.length ? `<p>${tr("In a selected project, supported Python analysis can run in a read-only sandbox with networking disabled.")}</p>` : ''}
+    <h3>${tr("Approval reviewer hierarchy")}</h3><p class="caption">${tr("Reviewer order is independent of execution-model order. Commands the reviewer cannot clear may require your decision.")}</p>${routeRows(reviewers, true) || `<p class="empty-row">${tr("No reviewer route selected.")}</p>`}
     <label>${tr("Add a reviewer model")}<select id="reviewer-model" data-change="reviewer" ${routeBusyReason() || !available.length ? 'disabled' : ''}><option value="">${tr("Choose a discovered model…")}</option>${available.map(model => `<option value="${esc(model.key)}">${esc(model.label)}</option>`).join('')}</select></label></section>
     ${codexVersionPanel()}${diagnostics.map(modelComparisonPanel).join('')}`;
 }

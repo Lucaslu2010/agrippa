@@ -89,7 +89,7 @@ class Conversations:
 
     def open(self, params):
         cid = params['conversation_id']
-        from .project_rpc import bind_project
+        from .project_rpc import artifact_directory, bind_project
         with self.lock:
             row = self.store.conversation(cid)
             if requested := params.get('cwd'):
@@ -104,17 +104,15 @@ class Conversations:
             if row:
                 self.row(cid)
                 self.idle(cid)  # a detached transport must not spawn a second writer
-                state = export_session(Path(self.db.db_path), row['stored_id'])
-                # An unsubmitted ordinary draft has no frozen model identity yet.
-                if row['parent_id'] or any(s['messages'] for s in state['segments']):
-                    self.validate_route(state)
                 result = self.rpc('session.resume', {'session_id': row['stored_id'],
-                                  'source': 'guardian_hatch' if row['parent_id'] else 'guardian', 'eager_build': True})
+                                  'source': 'guardian_hatch' if row['parent_id'] else 'guardian',
+                                  'eager_build': True, 'desktop_use_config': True})
             else:
                 if params.get('require_existing'):
                     raise ValueError('saved canonical binding is missing; never reconstruct it from display text')
                 result = self.rpc('session.create', {k: v for k, v in {
-                    'source': 'guardian', 'cwd': params.get('cwd'), 'title': params.get('title', ''),
+                    'source': 'guardian', 'cwd': params.get('cwd') or str(artifact_directory(self, cid, create=True)),
+                    'title': params.get('title', ''),
                     'messages': params.get('messages', [])}.items() if v is not None})
                 session = self.server._sessions[result['session_id']]
                 if self.server._ensure_session_db_row(session) is False:
@@ -179,7 +177,26 @@ class Conversations:
             return parent
 
     def operation(self, params):
-        result = self.store.result(self.store.operation(params['operation_id']), params['operation_id'])
+        oid = params['operation_id']
+        branch = params.get('close_missing_branch')
+        if branch:
+            # Serialize with _fork. A late create must encounter the failed
+            # receipt before it can import history or publish a child.
+            def resolve(conn):
+                saved = self.store.operation_on(conn, oid)
+                if saved:
+                    return saved
+                parent, child = branch['parent_id'], branch['child_id']
+                lookup = 'SELECT 1 FROM agrippa_conversations WHERE conversation_id=?'
+                if not conn.execute(lookup, (parent,)).fetchone() or conn.execute(lookup, (child,)).fetchone():
+                    raise ValueError('cannot verify missing branch')
+                self.store.reserve(conn, oid, 'hatch', child, params, status='failed')
+                return self.store.operation_on(conn, oid)
+            with self.lock:
+                row = self.store.write(resolve)
+        else:
+            row = self.store.operation(oid)
+        result = self.store.result(row, oid)
         if result.get('can_steer'):
             _, session = self.live(result['conversation_id'])
             result['can_steer'] = can_steer_turn(session) and session.get('_agrippa_operation') == params['operation_id']
@@ -218,7 +235,10 @@ class Conversations:
                 self.store.write(lambda c: self.store.reserve(c, oid, 'hatch', cid, params))
                 return self.store.result(saved)
             parent = self.row(params['parent_conversation_id'])
-            self.idle(parent['conversation_id'])
+            # Import an immutable saved boundary into its own conversation.
+            # Only a file restore needs the parent and shared project idle.
+            if params.get('restore') is not None:
+                self.idle(parent['conversation_id'])
             origin = revision_origin(self, parent, params) if revision else None
             aid = origin['anchor_id'] if origin else params['anchor_id']
             anchor = self.store.anchor(aid)
@@ -227,7 +247,6 @@ class Conversations:
             if self.store.conversation(cid):
                 raise ValueError('child identity already exists')
             state = copy.deepcopy(anchor['state'])
-            self.validate_route(state)
             if state['pending_tool_calls'] or state['blockers']:
                 raise ValueError('anchor is not a portable complete boundary')
             state['controls'] = []  # never copy goals/loops/heartbeat/process waits
@@ -262,7 +281,43 @@ class Conversations:
                 raise
             return self.operation({'operation_id': oid})
 
+    def route(self, params):
+        from tui_gateway.transport import current_transport
+        from .conversation_routes import queue_selection
+        cid = params['conversation_id']
+        with self.lock:
+            _, session = self.live(cid)
+            if current_transport() is None or session is None or not session.get('_agrippa_operation'):
+                return {'conversation_id': cid, 'accepted': False}
+            queue_selection(self.server, session, params['route'])
+            return {'conversation_id': cid, 'accepted': True}
+
+    def _close_interrupted_turn(self, row, session):
+        """Keep a failed request historical when the provider merges adjacent users."""
+        previous = self.store.rows(
+            """SELECT status FROM agrippa_operations WHERE conversation_id=? AND kind='submit'
+               ORDER BY rowid DESC LIMIT 1""", (row['conversation_id'],))
+        if not previous or previous[0]['status'] != 'failed':
+            return
+        stored = row['stored_id']
+        with session['history_lock']:
+            tail = self.store.rows(
+                'SELECT role FROM messages WHERE session_id=? AND active=1 ORDER BY id DESC LIMIT 1',
+                (stored,))
+            if not tail or tail[0]['role'] not in ('user', 'tool'):
+                return
+            # Append rather than rewrite the cached prefix or discard tool results.
+            # The durable assistant boundary also survives a crash before admission.
+            notice = ('[Agrippa: Previous turn interrupted. Do not resume it unless explicitly '
+                      'requested. Changes may already have occurred; verify before retrying.]')
+            message_id = self.db.append_message(stored, 'assistant', notice)
+            session['history'].append({'role': 'assistant', 'content': notice, '_row_id': message_id})
+            session['history_version'] = session.get('history_version', 0) + 1
+
     def submit(self, params):
+        route = params.get('desktop_route')
+        # A credential is transient; never include it in a durable operation.
+        params = {k: v for k, v in params.items() if k != 'desktop_route'}
         params, guidance = turn_guidance(params)
         oid, cid = params['operation_id'], params['conversation_id']
         with self.lock:
@@ -281,6 +336,12 @@ class Conversations:
             text = params['text']
             if not text.strip():
                 raise ValueError('nonempty user message required')
+            if route is not None:
+                from .conversation_routes import queue_selection
+                queue_selection(self.server, session, route)
+            from .project_rpc import artifact_directory
+            inline = artifact_directory(self, cid, create=True)
+            self._close_interrupted_turn(row, session)
             boundary = before_turn(self, row, params)
             def admit(conn):
                 self.store.reserve(conn, oid, 'submit', cid, params, purpose=params.get('purpose', 'normal'))
@@ -294,6 +355,12 @@ class Conversations:
             from .nested_conversation import bind_request
             bind_request(self, session, oid)
             session['_agrippa_guidance'] = guidance
+            session['_agrippa_artifact_note'] = (
+                f'Agrippa stores generated inline examples in this private directory: {inline}. '
+                'For temporary diagrams, sample documents, and other files made for the reply, '
+                'write the file there with a unique name. Use ![description](artifact:filename.svg) '
+                'for an image and [label](artifact:filename.ext) for any other file. '
+                'Use the project location for edits or deliverables the user explicitly requests there.\n\n')
             session['_agrippa_steer'] = lambda messages: consume_steers(self, sid, session, oid, messages)
             try:
                 self.rpc('prompt.submit', {'session_id': sid, 'text': text})
@@ -303,14 +370,27 @@ class Conversations:
                 self.store.finish(oid, 'unknown', error='Admission outcome requires reconciliation; do not resend automatically.')
                 session.pop('_agrippa_operation', None)
                 session.pop('_agrippa_guidance', None)
+                session.pop('_agrippa_artifact_note', None)
                 session.pop('_agrippa_steer', None)
             return self.operation({'operation_id': oid})
 
     def cancel(self, params):
         with self.lock:
             row = self.store.operation(params['operation_id'])
-            if not row or row['kind'] != 'submit' or row['conversation_id'] != params['conversation_id']:
+            cid, oid = params['conversation_id'], params['operation_id']
+            if row and (row['kind'] != 'submit' or row['conversation_id'] != cid):
                 raise ValueError('operation does not belong to this conversation')
+            if not row or row['status'] == 'unknown':
+                self.row(cid)
+                _, live = self.live(cid, owned=False)
+                if live and (live.get('running') or live.get('_agrippa_operation')):
+                    raise ValueError('conversation still has live work')
+                if not row:
+                    # Fence a delayed submission against this cancelled ID.
+                    self.store.write(lambda c: self.store.reserve(c, oid, 'submit', cid, params, status='failed'))
+                else:
+                    self.store.finish(oid, 'failed', error='Stopped waiting for an unconfirmed operation.')
+                return self.operation(params)
             if row['status'] not in ('running', 'cancel_requested'):
                 return self.store.result(row)
             sid, session = self.live(params['conversation_id'])

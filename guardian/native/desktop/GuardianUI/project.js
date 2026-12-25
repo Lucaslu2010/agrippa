@@ -1,33 +1,114 @@
 'use strict';
 
-function projectPath(raw) {
-  const root = active()?.workspacePath?.replace(/\\/g,'/');
-  if (!root || !benchEligible(active()) || raw.length>1100) return null;
+function projectPath(raw, explicit=false) {
+  if (!benchEligible(active()) || raw.length>1100) return null;
+  const root = (active()?.workspacePath || connection.homeFolder)?.replace(/\\/g,'/').replace(/\/$/,'');
   let path = raw.trim().replace(/\\/g,'/');
+  let artifact = path.startsWith('artifact:');
+  if (artifact) path=path.slice('artifact:'.length);
   if (path.startsWith('file://')) {
     try {
       const url = new URL(path);
-      if (url.hostname) return null;
+      if (url.hostname || url.search) return null;
       path = decodeURIComponent(url.pathname).replace(/^\/([a-z]:\/)/i,'$1') + url.hash;
     } catch { return null; }
+  } else {
+    if (/^[a-z][a-z\d+.-]*:/i.test(path) && !/^[a-z]:\//i.test(path) && !/:\d+(?::\d+)?$/.test(path)) return null;
+    try { path = decodeURIComponent(path); } catch { /* Keep literal percent characters in local names. */ }
   }
-  if (path.startsWith(root+'/')) path=path.slice(root.length+1);
+  const hasPrefix = (value, prefix) => /^[a-z]:\//i.test(prefix)
+    ? value.toLowerCase().startsWith(prefix.toLowerCase()) : value.startsWith(prefix);
+  const home = connection.homeFolder?.replace(/\\/g,'/').replace(/\/$/,'');
+  const privateBase = home && home+'/.agrippa/inline-artifacts/';
+  if (privateBase && hasPrefix(path,privateBase)) {
+    const relative = path.slice(privateBase.length).match(/^[a-f0-9]{64}\/[a-f0-9]{64}\/(.+)$/);
+    if (!relative) return null;
+    artifact = true;
+    path = relative[1];
+  }
+  if (root && hasPrefix(path,root+'/')) path=path.slice(root.length+1);
+  if (path.startsWith('~/') && !active()?.workspacePath) path=path.slice(2);
   path=path.replace(/^\.\//,'');
   const match = path.match(/^(.*?)(?:(?:#L|:)(\d{1,7})(?::\d+)?)?$/);
   if (!match) return null;
   path=match[1];
   if (!path || /[:?#\u0000-\u001f<>"|]/.test(path) || path.split('/').some(p=>!p || p==='..' || p==='.')) return null;
-  if (!/(\.[a-z0-9]{1,12}|(?:^|\/)(?:Dockerfile|Makefile|README|LICENSE))$/i.test(path)) return null;
-  return {path,line:Number(match[2])||0};
+  if (!explicit && !/(\.[a-z0-9]{1,12}|(?:^|\/)(?:Dockerfile|Makefile|README|LICENSE))$/i.test(path)) return null;
+  return {path:artifact?'artifact:'+path:path,line:Number(match[2])||0};
 }
-function projectLink(raw,label = raw) {
-  const ref = projectPath(raw);
-  return ref ? uiButton(icon('file')+esc(label),'openProjectFile',[ref.path,ref.line],'file-link',tip(ref.path)) : '';
+function projectLink(raw,label = raw,explicit = false) {
+  const ref = projectPath(raw,explicit);
+  if (!ref) return '';
+  const download = /^(?:download\b|下载)/i.test(label);
+  return uiButton(icon('file')+esc(label),download?'downloadProjectFile':'openProjectFile',
+    download?[ref.path]:[ref.path,ref.line],'file-link',tip(ref.path));
 }
 function plainProjectLinks(raw,stash) {
-  if (!active()?.workspacePath) return raw;
-  return raw.replace(/(^|[^\p{L}\d_@./\\-])((?:[\p{L}\d_-]+\/)*[\p{L}\d_-][\p{L}\d_.-]{0,160}\.(?:html?|css|ts|tsx|js|jsx|py|rs|c|cpp|swift|go|java|md|txt|json|png|jpe?g|gif|pdf|csv|docx|xlsx|pptx)(?:(?::|#L)\d{1,7})?)(?![\w/])/giu,
+  if (!benchEligible(active())) return raw;
+  return raw.replace(/(^|[^\p{L}\d_@./\\-])((?:[\p{L}\d_-]+\/)*[\p{L}\d_-][\p{L}\d_.-]{0,160}\.(?:html?|css|ts|tsx|js|jsx|py|rs|c|cpp|swift|go|java|md|txt|json|svg|png|jpe?g|gif|webp|bmp|pdf|csv|docx?|xlsx?|pptx?|zip|mp3|mp4|wav)(?:(?::|#L)\d{1,7})?)(?![\w/])/giu,
     (match,prefix,name)=>prefix+stash(projectLink(name) || esc(name)));
+}
+function safeFileImage(value) {
+  return typeof value==='string' && /^data:image\/(?:png|jpeg|gif|bmp|webp|svg\+xml);base64,[A-Za-z0-9+/=]+$/.test(value);
+}
+function conversationImage(url,label) {
+  const ref = projectPath(url,true);
+  if (!ref) return '';
+  const name = label || projectName(ref.path);
+  return uiButton(`<img hidden data-chat-image="${esc(ref.path)}" alt="${esc(name)}"><span>${esc(name)}</span>`,
+    'openProjectFile',[ref.path,ref.line],'chat-file-image',tip(name));
+}
+const imageObserver = typeof IntersectionObserver === 'function'
+  ? new IntersectionObserver(entries=>entries.forEach(({target,isIntersecting})=>{
+    if (isIntersecting) {
+      imageObserver.unobserve(target);
+      const image = target.querySelector('[data-chat-image]');
+      if (image) hydrateConversationImage(image);
+    }
+  }),{rootMargin:'300px'}) : null;
+function mountConversationImages() {
+  imageObserver?.disconnect();
+  document.querySelectorAll('.thread [data-chat-image]').forEach(node=>{
+    if (!node.hasAttribute('src')) {
+      if (imageObserver) imageObserver.observe(node.closest('.chat-file-image'));
+      else hydrateConversationImage(node);
+    }
+  });
+}
+function hydrateConversationImage(node) {
+  const item=bench(), path=node.dataset.chatImage;
+  if (!item || !path) return;
+  const images = item.inlineImages ||= new Map();
+  if (!images.has(path)) {
+    if (images.size >= 32) images.delete(images.keys().next().value);
+    images.set(path,workspaceCall(item,'read',{path}).then(file=>
+      file.path===path && file.kind==='image' && safeFileImage(file.data_url) ? file.data_url : null
+    ).catch(()=>null));
+  }
+  images.get(path).then(src=>{
+    if (!src) { images.delete(path); return; }
+    if (isHere(item) && node.isConnected) { node.src=src; node.hidden=false; }
+  });
+}
+async function downloadProjectFile(path,version) {
+  const item=bench();
+  if (!item || !path || item.downloading) return;
+  item.downloading=true;
+  try { await workspaceCall(item,'download',{path,...(version?{version}:{})}); }
+  catch(error) {
+    if (isHere(item)) showActionError({action:localText('Save file','保存文件'),message:projectError(error.message)});
+  } finally { item.downloading=false; }
+}
+async function previewDocument(item,file) {
+  if (!window.webkit?.messageHandlers?.workspace || file.kind!=='binary' || !file.version ||
+      !/\.(?:pdf|docx?|xlsx?|pptx?|pages|numbers|key|odt|ods|odp|rtf|heic|tiff?)$/i.test(file.path)) return;
+  try {
+    const reply=await workspaceCall(item,'thumbnail',{path:file.path,...(file.version?{version:file.version}:{})});
+    if (item.file===file && safeFileImage(reply.data_url)) {
+      file.thumbnail=reply.data_url;
+      render();
+    }
+  } catch { /* The save control remains available for this file. */ }
 }
 function benchControl(symbol,label,handler,args=[],disabled=false) {
   return uiButton(icon(symbol),handler,args,'secondary bench-icon',tip(label)+(disabled?' disabled':''));
@@ -36,7 +117,7 @@ function panelHint(text) { return `<p class="bench-hint">${esc(text)}</p>`; }
 function panelLimit() { return panelHint(localText('Showing part of the results. Narrow your search.','结果较多，请缩小搜索范围。')); }
 
 function directoryLoad(item) {
-  if (!item.root || item.tab!=='files') return;
+  if (item.tab!=='files') return;
   const query=item.query.trim();
   const params=query?{query}:{path:item.folder};
   return loadPanel(item,query?'search':'list',params,result=>{item.directory=result;});
@@ -82,7 +163,7 @@ function directoryMarkup(item) {
   const back = folder || item.query ? benchControl('back',localText('Parent folder','上级目录'),'showDirectory',
     [item.query?folder:folder.split('/').slice(0,-1).join('/')]) : icon('folder');
   const actions = benchControl('refresh',localText('Refresh','刷新'),'switchBench',['files',true]);
-  const folderLine = `<div class="pane-toolbar">${back}<strong title="${esc(item.root)}">${esc(folder || projectName(item.root))}</strong>
+  const folderLine = `<div class="pane-toolbar">${back}<strong title="${esc(item.root)}">${esc(folder || (item.root ? projectName(item.root) : localText('Home folder','个人文件夹')))}</strong>
     ${chooseProjectButton(item,localText('Open folder','另开项目'))}${actions}</div>`;
   const search = `<label class="project-search">${icon('search')}<input type="search" id="project-search"
     data-draft="project-search:${esc(item.id)}" aria-label="${localText('Find a file','搜索文件')}" placeholder="${localText('Find a file','搜索文件')}" maxlength="256" value="${esc(item.query)}">
@@ -98,7 +179,7 @@ function directoryMarkup(item) {
   const hint = files && !entries && !item.loading ? panelHint(item.query ? localText('No matching files.','没有匹配的文件。') :
     localText('No files to show. Private and ignored files stay hidden.','没有可显示的文件。私密文件和已忽略的文件会隐藏。')) : '';
   return `${folderLine}${search}${recent}<div class="file-entries pane-scroll" data-scroll-key="files:${esc(item.id)}:${esc(folder)}:${esc(item.query)}">${entries}${hint}${files?.truncated?panelLimit():''}</div>
-    <footer class="pane-footer">${uiButton(icon('branch')+localText('New worktree','新建独立工作区'),'prepareWorktree',[],'secondary')}<span>${localText('Read only','只读浏览')}</span></footer>`;
+    <footer class="pane-footer">${item.root ? uiButton(icon('branch')+localText('New worktree','新建独立工作区'),'prepareWorktree',[],'secondary') : ''}<span>${localText('Read only','只读浏览')}</span></footer>`;
 }
 function fileLines(file) {
   const lines = String(file.text || '').split('\n');
@@ -108,7 +189,7 @@ function fileLines(file) {
 function lineRange(a,b=a) { return {anchor:a,start:Math.min(a,b),end:Math.max(a,b)}; }
 function openProjectFile(path,line=0,start=0,version=null) {
   const item=bench();
-  if (!item?.root) return;
+  if (!item) return;
   if (task()) send('task.closePane');
   clearTimeout(item.searchTimer);
   item.tab=item.pref.tab='files';
@@ -122,6 +203,7 @@ function openProjectFile(path,line=0,start=0,version=null) {
   return loadPanel(item,'read',params,file=>{
     if (file.path!==path) throw new Error('changed');
     item.file=file;
+    void previewDocument(item,file);
     const count = fileLines(file).length;
     if (line && line>=file.start_line && line<file.start_line + count) {
       item.selection=lineRange(line);
@@ -170,7 +252,8 @@ function fileActions(item) {
   const pageLabel = file.kind==='text' ? `<span>${page}–${page+Math.max(0,fileLines(file).length-1)}</span>` : '';
   const quote = uiButton(icon('quote')+localText('Quote','引用')+rangeLabel(item.selection),'quoteFile',[],'primary',item.loading?'disabled':'');
   return `<footer class="pane-footer">${before}${pageLabel}${next}
-    ${uiButton(localText('Add path','加入路径'),'addFilePath',[],'secondary')}${item.selection ? quote : ''}</footer>`;
+    ${item.root && file.version && !file.path.startsWith('artifact:') ? uiButton(localText('Add path','加入路径'),'addFilePath',[],'secondary') + (item.selection ? quote : '') : ''}
+    ${uiButton(localText('Save as…','另存为…'),'downloadProjectFile',[file.path,file.version],'secondary')}</footer>`;
 }
 function showExternalFile(method) {
   const item=bench(), file=item?.file;
@@ -178,11 +261,13 @@ function showExternalFile(method) {
 }
 function fileMarkup(item) {
   const file=item.file;
+  const artifact = file.path.startsWith('artifact:');
+  const displayPath = artifact ? file.path.slice('artifact:'.length) : file.path;
   const top = `<div class="pane-toolbar">${benchControl('back',localText('Back to files','返回文件'),'showDirectory',[item.folder])}
-    <strong title="${esc(file.path)}">${esc(file.path)}</strong>
+    <strong title="${esc(displayPath)}">${esc(displayPath)}</strong>
     ${benchControl('refresh',localText('Reload file','重新读取文件'),'openProjectFile',[file.path,0,file.start_line||1])}
-    ${benchControl('folder',localText('Show in folder','在文件夹中显示'),'showExternalFile',['reveal'])}
-    ${file.kind==='text'?benchControl('edit',localText('Open in editor','在编辑器中打开'),'showExternalFile',['edit']):''}</div>`;
+    ${item.root && !artifact ? benchControl('folder',localText('Show in folder','在文件夹中显示'),'showExternalFile',['reveal']) : ''}
+    ${item.root && !artifact && file.kind==='text'?benchControl('edit',localText('Open in editor','在编辑器中打开'),'showExternalFile',['edit']):''}</div>`;
   let body='';
   if (file.kind==='text') {
     body=fileLines(file).map((value,i)=>{
@@ -191,17 +276,20 @@ function fileMarkup(item) {
       return uiButton(`<span class="line-number">${n}</span><code>${esc(value) || ' '}</code>`,'selectFileLine',[n],'file-line',
         `data-line="${n}" aria-pressed="${!!on}"`);
     }).join('') || panelHint(localText('Empty file','空文件'));
-  } else if (file.kind==='image' && /^data:image\/(?:png|jpeg|gif|bmp|webp);base64,/.test(file.data_url)) {
-    body=`<img class="project-image" src="${esc(file.data_url)}" alt="${esc(file.path)}">`;
-  } else body=panelHint(localText('No inline preview. Use Show in folder to open this file.','暂不支持预览，请在文件夹中打开。'));
+  } else if (file.kind==='document') {
+    body=`<pre class="project-document">${esc(file.text)}</pre>${file.truncated?panelLimit():''}`;
+  } else if (safeFileImage(file.thumbnail || file.data_url)) {
+    body=`<img class="project-image" src="${esc(file.thumbnail || file.data_url)}" alt="${esc(file.path)}">`;
+  } else body=panelHint(localText('Save this file to open it in another app.','保存文件后可在其他应用中打开。'));
   const hint = item.message || (file.kind==='text' ? localText('Select a line · Shift-click to select a range','点选行号 · 按住 Shift 连选') : fileSize(file.size));
   return `${top}${panelHint(hint)}<div class="file-view pane-scroll" data-scroll-key="code:${esc(item.id)}:${esc(file.path)}:${file.start_line||1}">${body}</div>${fileActions(item)}`;
 }
 benchTabs.set('files',{
+  independent:true,
   name:()=>localText('Files','文件'),icon:'folder',
-  ready:item=>!item.root || !!item.file || !!item.directory,
+  ready:item=>!!item.file || !!item.directory,
   activate(item,force) {
-    if (!item.root || item.loading) return;
+    if (item.loading) return;
     if (item.file) {
       if (force) openProjectFile(item.file.path,0,item.file.start_line);
     } else if (force || !item.directory) directoryLoad(item);
@@ -424,5 +512,5 @@ benchTabs.set('outputs',{
   name:()=>localText('Results','成果'),icon:'outputs',markup:outputMarkup,
   ready:item=>!item.root || !!item.outputs,activate:loadOutputs,afterTurn:loadOutputs,
 });
-const projectHandlers = {addFilePath:()=>quoteFile(true),showDirectory,openProjectFile,selectFileLine,quoteFile,showExternalFile,
+const projectHandlers = {downloadProjectFile,addFilePath:()=>quoteFile(true),showDirectory,openProjectFile,selectFileLine,quoteFile,showExternalFile,
   changeScope,openChange,selectChangeLine,addChangeNote,turnChanges,findProjectFile,outputSource,locateOutput};

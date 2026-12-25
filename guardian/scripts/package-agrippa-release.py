@@ -12,16 +12,18 @@ from pathlib import Path, PurePosixPath
 import plistlib
 import shutil
 import struct
+import subprocess
 import tarfile
 import tempfile
 import zipfile
 
-from agrippa_notices import notices
-from desktop_bundle import HOST, TRIPLES, VERSION, prepare
+from desktop_bundle import HOST, VERSION, CLI_VERSION, prepare
+from agrippa_go import TARGETS as GO_TARGETS, build_client, notices as go_notices
 
 ROOT = Path(__file__).resolve().parent.parent
-CLI_NAMES = {'windows': f'Agrippa-{VERSION}-windows-x64-cli.zip',
-             'linux': f'Agrippa-{VERSION}-linux-x64-cli.tar.gz'}
+CLI_NAMES = {'macos': f'Agrippa-{CLI_VERSION}-macos-arm64-cli.zip',
+             'windows': f'Agrippa-{CLI_VERSION}-windows-x64-cli.zip',
+             'linux': f'Agrippa-{CLI_VERSION}-linux-x64-cli.tar.gz'}
 NAMES = {'macos': f'Agrippa-{VERSION}-macos-arm64.zip',
          'windows': f'Agrippa-{VERSION}-windows-x64.zip',
          'linux': f'Agrippa-{VERSION}-linux-x64.tar.gz'}
@@ -34,9 +36,24 @@ def digest(file):
 
 def instructions(platform):
     launch = r'.\Agrippa.exe' if platform == 'windows' else './agrippa'
-    return f"""Agrippa {VERSION}  ·  {platform.title()} x64
+    system = 'macOS Apple silicon' if platform == 'macos' else f'{platform.title()} x64'
+    return f"""Agrippa {CLI_VERSION}  ·  {system}
 
-终端对话
+本机智能体
+安装 Node.js 22 或更高版本和带 pip 的 Python 3.13。在项目目录运行 {launch}。
+用 /setup 准备运行环境，用 /add-provider 添加服务商，用 /model 选择模型。
+用 /login 登录后会自动恢复会话，用 /logout 退出账号。
+输入 / 查看命令。智能体可以修改文件和执行命令，请先检查项目路径。
+
+Local terminal agent
+Install Node.js 22 or later and Python 3.13 with pip. Run {launch} in your project.
+Open /setup to prepare the runtime, then /add-provider or /model.
+Use /login for automatic sign-in, /logout to remove the saved session, and /settings for preferences.
+Check the project path before sending. The agent can edit files and run commands.
+Type / to browse commands, Ctrl+J for a new line, and /quit to exit.
+The CLI keeps its own profile in ~/.agrippa-terminal. Use /workspace to change folders.
+
+远程文字对话
 
 1. 在 https://agrippa.wh1spered.com/#register 注册。已有账户可直接登录。
 2. 在电脑上打开 Agrippa，选好模型并在「设置 → 连接」中登录。同账号默认可以访问对话，可在此关闭。
@@ -45,11 +62,11 @@ def instructions(platform):
 5. 选择一条对话。直接回车刷新，输入 /older 看更早的消息，/list 回到列表，/quit 退出。
 
 向桌面工作会话发消息时，会新建一条纯文字对话，带入最近最多 20 轮完整问答。
-模型服务会收到这些文字。客户端无法执行命令、修改文件或批准操作。
+模型服务会收到这些文字。远程文字对话不能操作本机文件或批准命令。
 只能使用本机信任的终端。聊天文字会显示在终端的滚动记录中。
 也可直接使用 https://agrippa.wh1spered.com/#chat
 
-Terminal chat
+Remote text companion
 
 1. Create an account at https://agrippa.wh1spered.com/#register or use an existing account.
 2. Choose a model on your computer. Sign in under Settings → Connection. You can turn off same-account chat access there.
@@ -75,21 +92,35 @@ def check_executable(data, platform):
     if not valid:
         raise ValueError(f'Unexpected {platform} architecture')
     if os.fsencode(Path.home()) + b'/' in data:
-        raise ValueError('Build paths detected. Build with --remap-path-prefix.')
+        raise ValueError('Build paths detected. Use path trimming when compiling release binaries.')
 
 
-def kit(out, platform, source, triple=None):
+def build_cli(workspace, platform, offline):
+    goos, goarch = GO_TARGETS[platform]
+    binary = workspace / ('chat-' + platform + ('.exe' if platform == 'windows' else ''))
+    build_client('agrippa-chat', binary, CLI_VERSION, goos, goarch, offline)
+    if platform == 'macos':
+        identity = os.environ.get('AGRIPPA_SIGNING_IDENTITY') or os.environ.get('GUARDIAN_SIGNING_IDENTITY')
+        required = os.environ.get('AGRIPPA_REQUIRE_SIGNED', os.environ.get('GUARDIAN_REQUIRE_SIGNED'))
+        if required == '1' and (not identity or identity == '-'):
+            raise ValueError('Signed release requires AGRIPPA_SIGNING_IDENTITY')
+        if identity:
+            subprocess.run(['codesign', '--force', '--timestamp=none', '--sign', identity, str(binary)], check=True)
+            subprocess.run(['codesign', '--verify', '--strict', str(binary)], check=True)
+    return binary.read_bytes(), go_notices(binary, 'Agrippa terminal client').encode('utf-8')
+
+
+def kit(out, platform, data, license_text):
     executable = 'Agrippa.exe' if platform == 'windows' else 'agrippa'
-    data = source.read_bytes()
     check_executable(data, platform)
     files = {executable: data, 'README.txt': instructions(platform).encode('utf-8-sig'),
-             'ThirdPartyNotices.txt': notices(triple or TRIPLES[platform]).encode('utf-8')}
+             'ThirdPartyNotices.txt': license_text}
     files['Agrippa.url' if platform == 'windows' else 'Agrippa.html'] = (
         b'[InternetShortcut]\r\nURL=https://agrippa.wh1spered.com/#chat\r\n' if platform == 'windows' else
         b'<!doctype html><meta charset="utf-8"><title>Agrippa</title>'
         b'<a href="https://agrippa.wh1spered.com/#chat">Agrippa &middot; Web chat</a>')
     path = out / CLI_NAMES[platform]
-    if platform == 'windows':
+    if platform != 'linux':
         with zipfile.ZipFile(path, 'x', compression=zipfile.ZIP_DEFLATED) as archive:
             for name, body in files.items():
                 info = zipfile.ZipInfo('Agrippa-CLI/' + name)
@@ -107,7 +138,7 @@ def kit(out, platform, source, triple=None):
     return path
 
 
-def check_archive(path, platform):
+def check_archive(path, platform, kind):
     if platform == 'linux':
         with tarfile.open(path, 'r:gz') as archive:
             names = {m.name for m in archive}
@@ -118,20 +149,23 @@ def check_archive(path, platform):
                 raise ValueError('Invalid Linux archive')
             cli = archive.extractfile('Agrippa-CLI/agrippa').read()
             check_executable(cli, platform)
-            return hashlib.sha256(cli).digest()
+            return
     with zipfile.ZipFile(path) as archive:
         if archive.testzip() is not None:
             raise ValueError('Invalid ZIP checksum')
         names = set(archive.namelist())
         if len(names) != len(archive.infolist()):
             raise ValueError('Duplicate archive member')
-        if platform == 'windows':
-            expected = {'Agrippa-CLI/' + n for n in ('Agrippa.exe', 'README.txt', 'ThirdPartyNotices.txt', 'Agrippa.url')}
+        if kind == 'cli':
+            program, link = ('Agrippa.exe', 'Agrippa.url') if platform == 'windows' else ('agrippa', 'Agrippa.html')
+            expected = {'Agrippa-CLI/' + n for n in (program, 'README.txt', 'ThirdPartyNotices.txt', link)}
             if names != expected:
-                raise ValueError('Unexpected Windows archive member')
-            cli = archive.read('Agrippa-CLI/Agrippa.exe')
+                raise ValueError(f'Unexpected {platform} CLI archive member')
+            if platform == 'macos' and not archive.getinfo('Agrippa-CLI/agrippa').external_attr >> 16 & 0o111:
+                raise ValueError('macOS CLI is not executable')
+            cli = archive.read('Agrippa-CLI/' + program)
             check_executable(cli, platform)
-            return hashlib.sha256(cli).digest()
+            return
         root = 'Agrippa.app/Contents/'
         forbidden = {'.env', '.env.local', 'auth.json', 'direct_url.json', '.git', '.npmrc', '.DS_Store', '__pycache__'}
         for name in names:
@@ -142,8 +176,9 @@ def check_archive(path, platform):
         if (info.get('CFBundleShortVersionString') != VERSION or info.get('CFBundleExecutable') != 'Agrippa'
                 or info.get('CFBundleName') != 'Agrippa'):
             raise ValueError('macOS application name or version differs from this client release')
-        for name in ('MacOS/Agrippa', 'MacOS/agrippa-device'):
-            check_executable(archive.read(root + name), 'macos')
+        helper = archive.read(root + 'MacOS/agrippa-device')
+        check_executable(archive.read(root + 'MacOS/Agrippa'), 'macos')
+        check_executable(helper, 'macos')
         for name in ('Resources/AgrippaRuntime/source/LICENSE', 'Resources/ThirdPartyNotices.txt',
                      'Resources/AgrippaRuntime/agrippa-harness', 'Resources/GuardianUI/app.js', 'Info.plist'):
             if root + name not in names:
@@ -191,14 +226,6 @@ def check_desktop(path, platform):
     forbidden = {'.env','.env.local','.npmrc','.DS_Store','.git','credentials.bin','direct_url.json',
                  'auth.json','__pycache__','desktop.json','default_app.asar'}
     seen = set()
-    cli_hash = None
-
-    def inspect_binary(rel, data):
-        nonlocal cli_hash
-        check_executable(data, platform)
-        if rel == cli:
-            cli_hash = hashlib.sha256(data).digest()
-
     def member(name):
         p = PurePosixPath(name)
         if (not name.startswith('Agrippa/') or '..' in p.parts or '\\' in name or forbidden.intersection(p.parts) or
@@ -214,7 +241,7 @@ def check_desktop(path, platform):
                 if (item.external_attr >> 16) & 0o170000 == 0o120000:
                     raise ValueError('Unexpected ZIP symlink')
                 if rel in binaries:
-                    inspect_binary(rel, archive.read(item))
+                    check_executable(archive.read(item), platform)
             if archive.testzip() is not None:
                 raise ValueError('Corrupt Windows archive')
             manifest = json.loads(archive.read('Agrippa/'+ui+'package.json'))
@@ -232,13 +259,12 @@ def check_desktop(path, platform):
                 if rel in binaries:
                     if not item.isfile() or not item.mode & 0o111:
                         raise ValueError('Missing executable bit')
-                    inspect_binary(rel, archive.extractfile(item).read())
+                    check_executable(archive.extractfile(item).read(), platform)
                 if rel == ui+'package.json':
                     manifest = json.load(archive.extractfile(item))
     missing = {'Agrippa/'+n for n in required} - seen
     if missing or manifest.get('version') != VERSION or manifest.get('main') != 'host/main.cjs':
         raise ValueError(f'Incomplete Agrippa package, missing {sorted(missing)} or incorrect version')
-    return cli_hash
 
 
 def assemble(args):
@@ -251,7 +277,6 @@ def assemble(args):
         target = temp / 'public'
         target.mkdir(mode=0o755)
         packages = []
-        bundled_helpers = {}
         for kind, names in (('desktop', NAMES),('cli',CLI_NAMES)):
             if args.kind and kind != args.kind:
                 continue
@@ -259,34 +284,32 @@ def assemble(args):
                 if args.platform and platform != args.platform:
                     continue
                 path = target / name
-                if args.archives or platform == 'macos':
+                if args.archives or (platform == 'macos' and kind == 'desktop'):
                     src = args.archives / name if args.archives else args.mac
                     if not src:
                         raise ValueError('Supply --mac with the verified .app archive')
                     shutil.copyfile(src,path)
                 elif kind == 'cli':
-                    filename = 'agrippa-device.exe' if platform == 'windows' else 'agrippa-device'
-                    src = args.binary or ROOT / 'target' / TRIPLES[platform] / 'release' / filename
-                    kit(target,platform,src,args.triple)
+                    kit(target, platform, *build_cli(temp, platform, args.offline))
                 else:
                     folder = ((args.bundles or temp) / platform / 'Agrippa').resolve()
                     if not args.bundles:
                         prepare(folder,platform,args.binary,args.triple,args.cache,args.offline)
                     desktop_archive(path,folder,platform)
                 if kind == 'desktop' and platform != 'macos':
-                    bundled_helpers[platform] = check_desktop(path, platform)
+                    check_desktop(path, platform)
                 else:
-                    helper = check_archive(path, platform)
-                    if platform in bundled_helpers and helper != bundled_helpers[platform]:
-                        raise ValueError(f'{platform} desktop and standalone CLI contain different executables')
+                    check_archive(path, platform, kind)
                 sha = digest(path)
-                packages.append(dict(platform=platform,kind=kind,file=name,sha256=sha,bytes=path.stat().st_size))
+                packages.append(dict(platform=platform,kind=kind,version=CLI_VERSION if kind == "cli" else VERSION,file=name,sha256=sha,bytes=path.stat().st_size))
                 (target / (name + '.sha256')).write_text(f'{sha}  {name}\n',encoding='ascii',newline='\n')
                 print(platform,kind,name,path.stat().st_size,sha,flush=True)
         if not args.platform and not args.kind:
             document = dict(version=VERSION,channel='preview',packages=packages)
             (target / 'releases.json').write_text(json.dumps(document,indent=2)+'\n',newline='\n')
             (target / 'SHA256SUMS').write_text(''.join(f"{p['sha256']}  {p['file']}\n" for p in packages),newline='\n')
+            for installer in ('install.sh', 'install.ps1'):
+                shutil.copyfile(ROOT / 'deploy/agrippa' / installer, target / installer)
         if out.exists():
             out.rmdir()
         target.rename(out)
@@ -300,13 +323,13 @@ if __name__ == '__main__':
     parser.add_argument('--bundles', type=Path, help='Use staged platform/Agrippa trees')
     parser.add_argument('--platform', choices=list(NAMES), help='Package a single platform')
     parser.add_argument('--kind', choices=['desktop','cli'], help='Build only this client type')
-    parser.add_argument('--binary', type=Path, help='Single-platform client built on a native host')
+    parser.add_argument('--binary', type=Path, help='Single-platform desktop helper built on a native host')
     parser.add_argument('--triple', help='Native Cargo target for the notices')
     parser.add_argument('--cache',type=Path,default=ROOT/'build/downloads-cache')
     parser.add_argument('--offline',action='store_true')
     args = parser.parse_args()
     if not args.platform and (args.triple or args.binary):
         parser.error('--binary and --triple require --platform')
-    if args.platform == 'macos' and args.kind == 'cli':
-        parser.error('Use the CLI included with Agrippa.app')
+    if args.kind == 'cli' and (args.triple or args.binary):
+        parser.error('--binary and --triple apply to desktop packaging')
     assemble(args)

@@ -108,18 +108,33 @@ app.whenReady().then(async ()=>{
     model.pause();
     await click('.send');
     await check("document.querySelector('.send')?.textContent.includes('下轮再做')",'queue mode');
+    await until(()=>model.calls.length === 1,'first model request',330000);
+    await click('.thread [data-call="editPast"]');
+    await check("document.querySelector('#revision-prompt')?.value === '保留这条草稿'",'edit dialog during turn');
+    await click('.confirm-card [data-call="closeDialog"]');
+    await click('.thread [data-call="rewindPast"]');
+    await check("document.querySelector('.confirm-card .recovery-panel') && !document.querySelector('.confirm-card [data-call=commitRevision]').disabled",
+      'chat rewind available during turn');
+    await click('.confirm-card [data-call="closeDialog"]');
+    console.log('PASS edit and chat rewind controls during a running turn');
+    await click('.model-toggle');
+    await click('.composer-model-options [data-args*="fixture-large"]');
+    await check("document.querySelector('.model-toggle').textContent.includes('fixture-large')",'model switched during turn');
+    await evaluate('(()=>{const n=document.querySelector("#composer-effort"); n.value="low"; n.dispatchEvent(new Event("change",{bubbles:true}));})()');
+    await check("document.querySelector('#composer-effort')?.dataset.current === 'low'",'saved effort during turn');
     await type('#prompt','下一条问题');
     await click('.send');
     await until(()=>desktop.history.sessions[0].followUps.items.length,'queued item');
     assert.equal(desktop.history.sessions[0].title,'保留这条草稿');
     assert(await evaluate("document.querySelector('.tab.active').textContent.includes('保留这条草稿')"));
-    assert(await evaluate("document.querySelector('#composer-effort').disabled"));
+    assert(await evaluate("!document.querySelector('#composer-effort').disabled"));
     await capture('queue');
     model.release();
     await check("document.querySelectorAll('.message.assistant .copy-reply').length === 2",'two model replies',330000);
     await capture('conversation');
     assert.equal(model.calls.length,2);
-    assert.deepEqual(model.calls.map(call=>call.reasoning_effort),['high','high']);
+    assert.deepEqual(model.calls.map(call=>[call.model,call.reasoning_effort]),
+      [['fixture-small','high'],['fixture-large','low']]);
     const stamps = await evaluate("Array.from(document.querySelectorAll('.message time'), n=>[n.dateTime,n.textContent,n.title])");
     assert.equal(stamps.length,4);
     assert(stamps.every(([instant,clock,full])=>Date.parse(instant)>0 && clock && full));

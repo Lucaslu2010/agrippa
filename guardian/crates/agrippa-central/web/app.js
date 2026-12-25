@@ -116,6 +116,7 @@ function homePage() {
         <p class="intro">${t('在 Windows、Linux 或 macOS 上选择模型、处理文件、确认操作。离开电脑后，用手机、平板或浏览器继续讨论。','Choose models, work with files and approve actions on Windows, Linux or macOS. Read and continue the conversation from your phone, tablet or browser.')}</p>
         <div class="row"><a class="button" href="#download">${t('下载 Agrippa','Download Agrippa')} <span aria-hidden="true">↓</span></a>
         <a class="text-link" href="#chat">${t('打开网页对话','Open web chat')} <span aria-hidden="true">↗</span></a></div>
+        ${cliInstaller()}
       </div>
       <figure class="sample" aria-label="${t('对话示例','Example conversation')}">
         <div class="sample-frame">
@@ -133,12 +134,13 @@ function homePage() {
     <section class="explain"><h2>${t('一段对话，<br>两种用法。','One conversation.<br>Two ways to work.')}</h2>
       <div class="explain-rows">
         <article><h3>${t('电脑负责执行','Work on the desktop')}</h3><p>${t('用单个模型，或按顺序设置备用模型。选定工作区后，你可以检查工具操作、从某条回复分支，或为项目启用加密快照。','Pick one model or set a fallback order. Choose a workspace, review tool actions, branch from a reply or enable encrypted project snapshots.')}</p></article>
-        <article><h3>${t('手机和网页只做对话','Talk on mobile and web')}</h3><p>${t('登录同一账户，即可打开在线电脑上的对话。继续讨论工作会话时，Agrippa 会另开一个纯文本对话。','Sign in with the same account to open chats on your online computer. Continuing a work thread starts a separate text chat.')}</p></article>
+        <article><h3>${t('在手机和网页上继续任务','Continue tasks on mobile and web')}</h3><p>${t('登录同一账户，即可打开在线电脑上的对话。在电脑上开启远程智能体后，可以继续任务、回答问题和审批命令。','Sign in with the same account to open chats on your online computer. Enable remote agent access on the computer to continue tasks, answer questions and review commands.')}</p></article>
         <article><h3>${t('管理对话共享','Manage chat sharing')}</h3><p>${t('在联网模式下，你的账户默认可以加密访问电脑上未归档的对话。你可以在电脑的连接设置中关闭共享。模型请求会发送至你选择的服务。','In Connected mode, your account has encrypted access to unarchived chats by default. You can turn sharing off in your computer’s Connection settings. Model requests go to your chosen provider.')}</p></article>
       </div>
     </section>
     <footer><strong>Agrippa</strong><a href="#download">${label().download}</a><a href="#account">${t('管理账户','Manage account')}</a></footer>
   </div>`;
+  wireCliInstaller();
 }
 const platformNames = {macos: 'macOS', windows: 'Windows', linux: 'Linux'};
 function browserPlatform() {
@@ -147,6 +149,43 @@ function browserPlatform() {
   if (/Windows/i.test(ua)) return 'windows';
   if (/Linux/i.test(ua)) return 'linux';
   return /Macintosh/i.test(ua) ? 'macos' : '';
+}
+const cliCommands = {
+  unix: 'curl -fsSL https://agrippa.wh1spered.com/install.sh | bash',
+  windows: "irm https://agrippa.wh1spered.com/install.ps1 | iex"
+};
+function cliInstaller() {
+  return `<section class="cli-install" aria-labelledby="install-title">
+    <h2 id="install-title">${t('安装 Agrippa CLI','Install Agrippa CLI')}</h2>
+    <div class="cli-platforms" role="group" aria-label="${t('操作系统','Operating system')}">
+      <button type="button" data-cli-platform="unix">${t('macOS（Apple 芯片） / Linux x64','macOS (Apple silicon) / Linux x64')}</button>
+      <button type="button" data-cli-platform="windows">Windows x64 · PowerShell</button>
+    </div>
+    <div class="cli-command">
+      <code id="install-command"></code>
+      <button type="button" class="button small secondary" id="copy-install">${t('复制','Copy')}</button>
+    </div>
+    <p>${t('需 Node.js 22 以上及带 pip 的 Python 3.13。安装后，在项目文件夹打开新终端并运行','Install Node.js 22 or later and Python 3.13 with pip. In your project, open a new terminal and run')} <code>agrippa</code>. ${t('依次输入','Then use')} <code>/setup</code> → <code>/settings</code>.</p>
+  </section>`;
+}
+function wireCliInstaller() {
+  const buttons = [...page.querySelectorAll('[data-cli-platform]')];
+  const command = el('install-command');
+  const choose = platform => {
+    command.textContent = cliCommands[platform];
+    for (const button of buttons) button.setAttribute('aria-pressed', String(button.dataset.cliPlatform === platform));
+  };
+  choose(browserPlatform() === 'windows' ? 'windows' : 'unix');
+  for (const button of buttons) button.onclick = () => choose(button.dataset.cliPlatform);
+  el('copy-install').onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(command.textContent);
+      notice(t('已复制安装命令。','Install command copied.'));
+    } catch {
+      const selection = window.getSelection();
+      selection?.selectAllChildren(command);
+    }
+  };
 }
 async function downloadPage() {
   const native = browserPlatform();
@@ -157,10 +196,12 @@ async function downloadPage() {
     <h1>${t('下载 Agrippa','Download Agrippa')}</h1>
     <div class="download-intro"><p class="intro">${t('桌面版自带运行环境。选好模型就可以开始，无需注册。','Choose a model and start locally. The desktop app includes its runtime and works without an account.')}</p></div>
     ${native === 'mobile' ? mobile : ''}
+    ${cliInstaller()}
     <div id="packages" aria-live="polite"><p class="muted">${t('正在获取发布清单…','Loading releases…')}</p></div>
     ${native === 'mobile' ? '' : mobile}
     <details class="help"><summary>${t('第一次使用','First steps')}</summary><p>${t('打开桌面应用，添加模型服务，选择模型。如需跨设备对话，请在桌面端的「设置 → 连接」中选择联网模式，然后在两端登录同一账户。','Open the desktop app and choose a provider and model. For cross-device chat, choose Connected in Settings → Connection on your computer and sign in with the same account on both devices.')}</p><a href="#register">${t('创建账户','Create account')}</a></details>
   </section>`;
+  wireCliInstaller();
   const box = el('packages');
   try {
     const manifest = await api('/downloads/releases.json');
@@ -174,22 +215,24 @@ async function downloadPage() {
           !Number.isSafeInteger(entry.bytes) || entry.bytes <= 0 ||
           typeof entry.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(entry.sha256)) continue;
       const {platform} = entry;
+      const packageVersion = entry.version ?? version;
+      if (typeof packageVersion !== 'string' || !/^\d+\.\d+\.\d+$/.test(packageVersion)) continue;
       // Old manifests predate desktop builds on Linux and Windows.
       const legacy = version === '0.2.0' && !entry.kind;
       const kind = legacy ? (platform === 'macos' ? 'desktop' : 'cli') : entry.kind;
-      if (!['desktop','cli'].includes(kind) || (kind === 'cli' && platform === 'macos')) continue;
+      if (!['desktop','cli'].includes(kind)) continue;
       const arch = platform === 'macos' ? 'arm64' : 'x64';
       const suffix = kind === 'cli' && !legacy ? '-cli' : '';
-      const file = `Agrippa-${version}-${platform}-${arch}${suffix}.${platform === 'linux' ? 'tar.gz' : 'zip'}`;
+      const file = `Agrippa-${packageVersion}-${platform}-${arch}${suffix}.${platform === 'linux' ? 'tar.gz' : 'zip'}`;
       if (file !== entry.file || found.has(file)) continue;
       found.add(file);
-      groups[kind].push(entry);
+      groups[kind].push({...entry,version:packageVersion});
     }
     if (!found.size) throw new Error();
     const card = (p,desktop) => {
       const {platform} = p;
       const preferred = desktop && native === platform;
-      const title = desktop ? t('桌面应用','Desktop app') : t('终端对话','Terminal chat');
+      const title = desktop ? t('桌面应用','Desktop app') : t('终端智能体','Terminal agent');
       const size = (p.bytes / 1048576).toFixed(1);
       const descriptions = {
         windows:t('x64 · 解压整个 ZIP，打开 Agrippa.exe。此预览版尚无发布者签名。','x64 · Extract the whole ZIP and open Agrippa.exe. This preview is unsigned.'),
@@ -197,11 +240,12 @@ async function downloadPage() {
         macos:t('Apple 芯片 · 解压后将 Agrippa 拖入「应用程序」。预览版未经 Apple 公证，macOS 可能会阻止打开。','Apple silicon · Move Agrippa to Applications. This preview is not notarized and macOS may block it.')
       };
       const cli = platform === 'windows' ? '.\\Agrippa.exe' : './agrippa';
-      const description = desktop ? descriptions[platform] : t('x64 · 解压后在终端运行','x64 · Extract and run') + ' <code>' +
-        cli + (zh ? ' chat --zh' : ' chat --en') + '</code>';
+      const architecture = platform === 'macos' ? t('Apple 芯片','Apple silicon') : 'x64';
+      const description = desktop ? descriptions[platform] : architecture + t(' · 解压后在终端运行',' · Extract and run') + ' <code>' +
+        cli + ' agent' + '</code>';
       const label = t('下载','Download') + ' ' + platformNames[platform] + ' ' + title;
       return `<article data-kind="${desktop ? 'desktop':'cli'}" data-platform="${platform}" class="package">
-        <div><h2>${platformNames[platform]} <span>${title} · ${version}</span></h2><p>${description}</p>
+        <div><h2>${platformNames[platform]} <span>${title} · ${p.version}</span></h2><p>${description}</p>
         <details><summary>SHA-256</summary><code>${p.sha256}</code></details></div>
         <a class="button ${preferred ? '' : 'secondary'}" aria-label="${label}" href="/downloads/${p.file}" download>${t('下载','Download')} · ${size} MiB ↓</a></article>`;
     };
@@ -209,8 +253,8 @@ async function downloadPage() {
     for (const group of Object.values(groups)) group.sort((a,b)=>order.indexOf(a.platform) - order.indexOf(b.platform));
     const terminal = groups.cli.length ? `<section class="terminal-downloads" aria-labelledby="cli-title">
       <h2 id="cli-title" tabindex="-1">${t('独立命令行版（CLI）','Standalone command line (CLI)')}</h2>
-      <p>${t('登录同一账户，在终端里继续在线电脑上的文字对话。Windows 和 Linux 桌面包已包含 agrippa-cli，无需重复下载。',
-        'Sign in with the same account to continue text chats on an online desktop from your terminal. Windows and Linux desktop packages already include agrippa-cli.')}</p>
+      <p>${t('在项目目录中运行，智能体可以修改文件、执行命令并请求批准。仅远程文字对话请使用 agrippa chat。',
+        'The local agent can edit project files, run commands and request approval. Use agrippa chat for remote text chat.')}</p>
       ${groups.cli.map(p=>card(p,false)).join('')}</section>` : '';
     box.innerHTML = groups.desktop.map(p=>card(p,true)).join('') + terminal;
     if (terminal && groups.desktop.length) {

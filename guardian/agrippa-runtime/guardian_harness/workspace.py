@@ -17,12 +17,16 @@ from guardian_harness.blocks import CHUNK_SIZE, BlockStore, canonical, private_d
 
 MAX_FILES = 10000
 MAX_BYTES = 64 * 1024 * 1024
-EXCLUDED_DIRS = {'.git', '.agrippa', '.guardian', '.ssh', '.aws', '.gnupg', '.venv', 'venv',
+EXCLUDED_DIRS = {'.git', '.agrippa', '.guardian', '.ssh', '.aws', '.gnupg', '.venv', '.venvs', 'venv',
                  'node_modules', '__pycache__', 'target', '.ds_store'}
 EXCLUDED_NAMES = {'credentials.json', 'auth.json', 'auths.json', 'id_rsa', 'id_ed25519',
                   'cookies.sqlite', 'cookies.txt', '.npmrc', '.pypirc', '.netrc', '.gitconfig'}
 SECRET_MARKERS = (b'-----BEGIN PRIVATE KEY-----', b'-----BEGIN RSA PRIVATE KEY-----',
                   b'-----BEGIN OPENSSH PRIVATE KEY-----', b'-----BEGIN EC PRIVATE KEY-----')
+
+
+class WorkspaceCaptureLimitError(ValueError):
+    pass
 
 
 def safe_relative(name: str) -> str:
@@ -108,7 +112,7 @@ class Workspace:
                     if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
                         raise ValueError('workspace special/hardlinked file cannot be captured')
                     if before.st_size > MAX_BYTES or total + before.st_size > MAX_BYTES or len(files) >= MAX_FILES:
-                        raise ValueError('workspace capture exceeds configured bounds')
+                        raise WorkspaceCaptureLimitError('workspace capture exceeds configured bounds')
                     with os.fdopen(fd, 'rb', closefd=False) as source:
                         data = source.read(MAX_BYTES + 1)
                     after = os.fstat(fd)

@@ -28,7 +28,7 @@ function transcriptFrame() {
   const rows = [];
   const keep = [];
   const row = active();
-  const scope = JSON.stringify([connection.runtimeOwner,row?.id,benchEligible(row),row?.workspacePath,useChinese()]);
+  const scope = JSON.stringify([connection.runtimeOwner,row?.id,benchEligible(row),row?.workspacePath,connection.homeFolder,useChinese()]);
   const thread = document.querySelector('.thread');
   if (thread && document.createDocumentFragment) {
     for (const node of thread.children) {

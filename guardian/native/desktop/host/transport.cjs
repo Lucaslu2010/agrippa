@@ -83,6 +83,8 @@ class Runtime extends Requests {
     const token = randomBytes(32).toString('hex');
     const env = {...environment(), ...secrets, GUARDIAN_HARNESS:'1',
       AGRIPPA_HOME:home, GUARDIAN_HARNESS_HOME:home, AGRIPPA_RUNTIME_TOKEN:token};
+    if (paths.source) env.AGRIPPA_TUI_SOURCE = paths.source;
+    if (paths.packages) env.AGRIPPA_TUI_PACKAGES = paths.packages;
     const child = this.child = spawn(paths.python, ['-I','-S','-B','-u','-X','utf8', paths.launch,
       '--routing-stdin','runtime','--port','0','--parent-pid',String(process.pid)], {
       cwd:dirname(paths.launch), env, stdio:['pipe','pipe','pipe'], windowsHide:true,

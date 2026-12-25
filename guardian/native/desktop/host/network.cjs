@@ -67,6 +67,12 @@ class Network {
   disconnect(status) {
     const app = this.app;
     this.stop();
+    if (status === 'offline' && this.account) {
+      // A transport outage does not invalidate a running account runtime.
+      app.ui.agrippa = {...app.ui.agrippa,status,devices:[]};
+      app.publish();
+      return;
+    }
     if (app.engine) app.engine.disconnected();
     app.setOwner(null);
     app.ui.agrippa = {...signedOut(),status};
@@ -79,15 +85,29 @@ class Network {
     this.device = null;
     return this.stopping;
   }
-  async authenticate(p) {
+  suspend() {
+    this.stop();
+    this.app.ui.guardian = {};
+    if (this.account) this.app.ui.agrippa = {...this.app.ui.agrippa,status:'offline',devices:[]};
+  }
+  async resume() {
+    const app = this.app;
+    const saved = app.vault.status === 'ready' && app.vault.get('account');
+    if (!saved) return;
+    const sameOwner = this.account && saved.server === this.server &&
+      saved.account_id === this.account.account_id && saved.device_id === this.account.device_id;
+    if (this.account && !sameOwner) app.idle();
+    await this.authenticate(null,sameOwner);
+  }
+  async authenticate(p,retain = false) {
     const app = this.app;
     const credentials = p ? null : app.vault.get('account');
     if (!p) demand(credentials && credentials.server === this.server,'signin');
     else demand(!this.account && typeof p.username === 'string' && p.username.trim() &&
       typeof p.password === 'string' && p.password && app.vault.status === 'ready','signin');
     this.stop();
-    app.setOwner(null);
-    app.ui.agrippa = {status:'connecting',devices:[]};
+    if (!retain) app.setOwner(null);
+    app.ui.agrippa = {...(retain ? app.ui.agrippa : {}),status:'connecting',devices:[]};
     app.publish();
     const device = this.device = new Device(app.paths.device,async value=>{
       demand(device === this.device && (!value || value.server === this.server),'offline');
@@ -106,37 +126,27 @@ class Network {
     device.on('models',frame=>{
       if (device===this.device) void this.models.receive(device,frame).catch(()=>app.report('agrippa.syncModels',fault('vault')));
     });
-    device.start(app.vault.status==='ready' && !app.vault.transient);
     try {
+      device.start(app.vault.status==='ready' && !app.vault.transient);
       if (p) await device.command('login',{server:this.server,username:p.username.trim(),password:p.password,
         device_name:'Agrippa ' + ({win32:'Windows',darwin:'macOS',linux:'Linux'}[process.platform] || 'Desktop')});
       else await device.command('resume',{credentials});
       demand(this.account && device === this.device,'signin');
     } catch (error) {
-      if (device === this.device) this.disconnect(p ? 'signed_out':'offline');
+      if (device !== this.device) return;
+      if (retain) { this.suspend(); app.publish(); }
+      else this.disconnect(p ? 'signed_out':'offline');
       throw p ? fault('signin') : error;
     }
   }
   async transition(action,p) {
     const app = this.app;
     app.idle();
-    if (action === 'connection.setMode') {
-      demand(['localOnly','connected'].includes(p.mode));
-      if (p.mode === app.data.mode) return;
-    }
     this.clearCompanion();
     app.ui.transition.pending = true;
     app.publish();
     try {
-      if (action === 'connection.setMode') {
-        this.stop();
-        app.ui.agrippa = signedOut();
-        app.data.mode = app.ui.mode = p.mode;
-        app.setOwner(p.mode === 'localOnly' ? 'local':null);
-        app.commit();
-        if (p.mode === 'connected' && app.vault.status === 'ready' && app.vault.get('account'))
-          await this.authenticate(null);
-      } else if (action === 'agrippa.logout') {
+      if (action === 'agrippa.logout') {
         try { if (this.device) await this.device.command('logout'); }
         finally {
           this.stop();
@@ -189,6 +199,7 @@ class Network {
     const app = this.app;
     demand(this.account,'signin');
     demand(typeof enabled === 'boolean');
+    if (!enabled) app.history.agentSharing = app.ui.agentSharing = false;
     app.history.companionEnabled = app.ui.companionEnabled = enabled;
     if (!enabled) this.clearCompanion();
     try { app.commit(); }
@@ -199,9 +210,14 @@ class Network {
   }
   async action(action,p) {
     const app = this.app;
-    if (action !== 'connection.setMode') demand(app.data.mode === 'connected','offline');
-    if (['connection.setMode','agrippa.login','agrippa.logout','agrippa.restore'].includes(action))
+    demand(app.data.mode === 'connected','offline');
+    if (['agrippa.login','agrippa.logout','agrippa.restore'].includes(action))
       return this.transition(action,p);
+    if (action === 'companion.setAgent') {
+      demand(this.account && app.ui.companionEnabled && typeof p.enabled==='boolean','signin');
+      app.history.agentSharing = app.ui.agentSharing = p.enabled;
+      return app.commit();
+    }
     if (action === 'companion.setEnabled') return this.setEnabled(p.enabled);
     const device = this.online();
     if (action.startsWith('guardian.')) {

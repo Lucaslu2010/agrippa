@@ -796,7 +796,12 @@ def _resume_eager(ctx: _Resume) -> dict:
             display_history_prefix = ctx.display_prefix()
             # Profile db so turns persist to the right state.db; stored runtime identity so switching chats does
             # not inherit another chat's global model.
-            stored_runtime_overrides = _stored_session_runtime_overrides(ctx.found)
+            # A local managed open can follow the current desktop selection
+            # while keeping its stored prompt. Takeover keeps snapshot routing.
+            use_desktop_config = (source in ("guardian", "guardian_hatch")
+                                  and os.environ.get("GUARDIAN_HARNESS") == "1"
+                                  and _flag(ctx.params, "desktop_use_config"))
+            stored_runtime_overrides = {} if use_desktop_config else _stored_session_runtime_overrides(ctx.found)
             agent = _make_agent_in_context(
                 sid, ctx.target, session_db=ctx.db, platform_override=source,
                 cwd_override=ctx.profile_resume_cwd or None,

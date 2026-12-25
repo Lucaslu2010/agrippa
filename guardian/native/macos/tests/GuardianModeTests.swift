@@ -110,8 +110,9 @@ struct GuardianModeTests {
         func action(_ name: String, _ payload: [String: Any] = [:]) { app.handleAction(name, payload: payload) }
         func switchMode(_ value: String) { action("connection.setMode", ["mode": value]) }
         func connect(_ account: String = "synthetic-a") {
+            let prior = transport.sent.count
             switchMode("connected")
-            wait("resume helper") { self.transport.sent.contains(where: { $0["command"] as? String == "resume" }) }
+            wait("resume helper") { self.transport.sent.dropFirst(prior).contains(where: { $0["command"] as? String == "resume" }) }
             transport.state(account); transport.reply("resume")
             wait("connected identity") { !self.pending && self.owner.hasSuffix("|" + account) }
         }
@@ -128,7 +129,10 @@ struct GuardianModeTests {
                 payload["status"] = "complete"
                 payload["agrippa"] = ["operation_id": op.id, "conversation_id": local, "purpose": op.purpose ?? "normal", "anchor_id": "fixture-anchor-" + op.id]
             }
-            runtime.gateway.enqueueFrameForTesting(event("message.complete", local, payload))
+            let state = app.stateForTesting
+            let parent = state.sideTasks.first(where: { $0.id == local })?.sessionID ?? local
+            let gateway = state.sessions.first(where: { $0.id == parent })?.effectiveRuntimeOwner == "local" ? runtime.gateway : app.accountGatewayForTesting
+            gateway.enqueueFrameForTesting(event("message.complete", local, payload))
             wait("turn finished") { self.app.stateForTesting.runtimeStatuses[local]?.active == false }
         }
     }
@@ -200,10 +204,11 @@ struct GuardianModeTests {
         wait("runtime startup") { f.runtime.starts.count == 1 }
         f.action("session.new")
         require(f.app.stateForTesting.selectedSessionID != id, "Fixture failed to select a different conversation")
+        f.transport.credential = nil
         f.switchMode("connected")
-        require(f.mode == "localOnly" && !f.pending && f.reason != nil, "Non-selected startup turn did not block switching")
+        require(f.mode == "connected" && f.app.visibleForTesting.sessions.isEmpty, "Starting a turn blocked switching or leaked local sessions")
         f.runtime.starts[0](.failure(URLError(.cannotConnectToHost)))
-        wait("startup failure release") { f.reason == nil }
+        wait("startup failure release") { f.app.stateForTesting.runtimeStatuses[id]?.active == false }
         f.transport.credential = nil
         f.switchMode("connected")
         let messageCount = f.app.stateForTesting.sessions.flatMap(\.messages).count
@@ -284,15 +289,38 @@ struct GuardianModeTests {
         let parent = f.app.stateForTesting.selectedSessionID
         f.action("message.send", ["text": "create session"])
         wait("session create") { f.runtime.requests.contains(where: { $0.0 == "agrippa.conversation.open" }) }
-        f.switchMode("connected")
-        require(f.mode == "localOnly" && f.reason != nil, "Session creation did not block switching")
+        f.connect()
+        let account = f.app.stateForTesting.selectedSessionID
+        require(f.mode == "connected" && !f.app.visibleForTesting.sessions.contains { $0.id == parent }, "Starting local session blocked switch")
         let create = f.runtime.requests.first(where: { $0.0 == "agrippa.conversation.open" })!
         create.2(["conversation_id": parent, "session_id": "synthetic-runtime", "stored_session_id": "stored-fixture", "status": "ready"])
         wait("prompt submit") { f.runtime.requests.contains(where: { $0.0 == "agrippa.conversation.submit" }) }
         f.runtime.gateway.enqueueFrameForTesting(["method": "approval", "id": "approval-1", "params": ["session_id": "synthetic-runtime", "command": "synthetic command"]])
-        wait("approval delivery") { f.app.stateForTesting.pendingApprovals.count == 1 }
-        f.switchMode("connected")
-        require(f.mode == "localOnly", "Approval did not block switch")
+        f.runtime.gateway.enqueueFrameForTesting(["method": "approval", "id": "approval-2", "params": ["session_id": "synthetic-runtime", "command": "another command"]])
+        wait("approval delivery") { f.app.stateForTesting.pendingApprovals.count == 2 }
+        let reviewedIDs = f.app.stateForTesting.pendingApprovals.map(\.id)
+        require(f.app.visibleForTesting.pendingApprovals.isEmpty, "Local approval leaked")
+        f.action("command.approveShown", ["sessionID": parent, "ids": reviewedIDs])
+        require(f.app.stateForTesting.pendingApprovals.count == 2, "Connected profile resolved local commands")
+        f.runtime.holdCreate = false
+        f.action("message.send", ["sessionID":account,"text":"connected work"])
+        wait("second live profile") { f.app.stateForTesting.conversationIntents.filter { $0.status == "running" }.count == 2 }
+        f.switchMode("localOnly")
+        require(f.mode == "localOnly" && f.app.visibleForTesting.pendingApprovals.count == 2, "Pending approvals did not return")
+        let startsBeforeReturn = f.runtime.starts.count
+        f.connect()
+        require(f.app.visibleForTesting.runtimeStatuses[account]?.active == true && f.app.visibleForTesting.pendingApprovals.isEmpty,
+                "Returning before completion lost the account turn or exposed a local approval")
+        require(f.runtime.starts.count == startsBeforeReturn, "Returning restarted a live runtime")
+        f.switchMode("localOnly")
+        f.finishTurn(account)
+        require(f.app.visibleForTesting.sessions.allSatisfy { $0.id != account } && f.app.stateForTesting.selectedSessionID == parent, "Background completion changed foreground selection")
+        f.runtime.gateway.enqueueFrameForTesting(["method": "approval", "id": "approval-3", "params": ["session_id": "synthetic-runtime", "command": "later command"]])
+        wait("new approval delivery") { f.app.stateForTesting.pendingApprovals.count == 3 }
+        f.action("command.approveShown", ["sessionID": parent, "ids": [reviewedIDs[0], "expired"]])
+        require(f.app.stateForTesting.pendingApprovals.count == 3, "Stale approval list partially resolved")
+        f.action("command.approveShown", ["sessionID": parent, "ids": reviewedIDs])
+        require(f.app.stateForTesting.pendingApprovals.map(\.command) == ["later command"], "Batch resolved a command outside the reviewed list")
         f.action("command.reject", ["id": f.app.stateForTesting.pendingApprovals[0].id])
         f.finishTurn(parent)
         wait("approval and turn release") { f.reason == nil }
@@ -301,9 +329,12 @@ struct GuardianModeTests {
         let side = f.app.stateForTesting.sideTasks[0].id
         wait("side prompt") { f.runtime.requests.filter { $0.0 == "prompt.submit" }.count == 1 }
         f.action("task.closePane"); f.action("session.new")
-        f.switchMode("connected")
-        require(f.mode == "localOnly", "Background side task did not block switch")
+        f.connect()
+        require(f.mode == "connected" && f.app.visibleForTesting.sideTasks.isEmpty, "Background task leaked across profiles")
+        require(f.app.stateForTesting.selectedSessionID == account && f.app.visibleForTesting.sessions.first(where: { $0.id == account })?.messages.last?.text == "synthetic response", "Account result was lost")
         f.finishTurn(side)
+        f.switchMode("localOnly")
+        require(f.app.visibleForTesting.sideTasks.first?.state == "completed", "Background side task did not finish")
         wait("side release") { f.reason == nil }
     }
 
@@ -339,14 +370,33 @@ struct GuardianModeTests {
         wait("retry completed") { !f.pending }
         require(f.transport.reads == 2, "Timeout stranded identity busy token")
 
+        let interrupted = Fixture()
+        interrupted.switchMode("connected")
+        wait("restore started") { interrupted.transport.sent.count == 1 }
+        let late = interrupted.transport.receivers.last!
+        interrupted.switchMode("localOnly")
+        late(["event":"state", "status":"online", "account":["id":"stale"], "device_id":"stale"])
+        flushMain()
+        require(interrupted.owner == "local" && !interrupted.pending, "Slow restore trapped the user or switched back late")
+
+        var saved = DesktopStore.defaultValue
+        saved.conversationIntents.append(ConversationIntent(id:"lost", owner:"local", kind:.hatch,
+            conversationID:"missing",status:"unknown",parentID:saved.selectedSessionID))
+        let uncertain = Fixture(store:saved)
+        uncertain.connect()
+        require(uncertain.app.visibleForTesting.conversationIntents.isEmpty, "Uncertain local operation leaked to account")
+        uncertain.switchMode("localOnly")
+        require(uncertain.app.visibleForTesting.conversationIntents.first?.status == "unknown" &&
+                uncertain.runtime.requests.allSatisfy { !$0.0.hasPrefix("agrippa.conversation.") }, "Switch retried or erased uncertain work")
+
         let g = Fixture(model: true)
         g.connect(); g.runtime.holdStatus = true
         g.action("guardian.refresh")
         wait("user sync status") { g.runtime.requests.contains(where: { $0.0 == "guardian.status" }) }
         g.switchMode("localOnly")
-        require(g.mode == "connected" && g.reason != nil, "User sync operation did not block switch")
+        require(g.mode == "localOnly", "Read-only sync refresh blocked switch")
         g.transport.state("synthetic-a", status: "disconnected"); flushMain()
-        g.runtime.gateway.expireRequestsForTesting()
+        g.app.accountGatewayForTesting.expireRequestsForTesting()
         wait("stale user sync released") { g.reason == nil }
         g.switchMode("localOnly")
         wait("mode after stale completion") { !g.pending && g.mode == "localOnly" }
@@ -383,8 +433,8 @@ struct GuardianModeTests {
         // use the new credential to serve an old-profile sync request.
         f.transport.state("synthetic-b"); flushMain()
         require(f.owner.hasSuffix("|synthetic-a"), "Unsolicited identity interrupted a busy runtime")
-        f.runtime.gateway.enqueueFrameForTesting(["method": "guardian.sync", "id": "old-sync", "params": ["account_id": "synthetic-a", "device_id": "device-synthetic-a", "session_id": id, "operation": "fixture", "payload": [:]]])
-        barrier(f.runtime.gateway); flushMain()
+        f.app.accountGatewayForTesting.enqueueFrameForTesting(["method": "guardian.sync", "id": "old-sync", "params": ["account_id": "synthetic-a", "device_id": "device-synthetic-a", "session_id": id, "operation": "fixture", "payload": [:]]])
+        barrier(f.app.accountGatewayForTesting); flushMain()
         require(f.transport.sent.count == commands, "Old runtime sync used the new account credential")
         f.finishTurn(id)
         wait("deferred identity rebind") { !f.pending && f.owner.hasSuffix("|synthetic-b") }
@@ -403,7 +453,7 @@ struct GuardianModeTests {
         f.switchMode("localOnly")
         wait("switch with periodic refresh pending") { f.mode == "localOnly" && !f.pending }
         staleReply(["status": "connected", "sessions": [["logical_session_id": "stale"]], "issues": [], "extensions": [:]])
-        barrier(f.runtime.gateway); flushMain()
+        barrier(f.app.accountGatewayForTesting); flushMain()
         require((f.app.connectionForTesting["guardian"] as! [String: Any])["status"] as? String == "offline", "Stale refresh repopulated local-only metadata")
     }
 
@@ -853,7 +903,7 @@ struct GuardianModeTests {
         wait("unsynced turn on older service") { f.runtime.requests.contains { $0.0 == "agrippa.conversation.submit" } }
         f.finishTurn(id)
         f.app.refreshForTesting()
-        barrier(f.runtime.gateway)
+        barrier(f.app.accountGatewayForTesting)
         flushMain()
         require(!f.runtime.requests.contains { $0.0 == "guardian.configure" }, "Registered incompatible sync keys")
         f.transport.state("synthetic-a", status: "reconnecting")
@@ -1092,7 +1142,46 @@ struct GuardianModeTests {
         print("PASS native model authorization, send, automatic import, deduplication, metadata rollback, renderer redaction")
     }
 
+    static func remoteAgent() {
+        let f = Fixture(model:true)
+        f.connect()
+        f.runtime.holdCreate = true
+        let id = f.app.stateForTesting.selectedSessionID
+        f.action("message.send", ["text":"existing task"])
+        wait("desktop run") { f.runtime.requests.contains { $0.0 == "agrippa.conversation.open" } }
+        let create = f.runtime.requests.first { $0.0 == "agrippa.conversation.open" }!
+        create.2(["conversation_id":id, "session_id":"remote-test", "stored_session_id":"stored-fixture", "status":"ready"])
+        wait("running") { f.runtime.requests.contains { $0.0 == "agrippa.conversation.submit" } }
+        let gateway = f.app.accountGatewayForTesting
+        var frames: [[String:Any]] = []
+        gateway.sentFrameForTesting = { frames.append($0) }
+        gateway.enqueueFrameForTesting(["method":"approval","id":"remote-command","params":["session_id":"remote-test","command":"pwd"]])
+        wait("existing approval") { !f.app.stateForTesting.pendingApprovals.isEmpty }
+        let call = f.app.textForTesting
+        let inspect = CompanionRequest(action:"agent.inspect",session:id)
+        require(call(inspect).error == "agent_disabled","Agent must be opt-in")
+        f.action("companion.setAgent",["enabled":true])
+        let snapshot = call(inspect)
+        require(snapshot.thread?.waiting == true && snapshot.thread?.turnID != nil && snapshot.interaction?.command == "pwd","Missing existing command")
+        let deny = CompanionRequest(action:"agent.deny",session:id,requestID:snapshot.interaction?.id)
+        require(call(deny).error == nil && call(deny).error == "changed","Decision must apply once")
+        gateway.enqueueFrameForTesting(["method":"clarify","id":"remote-question","params":["session_id":"remote-test","question":"Where?","choices":["Here","There"]]])
+        wait("remote question") { call(inspect).interaction?.kind == "question" }
+        let question = call(inspect).interaction!
+        require(question.questions?.first?.question == "Where?","Question text missing")
+        let answer = CompanionRequest(action:"agent.answer",session:id,requestID:question.id,answers:["q0":"Here"])
+        require(call(answer).error == nil,"Answer failed")
+        wait("remote reply") { call(inspect).interaction == nil }
+        barrier(gateway)
+        require(frames.last?["result"] as? [String:String] == ["answer":"Here"], "Missing RPC response")
+        require(call(answer).error == "changed","Replayed answer")
+        let send = CompanionRequest(action:"agent.send",text:"new task",messageID:UUID().uuidString)
+        let result = call(send)
+        require(result.thread?.turnID != nil && call(send).thread?.id == result.thread?.id,"Agent send retry")
+    }
+
     static func main() throws {
+        remoteAgent()
         try modelSyncLifecycle()
         systemClockPreferences()
         olderCentral()

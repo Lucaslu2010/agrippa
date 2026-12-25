@@ -73,7 +73,7 @@ async function sessionAction(app,action,p) {
       break;
     }
     case 'session.duplicate': {
-      demand(!item.repairTicketID && !app.turns.busy(item.id),'busy');
+      demand(!item.repairTicketID,'changed');
       const copy = {...session(item.title + app.t(' (copy)','（副本）')),untitled:false};
       copy.messages = visible(item).filter(m => m.completion === 'complete' && ['user','assistant'].includes(m.role))
         .map(m => complete(m.role,m.text,m.timestampMs));
@@ -111,10 +111,10 @@ function libraryAction(app,action,p) {
   const h = app.history;
   const {capabilities} = app.data;
   if (action === 'capability.toggle') {
-    app.idle();
+    app.desktop.idle();
     demand(Object.hasOwn(capabilities,p.name));
     capabilities[p.name] = !capabilities[p.name];
-    app.restart();
+    app.desktop.restartAll();
   } else if (action.startsWith('memory.')) {
     const item = h.memories.find(m => m.id === p.id);
     if (action === 'memory.add') h.memories.unshift({id:randomUUID(),text:userText(p.text,8000)});
@@ -142,8 +142,8 @@ function preference(app,p) {
   if (Object.hasOwn(options,key)) demand(options[key].includes(value));
   else demand(['autoMode','reducedMotion','notifications'].includes(key) && typeof value === 'boolean');
   if (key === 'autoMode') {
-    app.idle();
-    app.restart();
+    app.desktop.idle();
+    app.desktop.restartAll();
   }
   app.data.preferences[key] = value;
   app.commit();

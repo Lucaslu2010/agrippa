@@ -8,13 +8,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
 import zipfile
 
-from agrippa_notices import notices
+from agrippa_go import TARGETS as GO_TARGETS, build_client, has_build_info, notices as go_notices
+from agrippa_notices import notices as rust_notices
 from desktop_runtime import artifact, build, ROOT, DESKTOP, PLATFORMS
 
-VERSION = tomllib.loads((ROOT / 'crates/agrippa-device/Cargo.toml').read_text())['package']['version']
+VERSIONS = json.loads((DESKTOP / 'package.json').read_text(encoding='utf-8'))
+VERSION = VERSIONS['version']
+CLI_VERSION = VERSIONS['cliVersion']
 TRIPLES = {'windows': 'x86_64-pc-windows-gnu', 'linux': 'x86_64-unknown-linux-musl'}
 HOST = ('main', 'preload', 'window', 'system-clock', 'titles', 'pasted-files', 'desktop', 'dialogs', 'errors', 'network', 'model-sync', 'transport', 'storage',
         'companion', 'conversations', 'turn-actions', 'workspace', 'terminal', 'browser', 'tasks', 'providers', 'library', 'sync')
@@ -89,7 +91,7 @@ def instructions(platform):
    每条消息最多添加 8 个文件。核对附件卡片，点 × 可移除。发送或排队时，消息会带上本机路径。
    直接粘贴的截图保存在临时目录，退出应用时清理。
 
-终端入口  {cli} --help
+本机终端智能体  {cli} agent  输入 /settings 选择模型
 终端文字对话  {cli} chat --zh
 终端对话需要一台已登录同一账号并保持在线的 Agrippa 桌面端。使用本机桌面对话无需 Agrippa 账号。
 程序内含运行环境。模型由你选择的本地服务或远程服务提供，下载包不含模型权重。
@@ -105,7 +107,7 @@ def instructions(platform):
    Review up to 8 file cards per message. Click × to remove a file. Sending or queuing includes the local paths.
    Pasted screenshots are temporary files that Agrippa removes on exit.
 
-Terminal help  {cli} --help
+Local terminal agent  {cli} agent  Use /settings to select a model.
 Terminal text chat  {cli} chat --en
 Terminal chat requires an online desktop signed in to the same account. Local desktop chat needs no Agrippa account.
 The runtime is bundled. Connect a local or remote model provider. Model weights are not included.
@@ -128,20 +130,21 @@ def assemble(folder, platform, binary, triple, cache, offline):
             'WebSocket client license: resources/app/node_modules/ws/LICENSE\n'
             'Python and package licenses: resources/runtime/python and resources/runtime/packages\n'
             'Agent runtime license: resources/runtime/source/LICENSE\n\n')
-    (folder / 'ThirdPartyNotices.txt').write_text(text + notices(triple),encoding='utf-8')
+    device_notices = go_notices(binary, 'Agrippa device client') if has_build_info(binary) else rust_notices(triple)
+    (folder / 'ThirdPartyNotices.txt').write_text(text + device_notices,encoding='utf-8')
 
 
 def prepare(path, platform, binary, triple, cache, offline):
     triple = triple or TRIPLES[platform]
-    if binary is None:
-        filename = 'agrippa-device.exe' if platform == 'windows' else 'agrippa-device'
-        binary = ROOT / 'target' / triple / 'release' / filename
-    if not binary.is_file():
-        raise FileNotFoundError(f'Build the {platform} Rust client first: {binary}')
+    if binary is not None and not binary.is_file():
+        raise FileNotFoundError(f'Desktop helper does not exist: {binary}')
     if path.exists() or path.is_symlink():
         raise ValueError('Do not overwrite an existing build')
     path.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=path.parent,prefix='.desktop-') as stage:
+        if binary is None:
+            binary = Path(stage) / ('agrippa-device.exe' if platform == 'windows' else 'agrippa-device')
+            build_client('agrippa-device-go', binary, VERSION, *GO_TARGETS[platform], offline)
         app = Path(stage) / 'Agrippa'
         assemble(app,platform,binary,triple,cache,offline)
         app.rename(path)

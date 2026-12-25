@@ -185,6 +185,9 @@ struct Session: Codable, Identifiable {
     private(set) var transcriptRevision: String
     private(set) var fork: ConversationFork?
     var canonicalBinding: CanonicalBinding? = nil
+    var composerModel: String? = nil
+    var composerEffort: String? = nil
+    var composerRouteRevision: Int? = nil
     /// May name a remote parent whose display prefix was not recovered locally.
     var canonicalParentID: String? = nil
     private(set) var needsMigration = false
@@ -327,7 +330,7 @@ struct Session: Codable, Identifiable {
     }
     private enum CodingKeys: String, CodingKey {
         case id, title, untitled, pinned, archived, messages, syncAccountID, logicalSessionID, workspacePath, workspaceID
-        case repairTicketID, runtimeOwner, textOnly, followUps, transcriptRevision, fork, canonicalBinding, canonicalParentID
+        case repairTicketID, runtimeOwner, textOnly, followUps, transcriptRevision, fork, canonicalBinding, canonicalParentID, composerModel, composerEffort, composerRouteRevision
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -349,6 +352,9 @@ struct Session: Codable, Identifiable {
         fork = try c.decodeIfPresent(ConversationFork.self, forKey: .fork)
         canonicalBinding = try c.decodeIfPresent(CanonicalBinding.self, forKey: .canonicalBinding)
         canonicalParentID = try c.decodeIfPresent(String.self, forKey: .canonicalParentID)
+        composerModel = try c.decodeIfPresent(String.self, forKey: .composerModel)
+        composerEffort = try c.decodeIfPresent(String.self, forKey: .composerEffort)
+        composerRouteRevision = try c.decodeIfPresent(Int.self, forKey: .composerRouteRevision)
         needsMigration = revision == nil || messages.contains(where: \.needsMigration)
     }
 }

@@ -17,6 +17,7 @@ def check(root):
     from guardian_harness.mcp_projection import MCPProjection
     from guardian_harness.repair_tickets import RepairTicketStore
     from guardian_harness.extension_advisory import _read_local
+    from guardian_harness.project_files import Project, root_key
     from guardian_harness import bootstrap
     from guardian_harness.runtime_engine import prepare_engine
 
@@ -29,6 +30,14 @@ def check(root):
         atomic_private(target,b'before')
         atomic_private(target,b'after\r\n\x1a\x00')
         assert read_private(target) == _read_local(home,'probe') == b'after\r\n\x1a\x00'
+        project_dir = private_dir(home / 'project')
+        document = project_dir / 'example.rtf'
+        document.write_bytes(br'{\rtf1\ansi Packaged preview}')
+        project = Project(project_dir, root_key(project_dir), home)
+        assert [entry['name'] for entry in project.entries()['entries']] == [document.name]
+        preview = project.read(document.name)
+        assert preview['kind'] == 'document' and preview['text'] == 'Packaged preview'
+        print('PASS workspace file listing and local document preview',flush=True)
         db = RepairTicketStore(home/'tickets.sqlite3')
         assert not db.list('fixture','fixture')
         sender = Vault(home/'sender', 'fixture', 'sender')

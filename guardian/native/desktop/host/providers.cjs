@@ -41,6 +41,29 @@ function routes(data) {
   return {execution:valid(selected), approval:valid(data.preferences.approvalReviewerHierarchy)};
 }
 
+function composerCodex(data) {
+  const {execution,approval} = routes(data);
+  const current = [...execution,...approval].find(r => r.provider.adapter === 'openai_codex');
+  return current?.provider;
+}
+
+function composerRoute(data,vault,key,effort) {
+  demand(typeof key === 'string' && typeof effort === 'string','model');
+  if (!key) return {};
+  const route = resolveRoute(data,key);
+  demand(route && (effort === 'default' || supportsEffort(route.provider,route.model,effort)),'model');
+  const {provider,model} = route;
+  if (provider.adapter === 'openai_codex') {
+    demand(composerCodex(data)?.id === provider.id,'subscription');
+    return {model,effort,provider:'openai-codex'};
+  }
+  const keyRecord = provider.hasCredential ? vault.get(provider.id) : null;
+  demand(!provider.hasCredential || keyRecord?.apiKey,'vault');
+  return {model,effort,provider:'custom',base_url:endpoint(provider.endpoint),
+    api_mode:provider.adapter === 'anthropic' ? 'anthropic_messages' : 'chat_completions',
+    ...(keyRecord && {api_key:keyRecord.apiKey})};
+}
+
 function launchConfig(data, vault) {
   const {execution,approval} = routes(data);
   const secrets = {};
@@ -379,4 +402,4 @@ class Providers {
     if (action === 'provider.credentials') await this.refresh(p);
   }
 }
-module.exports = {Providers,editRoutes,executionEffort,launchConfig,routes,resolveRoute,catalog,endpoint};
+module.exports = {composerRoute,Providers,editRoutes,executionEffort,launchConfig,routes,resolveRoute,catalog,endpoint};

@@ -87,21 +87,32 @@ def test_child_and_receipt_share_import_transaction(context, monkeypatch):
     assert db._execute_write(lambda c: c.execute('SELECT count(*) FROM sessions').fetchone()[0]) == before
 
 
-def test_hatch_fences_active_request_process_unknown_and_foreign_anchor(context):
+def test_hatch_reads_saved_anchor_while_parent_is_running_and_rejects_foreign_anchor(context):
     co, _, server, _ = context
     record = live(server, 'parent')
-    for gate in ('running', 'request', 'process', 'unknown'):
-        record['running'] = gate == 'running'
-        server._open_requests = lambda sid: ['question'] if gate == 'request' else []
-        server._session_processes = lambda session: [{'status': 'running'}] if gate == 'process' else []
-        if gate == 'unknown':
-            co.store.write(lambda c: co.store.reserve(c, 'unknown', 'submit', 'parent', {}, status='unknown'))
-        with pytest.raises(ValueError):
-            co.hatch(hatch_request())
-    co.store.write(lambda c: c.execute("DELETE FROM agrippa_operations WHERE operation_id='unknown'"))
+    record['running'] = True
+    server._open_requests = lambda sid: ['question']
+    server._session_processes = lambda session: [{'status': 'running'}]
+    co.store.write(lambda c: co.store.reserve(c, 'unknown', 'submit', 'parent', {}, status='unknown'))
+    assert co.hatch(hatch_request())['status'] == 'complete'
+    assert record['running']
     co.store.write(lambda c: c.execute("UPDATE agrippa_anchors SET conversation_id='foreign'"))
     with pytest.raises(ValueError, match='another'):
-        co.hatch(hatch_request())
+        co.hatch({**hatch_request(), 'operation_id':'different', 'child_conversation_id':'other-child'})
+
+
+def test_cancel_unconfirmed_turn_before_resuming_and_fences_late_submit(context):
+    co, _, server, _ = context
+    co.store.write(lambda c: co.store.reserve(c, 'unknown', 'submit', 'parent', {}, status='unknown'))
+    record = live(server, 'parent')
+    record['running'] = True
+    with pytest.raises(ValueError, match='live work'):
+        co.cancel({'operation_id':'unknown','conversation_id':'parent'})
+    record['running'] = False
+    assert co.cancel({'operation_id':'unknown','conversation_id':'parent'})['status'] == 'failed'
+    assert co.cancel({'operation_id':'missing','conversation_id':'parent'})['status'] == 'failed'
+    with pytest.raises(ValueError, match='conflicts'):
+        co.submit({'operation_id':'missing','conversation_id':'parent','text':'late submission'})
 
 
 def test_admission_precedes_core_call_replay_and_restart_never_resubmits(context):
@@ -298,13 +309,15 @@ def test_revision_uses_verified_pre_submit_snapshot_and_preserves_parent(context
     assert admitted['can_revise']
     params = dict(operation_id='edit-second', parent_conversation_id='parent', child_conversation_id='edited',
                   source_operation_id='second', source_message_id='user-2', title='Edited', mode='edit')
-    rejected = co.revise({**params, 'operation_id': 'while-running'})
-    assert rejected['status'] == 'failed' and co.store.conversation('edited') is None
+    while_running = {**params, 'operation_id': 'while-running', 'child_conversation_id': 'early-edit'}
+    early = co.revise(while_running)
+    assert early['status'] == 'complete' and co.store.conversation('early-edit') is not None
+    assert co.store.operation('second')['status'] == 'running'
     db.append_message('parent-stored', 'user', content='original second')
     db.append_message('parent-stored', 'assistant', content='later parent reply')
     co.store.finish('second', 'complete', 'later parent reply')
     record.pop('_agrippa_operation')
-    assert co.revise({**params, 'operation_id': 'while-running'}) == rejected
+    assert co.revise(while_running) == early
     assert co.revise({**params, 'operation_id': 'wrong-message', 'source_message_id': 'wrong'})['status'] == 'failed'
     assert co.revise({**params, 'operation_id': 'wrong-operation', 'source_operation_id': 'previous'})['status'] == 'failed'
     result = co.revise(params)
@@ -374,3 +387,30 @@ def test_filtered_notes_only_consume_the_selected_summary_once(context):
         assert text.endswith('question')
         co.store.finish(step, 'complete')
         record.pop('_agrippa_operation')
+
+
+def test_reconcile_missing_branch_fences_delayed_creation(context):
+    coordinator, _, _, calls = context
+    query = {'operation_id': 'hatch-1'}
+    assert coordinator.operation(query)['status'] == 'not_found'
+    query['close_missing_branch'] = {'parent_id': 'parent', 'child_id': 'child'}
+    receipt = coordinator.operation(query)
+    assert receipt == {'operation_id': 'hatch-1', 'kind': 'hatch', 'conversation_id': 'child', 'status': 'failed'}
+    assert coordinator.operation(query) == receipt
+    with pytest.raises(ValueError, match='conflicts'):
+        coordinator.hatch(hatch_request())
+    assert coordinator.store.conversation('child') is None
+    assert not calls
+
+
+def test_branch_recovery_respects_existing_receipt_and_profile(context):
+    coordinator, _, _, _ = context
+    saved = coordinator.hatch(hatch_request())
+    query = {'operation_id': 'hatch-1', 'close_missing_branch': {'parent_id': 'parent', 'child_id': 'child'}}
+    assert coordinator.operation(query) == saved
+    query['operation_id'] = 'missing'
+    for parent, child in [('parent', 'child'), ('other', 'new')]:
+        query['close_missing_branch'] = {'parent_id': parent, 'child_id': child}
+        with pytest.raises(ValueError, match='cannot verify'):
+            coordinator.operation(query)
+        assert coordinator.store.operation('missing') is None

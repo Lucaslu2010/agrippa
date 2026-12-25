@@ -61,9 +61,12 @@ class NativePeer:
         return frame
 
     def call(self, suffix, **params):
+        return self.rpc('agrippa.conversation.' + suffix, **params)
+
+    def rpc(self, method, **params):
         self.number += 1
         ident = self.number
-        self.ws.send(json.dumps({'jsonrpc': '2.0', 'id': ident, 'method': 'agrippa.conversation.' + suffix, 'params': params}))
+        self.ws.send(json.dumps({'jsonrpc': '2.0', 'id': ident, 'method': method, 'params': params}))
         while True:
             frame = self.receive()
             if frame.get('id') == ident and 'method' not in frame:
@@ -398,6 +401,81 @@ def test_turn_correction_and_revision_from_first_and_later_messages(tmp_path, gu
                     assert 'corrected question' in wire and 'old second' not in wire
                     for retained in ('old first question', 'old answer', 'retained tool result', 'only inspect the footer'):
                         assert wire.count(retained) == number - 1
+            finally:
+                peer.close()
+    finally:
+        LocalModel.hold = False
+        LocalModel.release.set()
+        model.shutdown()
+        model.server_close()
+
+
+def test_managed_delegation_and_model_changes_share_the_original_turn(tmp_path, guardian_bundle):
+    LocalModel.captured_requests, LocalModel.response_queue = [], []
+    model = ThreadingHTTPServer(('127.0.0.1', 0), LocalModel)
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    base = f'http://127.0.0.1:{model.server_address[1]}'
+    config = {
+        'model': {'provider': 'custom:synthetic', 'default': 'synthetic-model', 'context_length': 128000},
+        'models_dev': {'url': base + '/catalog'},
+        'approvals': {'mode': 'manual'},
+        'auxiliary': {'title_generation': {'enabled': False}},
+        'custom_providers': [{'name': 'synthetic', 'base_url': base + '/v1', 'api_key': 'synthetic-not-secret',
+                              'api_mode': 'chat_completions', 'context_length': 128000}],
+    }
+    route = {'provider': 'custom', 'model': 'new-synthetic-model', 'base_url': base + '/v1',
+             'api_key': 'second-fixture-key', 'effort': 'high'}
+    try:
+        with running_runtime(tmp_path, bundle=guardian_bundle, config=config) as (home, token, port):
+            peer = NativePeer(token, port)
+            try:
+                peer.call('open', conversation_id='delegation-chat')
+                LocalModel.hold = True
+                LocalModel.started.clear()
+                LocalModel.release.clear()
+                LocalModel.response_queue = [
+                    _tc_resp('delegate_task', json.dumps({'goal': 'Return a fixture result', 'context': 'Use no tools.'})),
+                    _text_resp('Child finished'), _text_resp('Parent used the child result'),
+                ]
+                intent = {'conversation_id': 'delegation-chat', 'operation_id': 'delegation-op',
+                          'message_id':'original-message', 'text': 'Delegate one task and report the result.'}
+                receipt = peer.call('submit', **intent)
+                assert receipt['status'] == 'running' and receipt['can_revise']
+                assert LocalModel.started.wait(10)
+                rewind = peer.call('revise', parent_conversation_id='delegation-chat', child_conversation_id='rewound',
+                                   source_operation_id='delegation-op', source_message_id='original-message',
+                                   mode='rewind', title='Rewind while parent is active', operation_id='rewind-op')
+                assert rewind['status'] == 'complete'
+                assert peer.call('operation',operation_id='delegation-op')['status'] == 'running'
+                assert peer.call('route', conversation_id='delegation-chat', route={**route,'revision':2})['accepted']
+                assert peer.call('route', conversation_id='delegation-chat', route={**route,'revision':1,'effort':'low'})['accepted']
+                LocalModel.hold = False
+                LocalModel.release.set()
+                done = peer.event('message.complete')['payload']
+                peer.event('session.info')
+                assert done['status'] == 'complete'
+                assert done['agrippa']['operation_id'] == 'delegation-op'
+                assert done['text'] == 'Parent used the child result'
+                requests = [r for r in LocalModel.captured_requests if r.get('messages')]
+                assert requests[0]['model'] == 'synthetic-model'
+                assert requests[-1]['model'] == route['model']
+                assert requests[-1]['reasoning_effort'] == 'high'
+                assert any('Child finished' in str(m.get('content')) for m in requests[-1]['messages'] if m['role'] == 'tool')
+                children = peer.rpc('agrippa.workspace.subagents', conversation_id='delegation-chat')['subagents']
+                assert len(children) == 1
+                transcript = peer.rpc('agrippa.workspace.subagents', conversation_id='delegation-chat',
+                                      subagent_id=children[0]['id'])
+                assert [m['text'] for m in transcript['messages'] if m['role'] == 'assistant'] == ['Child finished']
+                peer.call('open', conversation_id='other-chat')
+                assert peer.rpc('agrippa.workspace.subagents', conversation_id='other-chat')['subagents'] == []
+                LocalModel.response_queue = [_text_resp('Follow-up complete')]
+                followup = {**intent, 'operation_id': 'followup', 'text': 'Follow up.',
+                            'desktop_route': {**route, 'revision':3, 'effort': 'low'}}
+                assert peer.call('submit', **followup)['status'] in ('running','complete')
+                assert peer.event('message.complete')['payload']['agrippa']['operation_id'] == 'followup'
+                assert LocalModel.captured_requests[-1]['reasoning_effort'] == 'low'
+                with sqlite3.connect(home / 'state.db') as db:
+                    assert all('second-fixture-key' not in row[0] for row in db.execute('SELECT intent FROM agrippa_operations'))
             finally:
                 peer.close()
     finally:

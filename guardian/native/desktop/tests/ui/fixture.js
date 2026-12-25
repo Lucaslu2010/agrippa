@@ -211,6 +211,9 @@
         break;
       }
       case 'provider.connect': if (provider) { provider.authCode = 'DEMO-ONLY'; provider.authURL = 'https://example.test/synthetic-sign-in'; } break;
+      case 'composer.route':
+        if (session?.id === payload.sessionID) Object.assign(session,{composerModel:payload.model,composerEffort:payload.effort});
+        break;
       case 'model.select':
         currentState.preferences.singleModelMode = payload.single;
         if (payload.single) currentState.preferences.singleModel = payload.model || currentState.preferences.singleModel || currentState.modelHierarchy[0];

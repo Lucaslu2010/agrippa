@@ -56,7 +56,7 @@ async function createDesktopWindow({root,paths,icon,storage=safeStorage}) {
     try {
       const clock = await systemClock(app.getSystemLocale());
       if (win.isDestroyed() || JSON.stringify(clock) === JSON.stringify(desktop.ui.systemClock)) return;
-      desktop.ui.systemClock = clock;
+      desktop.sharedUI.systemClock = clock;
       if (ready) desktop.publish();
     } finally { readingClock = false; }
   };
@@ -88,7 +88,7 @@ async function createDesktopWindow({root,paths,icon,storage=safeStorage}) {
     if (closing) return;
     closing = true;
     void (async ()=>{
-      const working = desktop.ui.transition.pending || Object.values(desktop.statuses).some(status=>status.active);
+      const working = desktop.working;
       if (working && !await host.confirmQuit()) { closing = false; return; }
       browsers.close();
       await terminals.close();
