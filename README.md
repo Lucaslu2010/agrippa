@@ -6,6 +6,8 @@
 
 Agrippa runs an assistant on Windows, Linux and macOS. Use it to work in a project, investigate a question in a branch, or pick up the conversation from another screen. The name comes from **Marcus Vipsanius Agrippa**.
 
+**Edit:** I know this project is like sewn together with parts and bits from different harnesses. I admit that I can be a person who lacks ideas, but I want to say in my defence, that these harnesses that I "stole" features from are **amazing**. I use and love every single one of them. But each have their own problems, I want to build something that takes every best feature, put them together, and make it the best. 
+
 Read the [desktop and CLI build guide](guardian/native/desktop/README.md) for source-build instructions and platform limitations.
 
 ## First conversation
