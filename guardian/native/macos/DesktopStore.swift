@@ -212,6 +212,7 @@ struct AgentCapabilities: Codable {
 }
 
 struct AgentActivity: Codable, Identifiable {
+    var owner: String? = nil
     var id: String
     var tool: String
     var summary: String

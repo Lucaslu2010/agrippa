@@ -3,6 +3,7 @@
 class AgrippaChat {
   constructor(options) {
     Object.assign(this, options);
+    this.agentEnabled = false;
     this.threads = [];
     this.drafts = new Map();
     this.unsure = new Map();
@@ -26,6 +27,7 @@ class AgrippaChat {
   }
   clearDesktop() {
     this.client = this.current = this.before = null;
+    this.agentEnabled = false;
     this.threads = [];
     this.lines = [];
     this.drafts.clear();
@@ -38,6 +40,8 @@ class AgrippaChat {
   failure(error) {
     const {t} = this;
     return ({
+      agent_disabled: t('请在电脑的连接设置中开启远程智能体。','Enable remote agent access in Connection settings on your computer.'),
+      desktop_required: t('请在电脑上查看完整请求。','Review the full request on the computer.'),
       clock: t('设备时间不同步，请检查日期和时间。','Check the date and time on both devices.'),
       offline: t('电脑没有响应，请确认它仍在线。','Your computer did not respond. Check that it is online.'),
       busy: t('对话正在处理其他请求，请稍后重试。','This conversation is busy. Try again shortly.'),
@@ -98,6 +102,7 @@ class AgrippaChat {
         if (epoch !== this.epoch) return;
         if (this.deviceID !== device.id) this.clearDesktop();
         this.client = client;
+        this.agentEnabled = result.agentEnabled === true;
         this.threads = result.threads;
         this.more = result.more;
         this.current = this.threads.find(thread => thread.id === this.key) ?? null;
@@ -126,11 +131,16 @@ class AgrippaChat {
         <div class="chat-heading"><button id="back" class="link">‹ ${t('列表','Chats')}</button><h1 id="chat-title"></h1>
           <button id="reload-thread" class="link">${t('刷新','Refresh')}</button></div>
         <div id="transcript" class="transcript" tabindex="0" aria-label="${t('对话内容','Messages')}"></div>
-        <div class="chat-bottom"><p class="error" id="chat-error" role="alert"></p><p id="chat-note" role="status"></p>
+        <div class="chat-bottom">
+          <section id="agent-request" aria-live="polite" hidden></section>
+          <div class="row"><label id="agent-mode" hidden><input type="checkbox" id="agent-toggle"> ${t('使用电脑上的智能体和工具','Use desktop agent and tools')}</label>
+          <button class="link" id="stop-turn" hidden>${t('停止本轮','Stop turn')}</button></div><p class="error" id="chat-error" role="alert"></p><p id="chat-note" role="status"></p>
           <form id="composer"><textarea rows="1" id="draft" placeholder="${t('给 Agrippa 发消息','Message Agrippa')}" aria-label="${t('消息','Message')}" maxlength="16384"></textarea>
             <button type="submit" id="send" class="button">${t('发送','Send')}</button></form>
         </div>
       </div></section>`;
+    this.node('agent-toggle').onchange = () => this.composerState();
+    this.node('stop-turn').onclick = () => this.respond('stop',this.current?.turnID);
     this.node('disconnect').onclick = () => { this.destroy(); this.mount(undefined,false); };
     this.node('back').onclick = () => { this.node('chat-layout').classList.remove('reading'); this.refresh(); };
     this.node('new-chat').onclick = () => this.select(null);
@@ -158,7 +168,7 @@ class AgrippaChat {
     items.innerHTML = this.threads.map((thread,i) =>
       `<button class="thread" data-index="${i}" ${this.key === thread.id ? 'aria-current="true"' : ''}>
         <b>${esc(thread.title || t('未命名','Untitled'))}</b>
-        <small>${thread.busy ? t('处理中…','Working…') : thread.chat ? t('纯文本对话','Text chat') : t('工作会话','Work thread')}</small>
+        <small>${thread.waiting ? t('等待你处理','Needs attention') : thread.busy ? t('处理中…','Working…') : thread.chat ? t('纯文本对话','Text chat') : t('工作会话','Work thread')}</small>
       </button>`).join('') || `<p class="muted">${t('还没有对话，试试发送第一条消息。','No conversations yet. Send the first message.')}</p>`;
     items.querySelectorAll('[data-index]').forEach(button => {
       button.onclick = () => this.select(this.threads[Number(button.dataset.index)]);
@@ -176,6 +186,8 @@ class AgrippaChat {
     this.epoch++;
     this.loading = false;
     this.current = thread;
+    this.renderRequest(null);
+    this.node('agent-toggle').checked = this.unsure.get(this.key)?.action === 'agent.send' || !!(thread && !thread.chat && this.agentEnabled);
     this.before = null;
     this.lines = [];
     this.node('chat-title').textContent = thread?.title || this.t('新对话','New chat');
@@ -191,11 +203,127 @@ class AgrippaChat {
     if (show && !thread) this.node('draft').focus();
   }
 
+  renderRequest(item) {
+    const panel = this.node('agent-request');
+    // Retain answer inputs and focus while the transcript is polling.
+    // Swift's encoder can emit identical dictionaries in different key orders.
+    const signature = JSON.stringify(item || null, (_,value) =>
+      value && typeof value === 'object' && !Array.isArray(value)
+        ? Object.fromEntries(Object.keys(value).sort().map(key=>[key,value[key]])) : value);
+    if (panel.dataset.signature === signature) return;
+    panel.dataset.signature = signature;
+    panel.replaceChildren();
+    panel.hidden = !item;
+    if (!item) return;
+    const {t,esc} = this;
+    const approval = item.kind === 'approval';
+    const button = (label,action,primary=false) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = primary ? 'button' : 'button secondary';
+      b.textContent = label;
+      b.onclick = () => this.respond(action,item.id);
+      return b;
+    };
+    const name = approval ? t('命令审批','Command approval') : t('需要你的回答','Your answer is needed');
+    panel.innerHTML = `<strong>${name}</strong>${item.task ? ' · '+esc(item.task) : ''}`;
+    const actions = document.createElement('div');
+    actions.className = 'row';
+    if (approval) {
+      const command = document.createElement('pre');
+      command.textContent = item.command;
+      const reason = document.createElement('p');
+      reason.textContent = item.reason || '';
+      panel.append(reason,command);
+      actions.append(button(t('拒绝','Deny'),'deny'),button(t('允许一次','Allow once'),'approve'));
+    } else {
+      for (const [i,q] of item.questions.entries()) {
+        const group = document.createElement('fieldset');
+        group.innerHTML = `<legend>${esc(q.question)}</legend>`;
+        if (Object.hasOwn(item.answers || {},q.qid)) {
+          const saved = document.createElement('small');
+          saved.textContent = t('已回答','Answered')+' · '+(item.answers[q.qid] || t('已跳过','Skipped'));
+          group.append(saved);
+        } else {
+          for (const value of q.choices) {
+            const label = document.createElement('label');
+            const option = document.createElement('input');
+            option.type = q.multi_select ? 'checkbox' : 'radio';
+            option.name = 'choice-'+i;
+            option.value = value;
+            label.append(option,document.createTextNode(value));
+            group.append(label);
+          }
+          const answer = document.createElement('textarea');
+          answer.rows = 1;
+          answer.placeholder = t('输入回答，留空则跳过','Type an answer or leave blank to skip');
+          answer.setAttribute('aria-label',q.question);
+          group.append(answer);
+          if (!q.multi_select) {
+            group.onchange = event => { if (event.target.matches('input')) answer.value = ''; };
+            answer.oninput = () => group.querySelectorAll('input').forEach(el=>{el.checked=false;});
+          }
+        }
+        panel.append(group);
+      }
+      const submit = button(t('提交回答','Submit answers'),'answer',true);
+      submit.onclick = () => {
+        const groups = panel.querySelectorAll('fieldset');
+        const answers = Object.fromEntries(item.questions.map((q,i)=>{
+          const group = groups[i];
+          const values = Array.from(group.querySelectorAll('input:checked'),el=>el.value);
+          const text = group.querySelector('textarea')?.value.trim();
+          if (text) values.push(text);
+          const value = q.multi_select && values.length ? JSON.stringify(values) : values[0] || '';
+          return [q.qid,Object.hasOwn(item.answers || {},q.qid) ? item.answers[q.qid] : value];
+        }));
+        this.respond('answer',item.id,answers);
+      };
+      actions.append(submit);
+    }
+    panel.append(actions);
+  }
+
+  async respond(action,requestID,answers) {
+    if (!this.connected || !this.agentEnabled || this.sending || !this.current) return;
+    const epoch = ++this.epoch;
+    this.loading = false;
+    this.sending = true;
+    clearTimeout(this.timer);
+    this.composerState();
+    try {
+      await this.client.call({action:'agent.'+action,session:this.key,requestID,answers},this.abort.signal);
+      if (this.epoch === epoch) this.renderRequest(null);
+    } catch (error) {
+      this.showFailure(error,epoch);
+      if (epoch === this.epoch && !['changed','agent_disabled'].includes(error.message)) {
+        this.sending = false;
+        this.composerState();
+        this.schedule();
+        return;
+      }
+    } finally {
+      if (epoch === this.epoch && this.sending) {
+        this.sending = false;
+        this.composerState();
+        await this.refresh();
+      }
+    }
+  }
+
+  get agentMode() {
+    return this.agentEnabled && !this.current?.chat && this.node('agent-toggle').checked;
+  }
   composerState() {
     const {t} = this;
     const draft = this.node('draft');
     const busy = this.current?.busy;
-    const fork = this.current && !this.current.chat;
+    const fork = this.current && !this.current.chat && !this.agentMode;
+    this.node('agent-mode').hidden = !this.agentEnabled || !!this.current?.chat || !!busy;
+    this.node('agent-toggle').disabled = this.sending || this.unsure.has(this.key);
+    this.node('stop-turn').hidden = !this.agentEnabled || !this.current?.turnID;
+    this.node('stop-turn').disabled = this.sending;
+    this.node('agent-request').inert = this.sending;
     const retry = this.unsure.has(this.key);
     const disabled = this.sending || busy || !draft.value.trim();
     draft.readOnly = this.sending;
@@ -204,6 +332,7 @@ class AgrippaChat {
     this.node('send').textContent = this.sending ? t('发送中…','Sending…')
       : retry ? t('重试','Retry') : fork ? t('另开对话','Continue in chat') : t('发送','Send');
     this.node('chat-note').textContent = busy ? t('正在等待电脑完成回复…','Waiting for your computer to finish…')
+      : this.agentMode ? t('使用电脑的工具和权限，在原对话中执行任务。','Uses the computer’s tools and permissions in this conversation.')
       : fork ? t('发送将新建纯文本对话，使用最近 20 轮以内的对话，过长内容会节选。不会执行工具或修改原会话。',
         'Continue in a new text chat with up to 20 recent turns. Long replies may be excerpted. No tools or changes to the original thread.')
       : t('纯文本对话 · 使用所连接电脑的模型','Text only · Uses your computer’s model');
@@ -258,7 +387,9 @@ class AgrippaChat {
         header.append(copy);
       }
       const body = document.createElement('div');
-      body.textContent = line.text || (line.state === 'streaming' ? '…' : '');
+      const text = line.text || (line.state === 'streaming' ? '…' : '');
+      if (user) body.textContent = text;
+      else body.innerHTML = AgrippaMath.text(text);
       item.append(header,body);
       if (line.state === 'interrupted') {
         const hint = document.createElement('small');
@@ -290,6 +421,7 @@ class AgrippaChat {
   }
   showFailure(error,epoch) {
     if (epoch !== this.epoch || error.name === 'AbortError') return;
+    if (['changed','agent_disabled','desktop_required','unavailable'].includes(error.message)) this.renderRequest(null);
     const message = this.failure(error);
     this.node('chat-error').textContent = message;
     this.node('rail-status').textContent = message;
@@ -308,6 +440,12 @@ class AgrippaChat {
     try {
       const result = await this.client.call({action:'list',offset:more ? this.threads.length : 0},this.abort.signal);
       if (epoch !== this.epoch) return;
+      this.agentEnabled = result.agentEnabled === true;
+      if (!this.agentEnabled) {
+        this.node('agent-toggle').checked = false;
+        this.renderRequest(null);
+      }
+      this.composerState();
       if (more) {
         this.threads.push(...result.threads.filter(item => !this.threads.some(t => t.id === item.id)));
         this.more = result.more;
@@ -324,13 +462,20 @@ class AgrippaChat {
       this.list();
       if (!this.current || more) return;
       const thread = this.threads.find(t => t.id === this.key);
-      if (thread && this.lines.length && thread.revision === this.current.revision && !thread.busy && !this.current.busy) {
+      if (thread && this.lines.length && thread.revision === this.current.revision && !thread.busy && !this.current.busy && !thread.waiting && !this.current.waiting) {
         this.current = thread;
         this.node('chat-title').textContent = thread.title;
         return;
       }
       const response = await this.client.call({action:'read',session:this.key},this.abort.signal);
       if (epoch !== this.epoch) return;
+      let item;
+      if (this.agentEnabled && response.thread.waiting) {
+        const details = await this.client.call({action:'agent.inspect',session:this.key},this.abort.signal);
+        if (epoch !== this.epoch) return;
+        item = details.interaction;
+      }
+      this.renderRequest(item);
       this.current = response.thread;
       this.node('chat-title').textContent = this.current.title;
       this.before = response.before;
@@ -358,9 +503,9 @@ class AgrippaChat {
     this.composerState();
     this.node('chat-error').textContent = '';
     const messageID = this.unsure.get(key)?.messageID ?? crypto.randomUUID();
-    this.unsure.set(key,{messageID,text});
+    const action = this.unsure.get(key)?.action || (this.agentMode ? 'agent.send' : this.current && !this.current.chat ? 'continue' : 'send');
+    this.unsure.set(key,{messageID,text,action});
     try {
-      const action = this.current && !this.current.chat ? 'continue' : 'send';
       const reply = await this.client.call({action, session:this.current?.id, revision:this.current?.revision, text, messageID}, this.abort.signal);
       if (epoch !== this.epoch) return;
       this.drafts.delete(key);

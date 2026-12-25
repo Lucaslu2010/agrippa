@@ -39,10 +39,24 @@ function copyToDraft(id,index) {
 }
 function revisionBlock(row, mode) {
   if (!row || row !== active() || task()) return localText('Return to this conversation first.','请先返回这条对话。');
-  if (conversationBusy(row)) return localText('Wait for the turn to finish or cancel it first.','等本轮完成，或先取消本轮。');
-  if (list(row.followUps?.items).length) return tr('Resume or remove the paused messages first.');
-  if (mode !== 'rewind' && !currentModel()) return tr('Choose an available model before sending.');
-  return executionBlockReason() || (mode==='rewind' ? '' : modelSignInReason());
+  if (mode === 'resend' && conversationBusy(row) && !queueTarget(row))
+    return localText('Check or cancel the previous turn before resending in this chat.','请先检查或取消上一轮，再在此对话中重发。');
+  if (mode === 'resend' && list(row.followUps?.items).length >= 8)
+    return tr('Queue full. Remove a message to make room.');
+  if (mode !== 'rewind' && mode !== 'edit' && !currentModel() && !row.composerModel)
+    return tr('Choose an available model before sending.');
+  return executionBlockReason();
+}
+function savedBoundary(row,message) {
+  // Only the prefix and the selected row identify the branch. A later
+  // streaming response or a newly queued message can change independently.
+  const end = list(row?.messages).findIndex(item=>item.id===message?.id);
+  if (end < 0) return '';
+  return JSON.stringify(row.messages.slice(0,end+1).map(item=>[
+    item.id,item.role,item.text,item.completion,item.operationID,
+    [item.canonicalAnchor?.anchorID,item.canonicalAnchor?.conversationID,item.canonicalAnchor?.operationID],
+    list(item.attachments).map(file=>[file.path,file.size,file.sha256]),
+  ]));
 }
 function revisable(row,message) {
   return !!(row?.canonicalBinding && !row.textOnly && !row.archived && message?.role === 'user' &&
@@ -80,7 +94,7 @@ function openRevision(sessionID,messageID,mode) {
   rememberFocus();
   const id = operationID();
   revisionDialog = {sessionID,messageID,mode,message,expectedRevision:row.transcriptRevision,operationID:id,
-    files:list(message.attachments).map(item=>({...item,name:item.path.split(/[\\/]/).at(-1)})), pending:false};
+    boundary:savedBoundary(row,message),files:list(message.attachments).map(item=>({...item,name:item.path.split(/[\\/]/).at(-1)})), pending:false};
   render();
   const editor = document.getElementById('revision-prompt');
   if (editor) {
@@ -94,11 +108,20 @@ function revisionReason() {
   const dialog = revisionDialog;
   if (dialog.pending) return localText('Saving…','保存中…');
   const row = active();
-  if (row?.id !== dialog.sessionID || row?.transcriptRevision !== dialog.expectedRevision ||
+  if (row?.id !== dialog.sessionID || savedBoundary(row,dialog.message) !== dialog.boundary ||
+      (dialog.mode === 'resend' && !queueTarget(row) && row.transcriptRevision !== dialog.expectedRevision) ||
       !revisable(row,row?.messages.find(m=>m.id===dialog.messageID)))
     return localText('Conversation changed. Reopen the message to review it.','对话有变化，请重新打开这条消息核对。');
   if (dialog.mode === 'edit' && previewPending(dialog.files)) return tr('Preparing preview…');
+  if (dialog.mode === 'rewind' && dialog.restoreMode && dialog.restoreMode !== 'chat' && projectWorkRunning(row))
+    return projectError('busy');
   return revisionBlock(row,dialog.mode);
+}
+function projectWorkRunning(row) {
+  return state.sessions.some(other=>other.workspacePath === row?.workspacePath && conversationBusy(other));
+}
+function revisionStartsDraft(row) {
+  return conversationBusy(row) || !currentModel() && !row?.composerModel || !!modelSignInReason();
 }
 function revisionMarkup() {
   const {mode, message, files, operationID:id, pending, error} = revisionDialog;
@@ -122,14 +145,25 @@ function revisionMarkup() {
     ${mode === 'resend' ? '' : `<p class="caption">${localText('Versions use the same project files. Switching chats keeps your files as they are.','各版本共用项目文件，切换对话不会改动文件。')}</p>`}
     ${attachmentNote ? `<p class="caption">${esc(attachmentNote)}</p>` : ''}
     ${block || error ? `<p class="disabled-reason" role="${pending?'status':'alert'}">${esc(block||error)}</p>` : ''}</div>`;
-  const label = revisionTitle(mode);
+  const draftOnly = ['edit','regenerate'].includes(mode) && revisionStartsDraft(active());
+  const queued = mode === 'resend' && !!queueTarget(active());
+  const label = draftOnly ? localText('Open as draft','另开草稿') : queued ? localText('Queue resend','排队重发') : revisionTitle(mode);
+  const explanation = draftOnly ? localText('This version opens with a draft you can send.','新版会打开一份可发送的草稿。') : '';
   const footer = uiButton(pending ? tr('Close') : tr('Cancel'),'closeDialog')+
     uiButton(pending ? tr('Sending…') : label,'commitRevision',[],'primary',block?'disabled':'');
-  return dialogMarkup(revisionTitle(mode),body,footer);
+  return dialogMarkup(revisionTitle(mode),body+(explanation ? panelHint(explanation) : ''),footer);
 }
 function commitRevision() {
   if (!revisionDialog || revisionReason()) return;
-  const {sessionID,messageID,mode,operationID,expectedRevision,message} = revisionDialog;
+  const {sessionID,messageID,mode,operationID,message} = revisionDialog;
+  const expectedRevision = active().transcriptRevision;
+  const predecessor = mode === 'resend' && queueTarget(active());
+  if (predecessor) {
+    const posted = send('message.queue',{sessionID,after:predecessor,itemID:operationID,text:message.text,
+      ...attachmentPayload(list(message.attachments))});
+    if (posted) { clearRevision(); render(); }
+    return;
+  }
   let restore;
   if (mode==='rewind' && revisionDialog.restoreMode && revisionDialog.restoreMode!=='chat') {
     restore=selectedRestore(revisionDialog);
@@ -141,6 +175,7 @@ function commitRevision() {
   const text = edit ? edit.text : mode === 'rewind' ? originalText(message) : message.text;
   revisionDialog.pending = true;
   const posted = send('conversation.revise',{sessionID,messageID,mode,operationID,expectedRevision,text,
+    ...(['edit','regenerate'].includes(mode) && revisionStartsDraft(active()) ? {draftOnly:true} : {}),
     ...(restore?{restore}:{}),...attachmentPayload(edit?.files || [])});
   if (!posted && revisionDialog) { revisionDialog.pending=false; render(); }
 }

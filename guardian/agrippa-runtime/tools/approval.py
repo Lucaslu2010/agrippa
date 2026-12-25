@@ -1127,7 +1127,8 @@ def _tirith_scan(command: str) -> dict:
 
 def check_all_command_guards(command: str, env_type: str,
                              approval_callback=None,
-                             has_host_access: bool = False) -> dict:
+                             has_host_access: bool = False, *,
+                             readonly_python: bool = False) -> dict:
     """Run all pre-exec security checks and return a single approval decision. Tirith and
     dangerous-command findings are presented as ONE combined approval request, so a gateway
     force=True replay cannot bypass one check when only the other was shown to the user.
@@ -1174,6 +1175,9 @@ def check_all_command_guards(command: str, env_type: str,
             warnings.append((tirith_key, _format_tirith_description(tirith_result), True))
     if is_dangerous and not is_approved(session_key, pattern_key):
         warnings.append((pattern_key, description, False))
+    if (readonly_python and approval_mode == "smart" and tirith_result["action"] == "allow"
+            and pattern_key in {"script execution via heredoc", "script execution via -e/-c flag"}):
+        return {**_approved(), "readonly_python": True}
     if not warnings:
         return _approved()
 

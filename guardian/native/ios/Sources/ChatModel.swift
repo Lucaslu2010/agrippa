@@ -7,6 +7,8 @@ func words(_ chinese: String, _ english: String) -> String {
 
 func message(for error: Error) -> String {
     switch (error as? ServiceIssue)?.error {
+    case "agent_disabled": return words("请在电脑连接设置中开启远程智能体。", "Enable remote agent access in Connection settings on your computer.")
+    case "desktop_required": return words("请在电脑上查看完整请求。", "Review the full request on your computer.")
     case "expired": return words("登录已过期，请重新登录。", "Your session expired. Sign in again.")
     case "credentials": return words("用户名或密码不正确。", "Check your username and password.")
     case "store": return words("暂时无法使用钥匙串。请解锁设备后再试。", "Could not access Keychain. Unlock this device and retry.")
@@ -43,7 +45,11 @@ final class ChatModel {
     private(set) var warning: String?
     private(set) var jump = 0
     private var drafts: [String: String] = [:]
-    private var retries: [String: (id: String, text: String)] = [:]
+    private var retries: [String: (id: String, text: String, action: String)] = [:]
+    private(set) var agentEnabled = false
+    private(set) var interaction: CompanionInteraction?
+    var useAgent = false
+    var agentMode: Bool { agentEnabled && current?.chat != true && useAgent }
 
     @ObservationIgnored private let transport: MobileTransport
     @ObservationIgnored private let storage: SessionStorage
@@ -85,6 +91,10 @@ final class ChatModel {
     private func fail(_ error: Error, at epoch: Int) {
         guard generation == epoch, !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return }
         if let issue = error as? ServiceIssue {
+            if ["changed","unavailable","desktop_required","agent_disabled"].contains(issue.error) {
+                interaction = nil
+            }
+            if issue.error == "agent_disabled" { agentEnabled = false; useAgent = false }
             if issue.error == "expired" {
                 reset()
                 try? storage.clear()
@@ -169,6 +179,9 @@ final class ChatModel {
         lines = []
         drafts = [:]
         retries = [:]
+        agentEnabled = false
+        useAgent = false
+        interaction = nil
         before = nil
         reading = false
         more = false
@@ -222,6 +235,7 @@ final class ChatModel {
         if let error = result.error { throw ServiceIssue(error) }
         guard let list = result.threads else { throw ServiceIssue("invalid_response") }
         host = device
+        agentEnabled = result.agentEnabled == true
         threads = list
         more = result.more == true
         stage = .inbox
@@ -241,6 +255,8 @@ final class ChatModel {
         guard stage == .inbox, !sending else { return }
         invalidate()
         current = thread
+        interaction = nil
+        useAgent = retries[threadID].map { $0.action == "agent.send" } ?? (thread?.chat == false && agentEnabled)
         reading = true
         lines = []
         before = nil
@@ -259,6 +275,8 @@ final class ChatModel {
             let result = try await call(CompanionRequest(action: "list", offset: moreThreads ? threads.count : 0))
             guard epoch == generation else { return }
             guard let page = result.threads else { throw ServiceIssue("invalid_response") }
+            agentEnabled = result.agentEnabled == true
+            if !agentEnabled { interaction = nil; useAgent = false }
             let incoming = Set(page.map(\.id))
             if moreThreads {
                 let existing = Set(threads.map(\.id))
@@ -302,7 +320,7 @@ final class ChatModel {
             if !retry, warning != nil { warning = nil }
             guard let selected = current else { return }
             if let updated = page.first(where: { $0.id == selected.id }), !lines.isEmpty,
-               !updated.busy, !selected.busy, updated.revision == selected.revision {
+               !updated.busy, !selected.busy, updated.waiting != true, selected.waiting != true, updated.revision == selected.revision {
                 if updated != selected { current = updated }
                 return
             }
@@ -311,6 +329,12 @@ final class ChatModel {
             guard let info = reply.thread, info.id == selected.id, let messages = reply.messages else {
                 throw ServiceIssue("invalid_response")
             }
+            if agentEnabled && info.waiting == true {
+                let details = try await call(CompanionRequest(action:"agent.inspect",session:selected.id))
+                guard generation == epoch else { return }
+                if interaction?.id != details.interaction?.id { jump += 1 }
+                interaction = details.interaction
+            } else { interaction = nil }
             // Reading a thread outside the first page still needs a visibility
             // check. An unchanged revision must not discard loaded older pages.
             if !lines.isEmpty, info.revision == selected.revision, !info.busy, !selected.busy {
@@ -346,6 +370,25 @@ final class ChatModel {
         } catch { fail(error, at: epoch) }
     }
 
+    func respond(_ action: String, id: String, answers: [String:String]? = nil) async {
+        guard stage == .inbox, agentEnabled, !sending, let current,
+              action == "stop" ? current.turnID == id : interaction?.id == id else { return }
+        invalidate()
+        let epoch = generation
+        sending = true
+        do {
+            _ = try await call(CompanionRequest(action:"agent." + action, session:current.id, requestID:id, answers:answers))
+            guard epoch == generation else { return }
+            interaction = nil
+            sending = false
+            await refresh()
+        } catch {
+            guard epoch == generation else { return }
+            sending = false
+            fail(error, at:epoch)
+        }
+    }
+
     func send() async {
         guard canSend else { return }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -354,15 +397,16 @@ final class ChatModel {
         let epoch = generation
         sending = true
         let identifier = retries[threadID]?.id ?? UUID().uuidString.lowercased()
-        retries[threadID] = (identifier, text)
-        let request = CompanionRequest(action: current?.chat == false ? "continue" : "send",
+        let action = retries[threadID]?.action ?? (agentMode ? "agent.send" : current?.chat == false ? "continue" : "send")
+        retries[threadID] = (identifier, text, action)
+        let request = CompanionRequest(action: action,
                                        session: current?.id, revision: current?.revision,
                                        text: text, messageID: identifier)
         defer { if epoch == generation { sending = false } }
         do {
             let reply = try await call(request)
             guard epoch == generation else { return }
-            guard let next = reply.thread, next.chat else { throw ServiceIssue("invalid_response") }
+            guard let next = reply.thread, next.chat == (action != "agent.send") else { throw ServiceIssue("invalid_response") }
             drafts[threadID] = nil
             retries[threadID] = nil
             threads.removeAll { $0.id == next.id }

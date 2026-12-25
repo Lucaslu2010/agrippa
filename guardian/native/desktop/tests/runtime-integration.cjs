@@ -55,8 +55,17 @@ async function run() {
     assert.equal(current().followUps.items.length,1);
     assert.equal(current().title,'第一条消息');
     assert.equal(current().messages.filter(m=>m.timestampMs).length,1);
+    const original = app.engine;
+    await act('connection.setMode',{mode:'connected'});
+    assert.equal(state.sessions.length,0);
     model.release();
+    await until(()=>model.calls.length >= 2,'background queue processing',60000);
+    assert.equal(state.conversationIntents.length,0);
+    await act('connection.setMode',{mode:'localOnly'});
+    assert.equal(app.engine,original);
+    assert.equal(current().id,sessionID);
     await idle();
+    console.log('PASS local runtime and queued follow-up survive profile switch');
     assert.equal(model.calls.length,2);
     assert.deepEqual(model.calls.map(call=>call.reasoning_effort),['high','high']);
     const stamps = current().messages.map(m=>m.timestampMs);
@@ -180,6 +189,10 @@ async function run() {
       return state.pendingQuestions.find(card=>card.gatewaySessionID === current().id);
     },'clarification question',60000);
     assert.equal(promptCard.questions[0].question,question.question);
+    await act('connection.setMode',{mode:'connected'});
+    assert.deepEqual(state.pendingQuestions,[]);
+    await act('connection.setMode',{mode:'localOnly'});
+    assert.equal(state.pendingQuestions[0].id,promptCard.id);
     await act('clarify.answer',{sessionID:current().id,id:promptCard.id,answers:{[promptCard.questions[0].qid]:'底部'}});
     await idle();
     assert.equal(model.calls.length,beforeQuestion + 2);

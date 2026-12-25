@@ -88,6 +88,31 @@ async function fixture(t,request = async () => ({data:[{id:'local/model'}]})) {
   return {root,runtime,output,open,send,configure};
 }
 
+test('Electron keeps an unresolved operation in its profile across a switch',async t=>{
+  const {open,output,runtime,send,configure} = await fixture(t);
+  const app = await open();
+  await configure('');
+  const sessionID = app.history.selectedSessionID;
+  await send('message.send',{sessionID,text:'Check the marginal benefit'});
+  await tick();
+  const job = app.history.conversationIntents.at(-1);
+  job.status = 'unknown';
+  app.publish();
+  assert.match(output.ui.transition.busyReason,/saved conversation operations/);
+  await send('connection.setMode',{mode:'connected'});
+  assert.equal(output.state.conversationIntents.length,0);
+  await send('connection.setMode',{mode:'localOnly'});
+  assert.equal(app.history.conversationIntents.at(-1),job);
+  assert.equal(app.data.mode,'localOnly');
+  runtime.complete(job.id);
+  await tick();
+  await send('conversation.reconcile',{operationID:job.id});
+  assert.equal(job.status,'complete');
+  assert.equal(output.ui.transition.busyReason,null);
+  await send('connection.setMode',{mode:'connected'});
+  assert.equal(app.data.mode,'connected');
+});
+
 test('nested requests use the confirmed anchor once and never run on failed or cancelled turns',async t => {
   for (const outcome of ['failed','cancelled','complete']) {
     const {open,configure,send,runtime} = await fixture(t);
@@ -293,7 +318,7 @@ test('a text-only conversation preserves copied timestamps and keeps them out of
   t.mock.method(Date,'now',()=>now);
   const answer = Promise.withResolvers();
   let request;
-  app.runtime = async () => ({call:async (_method,params) => {
+  app.active.runtime = async () => ({call:async (_method,params) => {
     request = params;
     return answer.promise;
   }});
@@ -340,7 +365,7 @@ test('a Guardian takeover replaces a default title when it saves the recovered t
     'session.history':{messages:[{role:'assistant',text:'Earlier answer'},
       {role:'user',text:'## Recovered topic\nLonger details'}]},
   };
-  app.engine = {call:async method=>results[method],stop(){}};
+  app.active.engine = {call:async method=>results[method],stop(){}};
   await new WorkspaceSync(app).recover(app.engine,id);
   assert.equal(output.state.sessions.find(row=>row.id === id).title,'Recovered topic');
   const saved = JSON.parse(readFileSync(join(root,'desktop.json'),'utf8')).profiles['account-fixture'].sessions[0];
@@ -373,7 +398,7 @@ test('takeover adds timestamps only to an exact transcript prefix and keeps its 
         {role:'assistant',text:matches ? 'Answer':'Different answer',timestamp:1_800_000_000.250},
       ]},
     };
-    app.engine = {call:async method=>results[method],stop(){}};
+    app.active.engine = {call:async method=>results[method],stop(){}};
     const transcriptRevision = row.transcriptRevision;
     await new WorkspaceSync(app).recover(app.engine,row.id);
     const restored = output.state.sessions[0];
@@ -515,6 +540,34 @@ test('a command prompt must be resolved for its own conversation',async t => {
   await send('command.reject',{id:output.state.pendingApprovals[0].id});
   assert.deepEqual(runtime.response,{id:'rpc',result:{choice:'deny'}});
   assert.equal(output.state.pendingApprovals.length,0);
+});
+
+test('approving shown commands sends one-time replies only for the reviewed requests',async t => {
+  const {runtime,output,send,configure} = await fixture(t);
+  const replies = [];
+  runtime.reply = (id,result) => replies.push({id,result});
+  await configure();
+  const sessionID = output.state.selectedSessionID;
+  await send('message.send',{sessionID,text:'Review my project'});
+  await tick();
+  const request = (id,command) => runtime.emit('approval',{rpcID:id,session_id:sessionID,request_id:id,command});
+  request('first','pwd');
+  request('second','git status');
+  const ids = output.state.pendingApprovals.map(prompt => prompt.id);
+  request('later','git diff');
+  const later = output.state.pendingApprovals[2].id;
+
+  await assert.rejects(send('command.approveShown',{sessionID:'other',ids}));
+  await assert.rejects(send('command.approveShown',{sessionID,ids:[ids[0],'expired']}));
+  assert.deepEqual(replies,[]);
+  await send('command.approveShown',{sessionID,ids});
+  assert.deepEqual(replies,[
+    {id:'first',result:{choice:'once'}},
+    {id:'second',result:{choice:'once'}},
+  ]);
+  assert.deepEqual(output.state.pendingApprovals.map(prompt => prompt.id),[later]);
+  await assert.rejects(send('command.approveShown',{sessionID,ids:[ids[0],later]}));
+  assert.equal(replies.length,2);
 });
 
 test('restored history uses only visible text and never invents executable anchors', () => {
@@ -1093,4 +1146,188 @@ test('status exposes a file name and a bounded context measurement without raw a
   await send('message.send',{sessionID,text:'new turn'});
   await tick();
   assert.deepEqual(output.state.contextUsage,{});
+});
+
+test('busy conversations keep version drafts, route changes and follow-ups recoverable', async t=>{
+  const {runtime,output,send,configure,open} = await fixture(t);
+  const app = await open();
+  const model = await configure('');
+  const sessionID = output.state.selectedSessionID;
+  await send('message.send',{sessionID,text:'Keep working'});
+  await tick();
+  const job = app.history.conversationIntents.at(-1);
+  const originalCall = runtime.call.bind(runtime);
+  let route;
+  runtime.call = async (method,params)=>{
+    if (method==='agrippa.conversation.route') {
+      route = params;
+      return {conversation_id:sessionID,accepted:true};
+    }
+    if (method==='agrippa.conversation.operation') return {operation_id:params.operation_id,status:'not_found'};
+    return originalCall(method,params);
+  };
+  await send('conversation.reconcile',{operationID:job.id});
+  assert.equal(job.status,'running');
+  await send('composer.route',{sessionID,model,effort:'default'});
+  assert.equal(route.conversation_id,sessionID);
+  assert.equal(route.route.model,'local/model');
+
+  const parent = output.state.sessions.find(row=>row.id===sessionID);
+  assert.ok(parent.messages[0].canRevise);
+  await send('conversation.revise',{
+    sessionID,operationID:randomUUID(),messageID:parent.messages[0].id,
+    expectedRevision:parent.transcriptRevision,mode:'edit',text:'Edit while pending',
+  });
+  const version = output.state.sessions.find(row=>row.id===output.state.selectedSessionID);
+  assert.equal(version.fork.rewindDraft,'Edit while pending');
+  assert.equal(version.composerModel,model);
+  assert.equal(runtime.submitted.length,1);
+
+  await send('session.select',{id:sessionID});
+  job.status = 'cancel_requested';
+  await send('message.queue',{sessionID,after:job.id,itemID:randomUUID(),text:'Run after review'});
+  const queued = output.state.sessions.find(row=>row.id===sessionID).followUps;
+  assert.equal(queued.after,null);
+  assert.equal(queued.items.length,1);
+  await send('runtime.restart',{operationID:job.id});
+  assert.equal(job.status,'failed');
+  assert.equal(runtime.submitted.length,1);
+});
+
+test('missing edit can be reconciled after switching modes',async t => {
+  const {runtime,output,send,configure,open} = await fixture(t);
+  const app = await open();
+  await configure('');
+  const sessionID = output.state.selectedSessionID;
+  await send('message.send',{sessionID,text:'first'});
+  await tick();
+  runtime.complete(runtime.submitted[0].operation_id);
+  await tick();
+  const row = output.state.sessions[0], operationID = randomUUID();
+  const originalCall = runtime.call.bind(runtime);
+  let lookup;
+  runtime.call = async (method,params) => {
+    if (method === 'agrippa.conversation.revise') throw Error('lost');
+    if (method === 'agrippa.conversation.operation') {
+      lookup = params;
+      return {kind:'hatch',status:'failed',conversation_id:params.close_missing_branch.child_id,operation_id:operationID};
+    }
+    return originalCall(method,params);
+  };
+  await assert.rejects(send('conversation.revise',{sessionID,operationID,messageID:row.messages[0].id,
+    expectedRevision:row.transcriptRevision,mode:'edit',text:'preserve'}));
+  const job = app.history.conversationIntents.at(-1);
+  assert.equal(job.status,'unknown');
+  await send('connection.setMode',{mode:'connected'});
+  assert.equal(output.state.conversationIntents.length,0);
+  await send('connection.setMode',{mode:'localOnly'});
+  assert.equal(app.history.conversationIntents.at(-1),job);
+  await send('conversation.reconcile',{operationID});
+  assert.deepEqual(lookup.close_missing_branch,{parent_id:sessionID,child_id:job.conversationID});
+  assert.equal(job.status,'failed');
+  assert.equal(job.revisionRequest.text,'preserve');
+  assert.equal(runtime.submitted.length,1);
+  await send('connection.setMode',{mode:'connected'});
+  assert.equal(app.data.mode,'connected');
+});
+
+test('local and connected runtimes keep their own replies, pending approvals and selected history',async t=>{
+  const {Device} = require('../host/transport.cjs');
+  const {open,send,configure,output,runtime:local} = await fixture(t);
+  const app = await open();
+  const connected = new Runtime();
+  const launches = [], stopped = [];
+  for (const engine of [local,connected]) engine.stop = () => stopped.push(engine);
+  app.makeRuntime = opts => {
+    launches.push(opts);
+    return connected;
+  };
+  t.mock.method(Device.prototype,'start',function(){});
+  t.mock.method(Device.prototype,'command',async function(command,args) {
+    if (command !== 'login' && command !== 'resume') return;
+    const account = {id:'alice'}, device_id = 'device-A';
+    await this.persist({account_id:account.id,device_id,server:app.network.server});
+    this.emit('state',{status:'online',account,device_id,devices:[]});
+  });
+  await configure('');
+  const first = app.history.selectedSessionID;
+  await send('message.send',{sessionID:first,text:'local-only'});
+  await tick();
+  const localHome = app.home;
+  await send('connection.setMode',{mode:'connected'});
+  assert.equal(output.state.sessions.length,0);
+  await send('agrippa.login',{username:'alice',password:'fixture'});
+  const second = app.history.selectedSessionID;
+  assert.notEqual(app.home,localHome);
+  await send('message.send',{sessionID:second,text:'account-only'});
+  await tick();
+  assert.equal(launches[0].profile,'account-alice');
+  local.emit('approval',{session_id:first,command:'local approval',rpcID:'local-rpc'});
+  assert.equal(output.state.pendingApprovals.length,0);
+  assert.equal(output.state.selectedSessionID,second);
+  await send('connection.setMode',{mode:'localOnly'});
+  assert.equal(app.engine,local);
+  assert.equal(output.state.pendingApprovals[0].command,'local approval');
+  assert.equal(output.state.selectedSessionID,first);
+  await send('connection.setMode',{mode:'connected'});
+  assert.equal(app.engine,connected);
+  assert.equal(output.state.runtimeStatuses[second].active,true);
+  assert.equal(output.state.conversationIntents[0].status,'running');
+  assert.deepEqual(output.state.pendingApprovals,[]);
+  await send('connection.setMode',{mode:'localOnly'});
+  connected.complete(connected.submitted[0].operation_id);
+  await tick();
+  assert.equal(output.state.selectedSessionID,first);
+  assert.equal(output.state.conversationIntents[0].status,'running');
+  await send('command.reject',{id:output.state.pendingApprovals[0].id});
+  assert.equal(local.response.id,'local-rpc');
+  await send('connection.setMode',{mode:'connected'});
+  assert.equal(app.engine,connected);
+  assert.equal(app.history.selectedSessionID,second);
+  assert.equal(output.state.conversationIntents[0].status,'complete');
+  local.complete(local.submitted[0].operation_id);
+  await tick();
+  assert.equal(output.state.selectedSessionID,second);
+  assert.ok(!JSON.stringify(output.state).includes('local-only'));
+  await send('connection.setMode',{mode:'localOnly'});
+  assert.equal(app.history.selectedSessionID,first);
+  assert.equal(output.state.conversationIntents[0].status,'complete');
+  assert.ok(!JSON.stringify(output.state).includes('account-only'));
+  assert.equal(connected.submitted.length,1);
+  assert.equal(local.submitted.length,1);
+  assert.equal(stopped.length,0);
+  await app.close();
+  assert.equal(new Set(stopped).size,2);
+});
+
+test('a companion joining an existing desktop run can resolve each live request once',async t=>{
+  const {app,ask,sessionID,send,runtime,replies} = await interactive(t);
+  ask('pending-before-connect',{question:'Where?',choices:['Here','There']});
+  app.data.mode = app.ui.mode = 'connected';
+  app.ui.runtimeOwner = 'account-remote';
+  app.ui.agrippa = {account:{id:'remote'},device_id:'dev',status:'online'};
+  const call = (action,extra={})=>app.companion.request({action:'agent.'+action,session:sessionID,...extra});
+  assert.equal(call('inspect').error,'agent_disabled');
+  await send('companion.setAgent',{enabled:true});
+  assert.equal(app.companion.request({action:'list'}).threads[0].waiting,true);
+  const {interaction,thread} = call('inspect');
+  assert.equal(interaction.questions[0].question,'Where?');
+  assert.ok(thread.turnID);
+  const response = {requestID:interaction.id,answers:{q0:'Here'}};
+  assert.equal(call('answer',{...response,session:'other'}).error,'changed');
+  assert.equal(call('answer',response).thread.waiting,false);
+  assert.equal(call('answer',response).error,'changed');
+  assert.equal(replies.length,1);
+  runtime.emit('approval',{rpcID:'approval',session_id:'chat',request_id:'approval-id',command:'pwd'});
+  const approval = call('inspect').interaction;
+  assert.equal(approval.command,'pwd');
+  assert.equal(call('approve',response).error,'changed');
+  assert.equal(call('deny',{requestID:approval.id}).thread.waiting,false);
+  assert.equal(call('approve',{requestID:approval.id}).error,'changed');
+  const start = {session:undefined,text:'another task',messageID:require('node:crypto').randomUUID()};
+  const sent = call('send',start);
+  assert.ok(sent.thread?.turnID,JSON.stringify(sent));
+  assert.equal(call('send',start).thread.id,sent.thread.id);
+  await send('companion.setAgent',{enabled:false});
+  assert.equal(call('inspect').error,'agent_disabled');
 });

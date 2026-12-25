@@ -108,6 +108,10 @@ def prepare_iteration(
         from agent.nous_wire import apply_pending_wire_switch
         apply_pending_wire_switch(agent)
 
+    route_callback = getattr(agent, "_turn_route_callback", None)
+    if route_callback is not None:
+        route_callback()
+
     # Fire step_callback for gateway hooks (agent:step event).
     if agent.step_callback is not None:
         try:

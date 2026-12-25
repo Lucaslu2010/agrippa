@@ -33,11 +33,11 @@ mkdirSync(output,{recursive:true});
     await page.locator('.hero').waitFor();
     await shot('home-desktop',1370,912);
     await shot('home-phone',390,844);
-    const files = ['macos-arm64.zip','windows-x64.zip','linux-x64.tar.gz','windows-x64-cli.zip','linux-x64-cli.tar.gz']
+    const files = ['macos-arm64.zip','windows-x64.zip','linux-x64.tar.gz','macos-arm64-cli.zip','windows-x64-cli.zip','linux-x64-cli.tar.gz']
       .map(suffix=>'Agrippa-'+version+'-'+suffix);
     const downloads = process.env.AGRIPPA_TEST_DOWNLOADS;
     const release = downloads ? JSON.parse(readFileSync(join(downloads,'releases.json'),'utf8')) : {
-      version, packages: ['macos','windows','linux','windows','linux'].map((platform,index) => ({
+      version, packages: ['macos','windows','linux','macos','windows','linux'].map((platform,index) => ({
         platform, kind:index < 3 ? 'desktop':'cli', file:files[index], bytes:1024*1024*(index+1), sha256:'a'.repeat(64)
       })).concat([null, {platform:'linux',file:'other',bytes:1,sha256:'a'.repeat(64)}])
     };
@@ -54,6 +54,7 @@ mkdirSync(output,{recursive:true});
     await page.route('**/downloads/releases.json', route => route.fulfill(releasesOK ? {json:release} : {status:503, json:{}}));
     await page.locator('#top a[href="#download"]').click();
     await show('retry');
+    await show('install-command');
     assert.equal(await find('jump-cli').count(),0);
     releasesOK = true;
     await find('retry').click();
@@ -61,11 +62,11 @@ mkdirSync(output,{recursive:true});
     await links.first().waitFor();
     assert.deepEqual((await links.evaluateAll(items=>items.map(a=>a.getAttribute('href')))).sort(),files.map(file=>'/downloads/'+file).sort());
     const ordered=await page.locator('#packages [data-kind]').evaluateAll(items=>items.map(i=>[i.dataset.kind,i.dataset.platform]));
-    assert.deepEqual(ordered.map(i=>i[0]),['desktop','desktop','desktop','cli','cli']);
+    assert.deepEqual(ordered.map(i=>i[0]),['desktop','desktop','desktop','cli','cli','cli']);
     if (['linux','darwin','win32'].includes(process.platform)) assert.equal(ordered[0][1],{darwin:'macos',win32:'windows',linux:'linux'}[process.platform]);
     assert.match(await find('packages').textContent(),/Agrippa.exe/);
     assert.match(await find('packages').textContent(),/\.\/agrippa/);
-    assert.match(await find('packages').textContent(),/终端对话/);
+    assert.match(await find('packages').textContent(),/终端智能体/);
     await page.locator('#packages summary').first().click();
     await page.locator('#packages details[open] code').waitFor({state:'visible'});
     for (const item of release.packages.filter(p=>files.includes(p?.file))) {
@@ -87,7 +88,8 @@ mkdirSync(output,{recursive:true});
         await visit.route('**/downloads/releases.json',route=>route.fulfill({json:release}));
         await visit.goto(service.origin+'/#download');
         await visit.locator('#packages a[download]').first().waitFor();
-        assert.equal(await visit.locator('#packages a[download]').count(),5);
+        assert.equal(await visit.locator('#packages a[download]').count(),6);
+        assert.match(await visit.locator('#install-command').textContent(),platform === 'windows' ? /install\.ps1/ : /install\.sh/);
         if (phone) {
           assert(await visit.locator('#mobile-download a').evaluate(link=>link.getBoundingClientRect().bottom < innerHeight));
           assert.equal(await visit.locator('#packages a[download]:not(.secondary)').count(),0);
@@ -95,8 +97,7 @@ mkdirSync(output,{recursive:true});
           const cards = visit.locator('#packages [data-kind=desktop]');
           assert.equal(await cards.first().getAttribute('data-platform'),platform);
           assert.equal(await cards.first().locator('a:not(.secondary)').count(),1);
-          if (platform !== 'macos')
-            assert.equal(await visit.locator('#packages [data-kind=cli]').first().getAttribute('data-platform'),platform);
+          assert.equal(await visit.locator('#packages [data-kind=cli]').first().getAttribute('data-platform'),platform);
         }
         assert(await visit.evaluate(()=>document.body.scrollWidth <= innerWidth+1));
         await visit.screenshot({path:output+'/downloads-'+platform+'-client.png',animations:'disabled'});

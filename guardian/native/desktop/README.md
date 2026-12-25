@@ -6,9 +6,9 @@ The renderer in [GuardianUI.html](GuardianUI.html) and [GuardianUI](GuardianUI/)
 
 | System | Desktop | Included terminal |
 | --- | --- | --- |
-| Windows 10 or 11 x64 | Extract the entire ZIP. In the Agrippa folder open `Agrippa.exe`. | `.\agrippa-cli.exe chat --en` |
-| Linux x64 with a graphical session | Extract the tarball and run `./agrippa` inside Agrippa. | `./agrippa-cli chat --en` |
-| macOS 14+ on Apple silicon | Move `Agrippa.app` to Applications. | `/Applications/Agrippa.app/Contents/MacOS/agrippa-device chat --en` |
+| Windows 10 or 11 x64 | Extract the entire ZIP. In the Agrippa folder open `Agrippa.exe`. | `.\agrippa-cli.exe agent` |
+| Linux x64 with a graphical session | Extract the tarball and run `./agrippa` inside Agrippa. | `./agrippa-cli agent` |
+| macOS 14+ on Apple silicon | Move `Agrippa.app` to Applications. | `/Applications/Agrippa.app/Contents/MacOS/agrippa-device agent` |
 
 Use a normal desktop user. Keep `resources` next to the executable. On Linux the desktop needs GTK 3, NSS, graphics libraries, X11 or Wayland and Chromium sandbox support. A CJK font is needed for Chinese. Use the CLI on a headless machine. The Windows preview is unsigned. The development macOS preview has a local signature and no Apple notarization.
 
@@ -31,6 +31,12 @@ Both computers must be online and running compatible versions. Use a secure syst
 - **Adjust reasoning.** In single-model mode, choose **Effort** next to the model in the composer, or **Reasoning effort** in model settings. Choices depend on the model. Agrippa remembers each provider and model separately. **Default** clears that override. The hierarchy and approval reviewer keep their own settings. Finish the current turn before changing effort.
 - **Check a message time.** Each message shows one local time alongside its author. Hover for the date and seconds. Queued messages get a time when sent. Replies keep the time of their first visible text. Older messages without a saved time stay undated. The clock follows the system's 12- or 24-hour setting independently of the interface language.
 
+## Connection recovery and formulas
+
+Settings → Connection shows saved operations and their status checks. An unknown result is not proof that work is still running. Use **Check status**, **Cancel this turn**, or the confirmed **Restart runtime** action for a stalled turn. Restarting the application alone preserves uncertain operations.
+
+Assistant formulas use a bundled, offline KaTeX parser and semantic MathML on all desktop platforms, web chat and iPhone/iPad. Both `$…$` / `\\(…\\)` and `$$…$$` / `\\[…\\]` are supported, including text, nested fractions, roots and matrices. Code examples and user messages remain literal, copying retains the original source, and unsupported or incomplete formulas fall back to escaped source. No CDN or external font requests are needed. The terminal shows the formula source.
+
 ## Attach files and photos
 
 Drag files from Finder or your file manager onto the conversation, including the message history or input box. You can also copy the files, click the input box and paste. To attach files to a side task or a message you are editing, drop them directly on that pane or editor.
@@ -43,49 +49,67 @@ Adding a file keeps it in the draft. On **Send** or **Queue**, the local paths b
 
 ## CLI only
 
-Download the archive with `-cli` in its name. Open a terminal inside the extracted `Agrippa-CLI` folder.
+### Run the local agent
 
-| System | Chinese | English |
-| --- | --- | --- |
-| Windows | `.\Agrippa.exe chat --zh` | `.\Agrippa.exe chat --en` |
-| Linux | `./agrippa chat --zh` | `./agrippa chat --en` |
+Install Node.js 22 or later. If you use the standalone archive, install Python 3.13 with pip. The CLI can also use the Python runtime in a desktop package. On macOS it looks in `/Applications/Agrippa.app`. For another installation, set `AGRIPPA_TUI_RUNTIME` to the absolute path of `Contents/Resources/AgrippaRuntime` on macOS or `resources/runtime` on Windows and Linux.
 
-Sign in and open an online desktop that shares chat. Enter refreshes the view. Use `/older`, `/list` or `/quit`. The terminal client only reads and sends text. Writing from a work conversation creates a separate text thread with up to 20 recent complete exchanges. The selected model sees that text. Project tools and approvals stay on the desktop. A Windows, Linux or macOS desktop can host this chat.
+1. Extract the archive ending in `-cli`. Add its `Agrippa-CLI` directory to your PATH.
+2. Open a terminal in the project folder. Run `agrippa` or `agrippa agent`. The local agent needs no Agrippa account or running desktop.
+3. Run `/setup`. If no desktop runtime is available, confirm the download of the pinned Python dependencies.
+4. Use `/add-provider` to add a provider and `/model` to choose a model that supports tool calls. Use **Ctrl+U** to replace a field. The API key field hides input.
+5. Check the project path in the header. Enter a task such as `Create a file named hello.txt and verify its contents`. Your provider receives the prompt and tool results. The agent runs with your local permissions.
+
+The CLI saves conversations and settings separately in `~/.agrippa-terminal`. Set `AGRIPPA_TUI_HOME` to a separate, private folder to run a second profile. Conversation history and project paths remain readable to your operating system account.
+
+Run `/login` to sign in to Agrippa. The connected profile resumes your saved device session at startup. `/local` switches to offline work and `/connected` restores the connected profile. Use `/logout` while connected to remove your saved session. You can retry a dropped connection with `/reconnect`.
+
+The CLI encrypts provider credentials and the device session on first use. It never saves your Agrippa account password. macOS protects the vault key with Keychain, Windows uses the current user's DPAPI, and Linux uses an owner-only key under `~/.local/share/agrippa-terminal/keys`. Keep your profile at its original path and protect access to your OS account. A passphrase vault from 0.3.1 asks once before switching to automatic unlock. Esc leaves it locked. Run `/unlock` to retry. Credentials previously kept only in memory need to be entered once with `/api-key` or `/login`.
+
+### Use the keyboard
+
+Type `/` to see commands. Use the arrow keys and Enter to choose one. Type to filter long menus. Press Esc to dismiss a prompt. Press **Ctrl+J** for a new line or Page Up and Page Down to scroll. Use `//` to start a message with a literal slash.
+
+| Task | Commands |
+| --- | --- |
+| Start or resume work | `/new`, `/workspace`, `/sessions`, `/find`, `/messages`, `/goal` |
+| Choose models, tools and context | `/settings`, `/model`, `/effort`, `/route`, `/tools`, `/memory`, `/skills`, `/context` |
+| Manage providers | `/add-provider`, `/api-key`, `/refresh`, `/routing`, `/reviewers` |
+| Change preferences | `/appearance light`, `/density compact`, `/language`, `/notifications`, `/auto` |
+| Review requests | `/approvals`, `/questions` |
+| Follow a running task | `/plan`, `/activity`, `/requests`, `/steer`, `/queue`, `/stop`, `/recover` |
+| Manage versions and parallel work | `/revise`, `/branch`, `/summary`, `/tasks`, `/back`, `/worktree` |
+| Revise work | `/edit`, `/regenerate`, `/rewind`, `/resend`, `/task`, `/intervene`, `/end-task` |
+| Work with files | `/read README.md`, `/quote`, `/open`, `/reveal`, `/copy`, `/diff`, `/undo` |
+| Inspect the project | `/files`, `/search`, `/attach`, `/changes`, `/outputs`, `/history`, `/agents` |
+| Use other programs | `/terminal` opens a project shell. Type `exit` to return. `/browser` opens a URL in the system browser. |
+| Manage connected work | `/connection`, `/devices`, `/sync`, `/sync-models`, `/takeover`, `/share` |
+| See all commands or exit | `/help`, `/quit` |
+
+During a turn, Enter queues another message. Use `/steer` for a correction to the running turn. Check the full command before choosing **Allow once**. Return to a dismissed approval or question with `/requests`. **Ctrl+O** opens settings, **Ctrl+P** finds files, and **Ctrl+F** attaches a file without clearing the draft.
+
+### Use the remote text companion
+
+Run `agrippa chat --en` or `agrippa chat --zh`. Sign in to the same account as an online desktop that shares chat. Enter refreshes the view. Use `/older`, `/list` or `/quit`. Writing from a work conversation creates a separate text thread with up to 20 recent complete exchanges. The remote text companion has no local tool access.
 
 ## Build from source
 
-Run commands from the Cargo workspace root, two directories above this one. Use stable Rust, Python 3.13 with pip, curl, Node.js 22 or newer and the vendored `agrippa-runtime` source. Install the locked JavaScript dependencies with `npm ci --ignore-scripts --prefix native/desktop`. Choose fresh output directories. CI uses the same packaging commands as a local build.
+Run commands from `guardian/`, two directories above this one. Use Go 1.26 or newer, Python 3.13 with pip, curl, Node.js 22 or newer, and the bundled runtime source. Install the locked JavaScript dependencies with `npm ci --ignore-scripts --prefix native/desktop`. Choose fresh output directories.
 
 ### Windows x64
 
-Use PowerShell with the MSVC C++ build tools and Windows SDK.
-
 ```powershell
-rustup target add x86_64-pc-windows-msvc
-$target = "x86_64-pc-windows-msvc"
-$env:PYTHONUTF8 = "1"
-$env:CARGO_PROFILE_RELEASE_STRIP = "symbols"
-$env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build"
-cargo build --locked --release --target $target -p agrippa-device
-python -B scripts/package-agrippa-release.py --platform windows --out build/windows --triple $target --binary "target/$target/release/agrippa-device.exe"
+python -B scripts/package-agrippa-release.py --platform windows --out build/windows
 ```
 
 ### Linux x64
 
-Install a C toolchain with musl support, such as `musl-tools` on Debian.
-
 ```sh
-rustup target add x86_64-unknown-linux-musl
-export CARGO_PROFILE_RELEASE_STRIP=symbols
-export RUSTFLAGS="--remap-path-prefix=$HOME=/build"
-export CFLAGS_x86_64_unknown_linux_musl="-ffile-prefix-map=$HOME=/build"
-cargo build --locked --release --target x86_64-unknown-linux-musl -p agrippa-device -p agrippa-central
 python3 -B scripts/package-agrippa-release.py --platform linux --out build/linux
 ```
 
-The desktop uses a glibc Linux runtime. The standalone Linux CLI and device helper use musl. On either platform, pass `--kind cli` to build the small archive alone. This skips the Electron and Python runtime downloads. Use `--kind desktop` for just the desktop package. The [workspace guide](../../README.md#build-the-clients) covers macOS and cross-compilation.
+The Linux desktop uses a glibc runtime and a statically linked Go device helper. Pass `--kind cli` to build the standalone archive without downloading the desktop runtimes. Use `--kind desktop` to build just the desktop package. The [workspace guide](../../README.md#build-the-clients) covers macOS and cross-compilation.
 
-The desktop build checks the hashes in [locks](locks/), installs only the locked binary wheels and collects the runtime, UI, Rust helper and licenses. The initial build populates `build/downloads-cache`. Rebuild with `--offline` to reuse those inputs. Set `CARGO_NET_OFFLINE=true` if all Cargo dependencies are already cached. Never distribute the build cache or test profiles.
+The desktop build checks the hashes in [locks](locks/), installs the locked binary wheels, and collects the runtime, UI, Go helper, and licenses. The initial build populates `build/downloads-cache`. Rebuild with `--offline` after caching the required desktop artifacts and Go modules.
 
 ## Verify the packages
 
@@ -99,10 +123,10 @@ python -B scripts/test-native-desktop.py --archives build/windows
 
 ```sh
 xvfb-run -a -s "-screen 0 1366x910x24" python3 -B scripts/test-native-desktop.py \
-  --archives build/linux --central target/x86_64-unknown-linux-musl/release/agrippa-central
+  --archives build/linux --central build/server/agrippa-central
 ```
 
-The script checks both CLI copies, loads the packaged Python, exercises the host through a loopback model, and opens the production window using a separate matching Electron SDK. Screenshots go to `build/desktop-qa/`. Native CI keeps the images in `agrippa-ui-windows` and `agrippa-ui-linux` for seven days, separate from the download packages. With `--central` it also checks enrollment, snapshot changes, preview cancellation, takeover, displayed history and the next model request. The [model transfer test](../../scripts/test-agrippa-model-sync.cjs) starts separate disposable profiles. The recipient reopens its encrypted vault, selects the transferred accounts, and makes authenticated Chat Completions and Messages requests to a loopback fixture. A second key on the same URL cannot satisfy the test. Only synthetic tokens and a test keyring are used. On Linux the same check exercises the standalone CLI in a pseudo-terminal in Chinese and English. It signs in, opens a desktop, reads history, refreshes, sends two messages and exits. The account service and model run locally. Temporary profiles and project files are removed when the test exits.
+The script checks both CLI executables, loads the packaged Python, exercises the host through a loopback model, and opens the production window using a separate matching Electron SDK. Screenshots go to `build/desktop-qa/`. With `--central` it also checks enrollment, snapshot changes, preview cancellation, takeover, displayed history and the next model request. The [model transfer test](../../scripts/test-agrippa-model-sync.cjs) starts separate disposable profiles. The recipient reopens its encrypted vault, selects the transferred accounts, and makes authenticated Chat Completions and Messages requests to a loopback fixture. A second key on the same URL cannot satisfy the test. Only synthetic tokens and a test keyring are used. On Linux the same check exercises the standalone CLI in a pseudo-terminal in Chinese and English. It signs in, opens a desktop, reads history, refreshes, sends two messages and exits. The account service and model run locally. Temporary profiles and project files are removed when the test exits.
 
 To check another terminal client against a Linux desktop, supply both executable paths from the workspace root. The terminal argument must run from a POSIX pseudo-terminal. When testing Windows under Wine it can be a launcher that forwards the arguments to the extracted Windows client. This test uses the Linux bridge for the desktop and a separate account database on loopback. Run with both `--zh` and `--en` to check the prompts and console encoding.
 

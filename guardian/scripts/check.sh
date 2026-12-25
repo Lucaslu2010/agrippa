@@ -4,20 +4,27 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-echo "== Rust format =="
-cargo fmt --all -- --check
+echo "== Go format =="
+unformatted=$(gofmt -l go/cmd go/internal)
+if [[ -n "$unformatted" ]]; then
+  printf '%s\n' "$unformatted" >&2
+  exit 1
+fi
 
-echo "== Investigated security patch floors (offline, not a full advisory scan) =="
-python3 -I scripts/check-security-baseline.py
+echo "== Go vet and tests =="
+go -C go vet -mod=readonly ./...
+go -C go test -mod=readonly ./...
+
+if [[ ${1:-} == --rust-reference ]]; then
+  echo "== Rust reference checks =="
+  cargo fmt --all -- --check
+  python3 -I scripts/check-security-baseline.py
+  cargo clippy --locked --workspace --all-targets -- -D warnings
+  cargo test --locked --workspace
+fi
 
 echo "== Download verification tests (offline) =="
 python3 -I scripts/test-verify-agrippa-site.py
-
-echo "== Rust Clippy =="
-cargo clippy --locked --workspace --all-targets -- -D warnings
-
-echo "== Rust tests =="
-cargo test --locked --workspace
 
 if command -v node >/dev/null 2>&1; then
   echo "== Agrippa desktop UI tests =="

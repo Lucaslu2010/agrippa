@@ -53,11 +53,12 @@ struct AppPreferences: Codable {
     var approvalReviewerHierarchy: [String] = []
     var commandReviewerModel: String?
     var companionDisabledAccounts: Set<String> = []
+    var agentSharingAccounts: Set<String> = []
     var connectionMode: GuardianMode = .localOnly
 
     private enum CodingKeys: String, CodingKey {
         case appearance, language, density, reducedMotion, notifications, autoMode
-        case approvalReviewerHierarchy, commandReviewerModel, connectionMode, singleModelMode, singleModel, modelEfforts, companionDisabledAccounts
+        case approvalReviewerHierarchy, commandReviewerModel, connectionMode, singleModelMode, singleModel, modelEfforts, companionDisabledAccounts, agentSharingAccounts
     }
     init() {}
     init(from decoder: Decoder) throws {
@@ -74,6 +75,7 @@ struct AppPreferences: Codable {
         approvalReviewerHierarchy = try values.decodeIfPresent([String].self, forKey: .approvalReviewerHierarchy) ?? []
         commandReviewerModel = try values.decodeIfPresent(String.self, forKey: .commandReviewerModel)
         // Old, unknown, and malformed mode values must not discard the enclosing store.
+        agentSharingAccounts = try values.decodeIfPresent(Set<String>.self, forKey: .agentSharingAccounts) ?? []
         companionDisabledAccounts = try values.decodeIfPresent(Set<String>.self, forKey: .companionDisabledAccounts) ?? []
         let raw = try? values.decode(String.self, forKey: .connectionMode)
         connectionMode = raw.flatMap(GuardianMode.init(rawValue:)) ?? .localOnly

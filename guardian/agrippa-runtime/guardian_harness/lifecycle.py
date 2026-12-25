@@ -13,7 +13,7 @@ import time
 
 from guardian_harness.blocks import atomic_private, canonical, private_dir, read_private
 from guardian_harness.replication import Replicator
-from guardian_harness.workspace import Workspace, WorkspaceWatcher
+from guardian_harness.workspace import Workspace, WorkspaceCaptureLimitError, WorkspaceWatcher
 from guardian_harness.runtime_identity import can_resume, runtime_fingerprint
 from guardian_harness.recovery_lease import RecoveryLease
 
@@ -100,6 +100,10 @@ def durable_boundary(agent) -> None:
             _require_not_recovering(service, logical)
         try:
             service.checkpoint(logical)
+        except WorkspaceCaptureLimitError:
+            service.failures[logical] = 'The workspace exceeds the sync snapshot limits.'
+            agent._incremental_persistence_failed = True
+            raise RuntimeError('Agrippa sync workspace exceeds snapshot limits') from None
         except Exception:
             service.failures[logical] = 'Replication failed; execution paused before further tools.'
             agent._incremental_persistence_failed = True

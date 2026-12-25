@@ -3,14 +3,32 @@ from __future__ import annotations
 
 import logging
 import os
+from hashlib import sha256
 from pathlib import Path
 
 from pydantic import ValidationError
 
+from .blocks import private_dir
 from .project_files import Project, WorkspaceError, root_key
 
 _log = logging.getLogger(__name__)
 _PREFIX = 'agrippa.workspace.'
+
+
+def artifact_directory(coordinator, cid, *, create=False):
+    home = Path(coordinator.db.db_path).resolve().parent
+    agrippa = Path.home().resolve() / '.agrippa'
+    profile = sha256(os.fsencode(os.path.normcase(home))).hexdigest()
+    base = agrippa / 'inline-artifacts'
+    root = base / profile / sha256(cid.encode()).hexdigest()
+    if create:
+        if agrippa.is_symlink() or not agrippa.is_dir() and agrippa.exists():
+            raise WorkspaceError('path')
+        agrippa.mkdir(mode=0o700, exist_ok=True)
+        private_dir(base)
+        private_dir(root.parent)
+        return private_dir(root)
+    return root
 
 
 def bind_project(coordinator, session, row, requested):
@@ -22,6 +40,7 @@ def bind_project(coordinator, session, row, requested):
     runtime = Path(__file__).resolve().parents[1]
     if (not root.is_absolute() or root == Path(root.anchor) or root == Path.home().resolve()
             or root.is_relative_to(home) or root.is_relative_to(runtime)
+            or root.is_relative_to(Path.home().resolve() / '.agrippa')
             or Path(session['cwd']).resolve() != root):
         return
     key = root_key(root)
@@ -50,7 +69,8 @@ def project_for(coordinator, cid):
         raise WorkspaceError('unavailable')
     row = coordinator.row(cid)
     root = Path(row['cwd'])
-    if not session.get('cwd') or Path(session['cwd']).resolve() != root:
+    if (root.is_relative_to(Path.home().resolve() / '.agrippa')
+            or not session.get('cwd') or Path(session['cwd']).resolve() != root):
         raise WorkspaceError('changed')
     return Project(root, session['_agrippa_project'], Path(coordinator.db.db_path).resolve().parent)
 
@@ -66,12 +86,44 @@ def _require_idle(coordinator, project):
 
 
 def _request(coordinator, action, cid, params):
+    from tui_gateway.transport import current_transport
+
+    if current_transport() is None:
+        raise WorkspaceError('unavailable')
+    if action.startswith('artifact.'):
+        with coordinator.lock:
+            coordinator.row(cid)
+        root = artifact_directory(coordinator, cid)
+        if not root.is_dir():
+            raise WorkspaceError('path')
+        project = Project(root, root_key(root), Path(coordinator.db.db_path).resolve().parent)
+        operation = project.read if action == 'artifact.read' else project.stage
+        path = params['path']
+        if not path.startswith('artifact:'):
+            raise WorkspaceError('path')
+        result = operation(**{**params, 'path': path.removeprefix('artifact:')})
+        return {**result, 'path':path}
+    if action.startswith('home.'):
+        # Independent of the working directory. No project binding, sync, or
+        # write capability is acquired by opening the Files sidebar.
+        root = Path.home().resolve()
+        project = Project(root, root_key(root), Path(coordinator.db.db_path).resolve().parent, personal=True)
+        if action == 'home.stage':
+            return project.stage(**params)
+        if action == 'home.read':
+            return project.read(**params)
+        return project.entries(**params)
+    if action == 'subagents':
+        from .subagent_transcripts import transcripts
+        return transcripts(coordinator, cid, **params)
     with coordinator.lock:
         project = project_for(coordinator, cid)
     if action in ('list', 'search'):
         return project.entries(**params)
     if action == 'read':
         return project.read(**params)
+    if action == 'stage':
+        return project.stage(**params)
     from .project_history import History
     history = History(coordinator.store, project, cid)
     if action == 'worktree':

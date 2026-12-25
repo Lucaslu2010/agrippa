@@ -256,7 +256,8 @@ async def _run_distributed_takeover(tmp_path, guardian_bundle=None, *, canonical
         "AGRIPPA_DATABASE": str(tmp_path / "central.sqlite3"), "AGRIPPA_PUBLIC_ORIGIN": "http://127.0.0.1", "AGRIPPA_STUN_URLS": ""}
     processes, helpers, gateways = [], [], []
     try:
-        central = await asyncio.create_subprocess_exec(str(ROOT / "target/debug/agrippa-central"), env=central_env,
+        service = os.environ.get("AGRIPPA_TEST_CENTRAL") or str(ROOT / "target/debug/agrippa-central")
+        central = await asyncio.create_subprocess_exec(service, env=central_env,
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
         processes.append(central)
         await _wait_port(central_port, central)

@@ -97,7 +97,7 @@ struct AgrippaHarnessConfiguration {
         return "GUARDIAN_HARNESS_\(normalized)_API_KEY"
     }
 
-    private static func routes(keys: [String], providers: [ProviderConfig]) -> [Route] {
+    static func routes(keys: [String], providers: [ProviderConfig]) -> [Route] {
         keys.compactMap { key in
             guard let slash = key.firstIndex(of: "/") else { return nil }
             let providerID = String(key[..<slash])

@@ -1,0 +1,61 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="../crates/agrippa-central/web/style.css">
+<main id="page"></main>
+<script src="../crates/agrippa-central/web/chat.js"></script>
+<script>
+(async()=>{
+  const check=(test,label)=>{if(!test)throw Error(label)};
+  const thread={id:'open',chat:false,title:'Local task',busy:true,revision:'1',waiting:true,turnID:'turn'};
+  let interaction={kind:'question',id:'question',questions:[
+    {qid:'a',question:'Which?',choices:['A','B']},
+    {qid:'b',question:'Tags?',choices:['first','second'],multi_select:true}
+  ]};
+  const calls=[];
+  const app=new AgrippaChat({page:document.querySelector('main'),esc:s=>s,t:(_,en)=>en,
+    abort:new AbortController(),agentEnabled:true,threads:[thread],client:{device:{name:'Desktop'},async call(req){
+      calls.push(req);
+      if(req.action==='list')return {threads:[thread],agentEnabled:true};
+      if(req.action==='read')return {thread,messages:[{role:'user',text:'Started locally'}]};
+      if(req.action==='agent.inspect')return {interaction};
+      interaction=null;
+      thread.waiting=false;
+      return {thread};
+    }}});
+  app.schedule=()=>{};
+  app.threads=[thread];
+  app.agentEnabled=true;
+  app.workspace();
+  const el=s=>document.querySelector(s);
+  el('.thread').click();
+  const settle=()=>new Promise(resolve=>setTimeout(resolve,10));
+  await settle();
+  const answer=el('#agent-request textarea');
+  check(answer?.offsetWidth,'no question');
+  answer.focus();
+  answer.value='typed';
+  answer.dispatchEvent(new Event('input',{bubbles:true}));
+  answer.dispatchEvent(new Event('change',{bubbles:true}));
+  el('#agent-request input[type=checkbox]').click();
+  interaction=Object.fromEntries(Object.entries(interaction).reverse());
+  await app.refresh();
+  check(answer.isConnected && answer.value==='typed','lost draft');
+  el('#agent-request button').click();
+  await settle();
+  const sent=calls.find(r=>r.action==='agent.answer');
+  check(sent?.answers.a==='typed' && sent.answers.b==='["first"]' && sent.session==='open','wrong reply');
+  for(const action of ['approve','deny']){
+    thread.waiting=true;
+    interaction={kind:'approval',id:action,command:'echo <test> & pwd'};
+    await app.refresh();
+    check(el('#agent-request pre').textContent===interaction.command,'command changed');
+    document.querySelectorAll('#agent-request button')[action==='approve'?1:0].click();
+    await settle();
+    check(calls.some(r=>r.action==='agent.'+action && r.requestID===action),'decision missing');
+  }
+  el('#stop-turn').click();
+  await settle();
+  check(calls.some(r=>r.action==='agent.stop' && r.requestID==='turn'),'stop missing');
+  check(document.body.scrollWidth<=innerWidth+1,'horizontal overflow');
+  document.body.dataset.result='passed';
+})().catch(e=>document.body.dataset.result=String(e));
+</script>

@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import WebKit
 import UserNotifications
+import QuickLookThumbnailing
 
 final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply, WKNavigationDelegate, WKUIDelegate, UNUserNotificationCenterDelegate {
     private let credentialVault: CredentialVault
@@ -20,8 +21,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     // prompt for system authorization on a send/refresh/background path.
     private var providerSecrets: [String: String] = [:]
     private var providerCredentialEpochs: [String: String] = [:]
-    private let agrippaGateway: AgrippaGateway
-    private var interactions = AgrippaGateway.Interactions()
+    private let localGateway: AgrippaGateway
+    private let connectedGateway: AgrippaGateway
+    private var deliveryMode: GuardianMode?
+    private var runtimeMode: GuardianMode { deliveryMode ?? store.preferences.connectionMode }
+    private var backgroundDelivery: Bool { runtimeMode != store.preferences.connectionMode }
+    private var agrippaGateway: AgrippaGateway { runtimeMode == .localOnly ? localGateway : connectedGateway }
+    private var liveByOwner: [String:AgrippaGateway.Interactions] = [:]
+    private var interactions: AgrippaGateway.Interactions {
+        get { liveByOwner[runtimeOwner] ?? AgrippaGateway.Interactions() }
+        set { liveByOwner[runtimeOwner] = newValue }
+    }
+    private struct Selection {
+        let selected: String, tabs: [String], side: String?
+        init(_ store: DesktopStore) {
+            selected = store.selectedSessionID; tabs = store.openSessionIDs; side = store.selectedSideTaskID
+        }
+        func apply(to store: inout DesktopStore) {
+            store.selectedSessionID = selected; store.openSessionIDs = tabs; store.selectedSideTaskID = side
+        }
+    }
+    private var selections: [String:Selection] = [:]
+    private var foregroundSelection: Selection?
+    private func restoreSelection() {
+        selections[runtimeOwner]?.apply(to: &store)
+        normalizeSelection()
+    }
+    private func deliver(_ mode: GuardianMode, _ callback: () -> Void) {
+        guard mode != store.preferences.connectionMode else { callback(); return }
+        // The main queue serializes deliveries. Keep the foreground selection
+        // in the durable store even if a hidden branch selects a new child.
+        foregroundSelection = Selection(store)
+        deliveryMode = mode
+        selections[runtimeOwner]?.apply(to: &store)
+        defer {
+            selections[runtimeOwner] = Selection(store)
+            foregroundSelection?.apply(to: &store)
+            foregroundSelection = nil
+            deliveryMode = nil
+        }
+        callback()
+    }
+    private func stopRuntimes() { localGateway.stop(); connectedGateway.stop() }
     private let agrippaConnection: AgrippaConnection
     private var companion: CompanionHost?
     private let persistBoundary: ((DesktopStore) throws -> Void)?
@@ -37,11 +78,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private var codexVersionState: [String: String] = [:]
     private let modePolicy = GuardianModePolicy()
     private let transportFence = GuardianCallbackFence()
-    private var turnOperations: [String: UUID] = [:]
+    private var turnOperations: [String: String] = [:]
+    private var restoringMode: UUID?
     private var transportWasOnline = false
     private var transportIdentity = ""
     private var actionErrors: [(String, String)] = []
-    private lazy var conversations = ManagedConversationCoordinator(
+    private var coordinators: [String:ManagedConversationCoordinator] = [:]
+    private var conversations: ManagedConversationCoordinator {
+        if let saved = coordinators[runtimeOwner] { return saved }
+        let coordinator = makeCoordinator()
+        coordinators[runtimeOwner] = coordinator
+        return coordinator
+    }
+    private func makeCoordinator() -> ManagedConversationCoordinator {
+        ManagedConversationCoordinator(
         read: { [unowned self] in self.store },
         publish: { [unowned self] in self.store = $0 },
         persist: { [unowned self] in
@@ -54,7 +104,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             guard let environment = self.secretEnvironment(action: "conversation") else { completion(["error": "Credentials unavailable.", "not_dispatched": true]); return }
             let targets = Set(["conversation_id", "parent_conversation_id", "child_conversation_id"].compactMap { params[$0] as? String })
             let synchronized = self.store.sessions.contains { targets.contains($0.id) && $0.syncAccountID != nil }
-            self.agrippaGateway.conversationCall(method, params: params,
+            var request = params
+            if method == "agrippa.conversation.submit", let id = params["conversation_id"] as? String,
+               let row = self.store.sessions.first(where:{ $0.id == id }), let key = row.composerModel {
+                do {
+                    var route = try self.composerRoute(key, effort:row.composerEffort ?? "default")
+                    route["revision"] = row.composerRouteRevision ?? 0
+                    request["desktop_route"] = route
+                }
+                catch {
+                    self.reportActionError(action: "composer.route", message: "This conversation’s model is unavailable. Select another model.")
+                    completion(["error":"Model unavailable.", "not_dispatched":true]); return
+                }
+            }
+            self.agrippaGateway.conversationCall(method, params: request,
                 configuration: self.runtimeConfiguration(environment), environment: environment,
                 requiresConfiguration: synchronized, completion: completion)
         }, bind: { [unowned self] in self.agrippaGateway.bind(localID: $0, runtimeID: $1) },
@@ -70,11 +133,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             self.saveStore(); self.pushState(); self.accountChanged()
         }, queueContext: { [unowned self] in
             guard self.activeModel() != nil, !self.storeLoadingFailed else { return nil }
-            if self.store.preferences.connectionMode == .connected && !self.connectionReady { return nil }
+            if self.runtimeMode == .connected && !self.connectionReady { return nil }
             return self.runtimeOwner + "\n" + AgrippaHarnessConfiguration.yaml(store: self.store)
         }, checkFiles: { [unowned self] files, requireDigest, completion in
-            self.pastedFiles.verify(files.map { ($0.path, $0.size, $0.sha256) }, requireDigest: requireDigest, completion: completion)
+            let mode = self.runtimeMode, owner = self.runtimeOwner
+            self.pastedFiles.verify(files.map { ($0.path, $0.size, $0.sha256) }, requireDigest: requireDigest) { [weak self] ok in
+                self?.deliver(mode) { if self?.runtimeOwner == owner { completion(ok) } }
+            }
         })
+    }
     init(store: DesktopStore = .defaultValue, gateway: AgrippaGateway = AgrippaGateway(),
          agrippa: AgrippaConnection? = nil, credentialVault: CredentialVault = .shared,
          persist: ((DesktopStore) throws -> Void)? = nil,
@@ -91,7 +158,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                  session.finishTasksAndInvalidate()
              }.resume()
          }, codexVersionNetwork: ((URLRequest, @escaping (Data?, URLResponse?, Error?) -> Void) -> Void)? = nil) {
-        self.store = store; self.agrippaGateway = gateway
+        self.store = store; self.localGateway = gateway; self.connectedGateway = gateway.sibling()
         self.credentialVault = credentialVault
         self.agrippaConnection = agrippa ?? AgrippaConnection(credentialVault: credentialVault)
         self.persistBoundary = persist
@@ -99,8 +166,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         self.codexVersionNetworkBoundary = codexVersionNetwork ?? modelNetwork
         super.init()
     }
-    private var guardianAccount: String?
-    private var guardianDevice: String?
+    private var connectedAccount: String?
+    private var connectedDevice: String?
+    private var guardianAccount: String? {
+        get { runtimeMode == .connected ? connectedAccount : nil }
+        set { connectedAccount = newValue }
+    }
+    private var guardianDevice: String? {
+        get { runtimeMode == .connected ? connectedDevice : nil }
+        set { connectedDevice = newValue }
+    }
     private var boundToOlderCentral = false
     private var recoveryPhase = ""
     private var modelSync: [String: Any] = [:]
@@ -253,7 +328,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         acceptanceWindowObservers.forEach { NotificationCenter.default.removeObserver($0) }
         #endif
         agrippaConnection.stop()
-        agrippaGateway.stop()
+        stopRuntimes()
         pastedFiles.clear()
         projectTerminals.closeAll()
         projectBrowsers?.closeAll()
@@ -362,6 +437,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             replyHandler(["error":"unavailable"], nil)
             #else
             conversations.workspace(request) { result in
+                if result["staged_file"] != nil {
+                    guard let file = ManagedConversationCoordinator.stagedFile(result),
+                          let method = request["method"] as? String else {
+                        replyHandler(["error":"path"],nil); return
+                    }
+                    self.presentWorkspaceFile(file, method:method, id:request["sessionID"] as? String ?? "") {
+                        replyHandler($0,nil)
+                    }
+                    return
+                }
                 guard let path = result["file"] as? String, let method = request["method"] as? String else {
                     replyHandler(result,nil); return
                 }
@@ -380,6 +465,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             }
             #endif
         } else { replyHandler(nil,"Unsupported request") }
+    }
+
+    private func presentWorkspaceFile(_ file: URL, method: String, id: String,
+                                      completion: @escaping ([String:Any]) -> Void) {
+        if method == "thumbnail" {
+            let request = QLThumbnailGenerator.Request(fileAt:file, size:CGSize(width:720,height:820),
+                                                       scale:1, representationTypes:.thumbnail)
+            QLThumbnailGenerator.shared.generateBestRepresentation(for:request) { thumbnail, _ in
+                defer { ManagedConversationCoordinator.removeStagedFile(file) }
+                let data = thumbnail.flatMap { NSBitmapImageRep(cgImage:$0.cgImage).representation(using:.png, properties:[:]) }
+                DispatchQueue.main.async {
+                    var reply: [String:Any] = ["conversation_id":id]
+                    if let data { reply["data_url"] = "data:image/png;base64," + data.base64EncodedString() }
+                    completion(reply)
+                }
+            }
+            return
+        }
+        guard method == "download", let window else {
+            ManagedConversationCoordinator.removeStagedFile(file)
+            completion(["error":"unavailable"]); return
+        }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = file.lastPathComponent
+        panel.canCreateDirectories = true
+        panel.beginSheetModal(for:window) { choice in
+            guard choice == .OK, let destination = panel.url else {
+                ManagedConversationCoordinator.removeStagedFile(file)
+                completion(["conversation_id":id]); return
+            }
+            DispatchQueue.global(qos:.userInitiated).async {
+                defer { ManagedConversationCoordinator.removeStagedFile(file) }
+                let reply: [String:String]
+                do {
+                    try Data(contentsOf:file, options:.mappedIfSafe).write(to:destination, options:.atomic)
+                    reply = ["conversation_id":id]
+                } catch { reply = ["error":"storage"] }
+                DispatchQueue.main.async { completion(reply) }
+            }
+        }
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -427,6 +552,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             return
         }
         switch action {
+        case "companion.setAgent":
+            guard connectionReady, companionEnabled, let account = guardianAccount,
+                  let enabled = payload["enabled"] as? Bool else { return }
+            var candidate = store
+            if enabled { candidate.preferences.agentSharingAccounts.insert(account) }
+            else { candidate.preferences.agentSharingAccounts.remove(account) }
+            _ = commitDesktopChange(candidate)
+            return
         case "companion.setEnabled":
             if let enabled = payload["enabled"] as? Bool { setCompanionEnabled(enabled) }
             return
@@ -484,7 +617,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             }
             return
         case "session.pin":
-            updateSession(payload) { $0.pinned.toggle() }
+            updateSession(payload, whileWorking: true) { $0.pinned.toggle() }
         case "session.archive":
             updateSession(payload) {
                 $0.archived.toggle()
@@ -515,12 +648,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             return
         case "conversation.revise":
             let restore = RevisionRestore(payload["restore"])
-            guard (payload["restore"] == nil || restore != nil), activeModel() != nil, let files = AttachmentReference.parse(payload["attachments"]) else {
+            guard (payload["restore"] == nil || restore != nil), let files = AttachmentReference.parse(payload["attachments"]) else {
                 reportActionError(action: action, message: localized("Check the model and pasted files first.", "请先检查模型及粘贴的文件。")); return
             }
             conversations.revise(string(payload, "sessionID"), operationID: string(payload, "operationID"),
                 messageID: string(payload, "messageID"), expectedRevision: string(payload, "expectedRevision"),
-                mode: string(payload, "mode"), text: string(payload, "text"), attachments: payload["attachments"] == nil ? nil : files, restore:restore)
+                mode: string(payload, "mode"), text: string(payload, "text"), attachments: payload["attachments"] == nil ? nil : files, restore:restore,
+                draftOnly: payload["draftOnly"] as? Bool == true || activeModel() == nil)
             return
         case "message.queue", "queue.remove", "queue.pause", "queue.resume", "queue.edit", "queue.move":
             let id = string(payload, "sessionID")
@@ -598,6 +732,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             resolveCommandApproval(id: string(payload, "id"), approved: true)
         case "command.reject":
             resolveCommandApproval(id: string(payload, "id"), approved: false)
+        case "command.approveShown":
+            let sessionID = string(payload, "sessionID")
+            guard let ids = payload["ids"] as? [String], ids.count >= 2, !sessionID.isEmpty,
+                  resolveCommandApprovals(ids: ids, approved: true, sessionID: sessionID) else {
+                reportActionError(action: action, message: "The pending commands changed. Review the current requests."); return
+            }
         case "memory.add":
             let text = string(payload, "text").trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty { remember(text) }
@@ -678,12 +818,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             do {
                 try saveProviderSecret(id: id, secret: secret)
                 updateProvider(payload) { $0.hasCredential = true }
-                agrippaGateway.stop() // The next turn must launch with the replacement key.
+                stopRuntimes() // The next turn must launch with the replacement key.
                 invalidateModelRefresh(id)
                 refresh(provider: provider)
             } catch { reportActionError(action: action, message: CredentialVault.message(for: error)) }
         case "provider.connect":
             startCodexDeviceCode(providerID: string(payload, "id"))
+        case "runtime.restart":
+            guard !conversations.hasProjectWrite else {
+                reportActionError(action:action, message:"Wait for the project file operation before restarting the runtime.")
+                return
+            }
+            let operation = string(payload, "operationID")
+            guard mayStartTurn(action), let stalled = store.conversationIntents.first(where: {
+                $0.id == operation && $0.kind == .submit && $0.owner == runtimeOwner &&
+                    ["unknown", "not_found", "cancel_requested"].contains($0.status)
+            }) else { return }
+            agrippaGateway.restartAfterStall { [weak self] in
+                guard let self, self.runtimeOwner == stalled.owner else { return }
+                self.conversations.cancel(stalled.conversationID, operationID: operation)
+            }
+            return
+        case "composer.route":
+            editComposerRoute(payload); return
         case "model.select", "model.effort", "model.enable", "model.disable", "model.reorder",
              "approvalReviewer.enable", "approvalReviewer.disable", "approvalReviewer.reorder":
             editRoutes(action, payload); return
@@ -734,6 +891,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func reportActionError(action: String, message: String) {
+        guard !backgroundDelivery else { return }
         actionErrors.append((action, message))
         if actionErrors.count > 20 { actionErrors.removeFirst() }
         let payload: [String: String] = ["action": action, "message": message]
@@ -783,7 +941,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private var runtimeOwner: String {
-        if store.preferences.connectionMode == .localOnly { return "local" }
+        if runtimeMode == .localOnly { return "local" }
         return guardianAccount.map { "https://agrippa.wh1spered.com|" + $0 } ?? "connected:signed-out"
     }
 
@@ -991,13 +1149,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         saveStore(); pushState()
     }
 
-    private func updateSession(_ payload: [String: Any], _ change: (inout Session) -> Void) {
-        guard let id = payload["id"] as? String, let index = store.sessions.firstIndex(where: { $0.id == id && mayUseRuntime($0) }), !sessionHasWork(id) else { return }
+    private func updateSession(_ payload: [String: Any], whileWorking: Bool = false, _ change: (inout Session) -> Void) {
+        guard let id = payload["id"] as? String, let index = store.sessions.firstIndex(where: { $0.id == id && mayUseRuntime($0) }) else { return }
+        guard whileWorking || !sessionHasWork(id) else {
+            reportActionError(action: "session.archive", message: "Cancel the active turn before archiving its conversation.")
+            return
+        }
         change(&store.sessions[index])
     }
 
     private func deleteSession(_ id: String?) {
-        guard let id, store.sessions.contains(where: { $0.id == id && mayUseRuntime($0) }), !sessionHasWork(id) else { return }
+        guard let id, store.sessions.contains(where: { $0.id == id && mayUseRuntime($0) }) else { return }
+        guard !sessionHasWork(id) else {
+            reportActionError(action: "session.delete", message: "Cancel the active turn before deleting its conversation.")
+            return
+        }
         do {
             let candidate = try store.removingConversation(id, owner: runtimeOwner)
             // A child deletion and its receipt tombstone are one atomic candidate.
@@ -1010,7 +1176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private func duplicateSession(_ id: String) {
         guard let source = store.sessions.first(where: { $0.id == id && $0.fork == nil && mayUseRuntime($0) }) else { return }
-        let copiedMessages = source.messages.map { message -> ChatMessage in
+        let copiedMessages = source.messages.filter { $0.completion == .complete }.map { message -> ChatMessage in
             return ChatMessage(role: message.role, text: message.text, completion: message.completion, timestampMs: message.timestampMs)
         }
         var copy = Session(id: shortID(), title: source.title + localized(" copy", " 副本"), pinned: false, archived: false, messages: copiedMessages, runtimeOwner: source.runtimeOwner ?? source.syncAccountID.map { "https://agrippa.wh1spered.com|" + $0 } ?? "local")
@@ -1072,7 +1238,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         providerCredentialEpochs[id] = nil
         providerSecrets[id] = nil
         store.providers.removeAll { $0.id == id }
-        agrippaGateway.stop()
+        stopRuntimes()
         if store.preferences.singleModel?.hasPrefix("\(id)/") == true { store.preferences.singleModel = nil }
         store.pruneModelEfforts()
         store.modelHierarchy.removeAll { $0.hasPrefix("\(id)/") }
@@ -1351,7 +1517,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         func install(_ candidate: DesktopStore, restart: Bool) {
             guard persistStore(candidate) else { finish("error", "Could not save the model catalog."); return }
             store = candidate
-            if restart { agrippaGateway.stop() }
+            if restart { stopRuntimes() }
             finish("success", message)
         }
         let candidate = updatedStore()
@@ -1403,7 +1569,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func recordActivity(tool: String, summary: String, state: String) {
-        store.activities.insert(AgentActivity(id: shortID(), tool: tool, summary: String(summary.prefix(240)), state: state, createdAt: ISO8601DateFormatter().string(from: Date())), at: 0)
+        store.activities.insert(AgentActivity(owner: runtimeOwner, id: shortID(), tool: tool, summary: String(summary.prefix(240)), state: state, createdAt: ISO8601DateFormatter().string(from: Date())), at: 0)
         if store.activities.count > 120 { store.activities.removeLast(store.activities.count - 120) }
         saveStore(); pushState()
     }
@@ -1452,14 +1618,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func resolveCommandApproval(id: String, approved: Bool) {
-        if let index = store.pendingApprovals.firstIndex(where: { $0.id == id }),
-           let rpcID = store.pendingApprovals[index].gatewayRPCID {
-            let pending = store.pendingApprovals.remove(at: index)
-            let request = AgrippaGateway.Approval(rpcID: rpcID, sessionID: pending.gatewaySessionID ?? "", requestID: pending.gatewayRequestID ?? "", command: pending.command, description: pending.reason)
-            agrippaGateway.respond(to: request, choice: approved ? "once" : "deny")
-            saveStore(); pushState()
-            return
+        _ = resolveCommandApprovals(ids: [id], approved: approved)
+    }
+
+    private func resolveCommandApprovals(ids: [String], approved: Bool, sessionID: String? = nil) -> Bool {
+        let approvedIDs = Set(ids)
+        guard !ids.isEmpty, approvedIDs.count == ids.count else { return false }
+        let requests: [AgrippaGateway.Approval] = ids.compactMap { id in
+            guard let pending = store.pendingApprovals.first(where: { $0.id == id }),
+                  let owner = pending.gatewaySessionID, sessionID == nil || sessionID == owner,
+                  mayReceiveRuntimeEvent(owner), let rpcID = pending.gatewayRPCID else { return nil }
+            return AgrippaGateway.Approval(rpcID: rpcID, sessionID: owner, requestID: pending.gatewayRequestID ?? "", command: pending.command, description: pending.reason)
         }
+        guard requests.count == ids.count else { return false }
+        store.pendingApprovals.removeAll { approvedIDs.contains($0.id) }
+        for request in requests {
+            agrippaGateway.respond(to: request, choice: approved ? "once" : "deny")
+        }
+        saveStore(); pushState()
+        return true
     }
 
     // A fresh Agrippa-owned grant; never reads another application's credentials.
@@ -1557,7 +1734,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                         self.finishCodexDeviceCode(providerID: providerID, operation: operation, error: "Finish running work before reconnecting this account, then retry sign-in."); return
                     }
                     try self.saveProviderSecret(id: providerID, secret: secret)
-                    self.agrippaGateway.stop()
+                    self.stopRuntimes()
                     if let index = self.store.providers.firstIndex(where: { $0.id == providerID }) { self.store.providers[index].hasCredential = true }
                     self.invalidateModelRefresh(providerID)
                     self.finishCodexDeviceCode(providerID: providerID, operation: operation, error: nil)
@@ -1590,6 +1767,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
               let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let auth = payload["https://api.openai.com/auth"] as? [String: Any] else { return nil }
         return auth["chatgpt_account_id"] as? String
+    }
+
+    private func composerRoute(_ key: String, effort: String) throws -> [String:Any] {
+        guard !key.isEmpty else { return [:] }
+        guard let route = AgrippaHarnessConfiguration.routes(keys:[key], providers:store.providers).first,
+              effort == "default" || route.provider.supportsEffort(effort, for:route.model) else { throw MissingProviderCredential() }
+        var target: [String:Any] = ["model":route.model, "effort":effort]
+        if route.provider.adapter == "openai_codex" {
+            guard route.provider.id == composerCodexProvider?.id else { throw ConflictingCodexAccounts() }
+            target["provider"] = "openai-codex"
+        } else {
+            target["provider"] = "custom"
+            target["base_url"] = route.provider.chatEndpoint
+            target["api_mode"] = route.provider.adapter == "anthropic" ? "anthropic_messages" : "chat_completions"
+            if route.provider.hasCredential == true {
+                guard let key = try loadProviderSecret(id:route.provider.id), !key.isEmpty else { throw MissingProviderCredential() }
+                target["api_key"] = key
+            }
+        }
+        return target
+    }
+
+    private var composerCodexProvider: ProviderConfig? {
+        let configured = AgrippaHarnessConfiguration.executionRoutes(store:store) + AgrippaHarnessConfiguration.approvalRoutes(store:store)
+        return configured.first(where:{ $0.provider.adapter == "openai_codex" })?.provider
+    }
+
+    private func editComposerRoute(_ payload: [String:Any]) {
+        guard mayStartTurn("composer.route"), let row = panelSession(payload),
+              let index = selectedSessionIndex, let key = payload["model"] as? String,
+              let effort = payload["effort"] as? String else { return }
+        do {
+            var route = try composerRoute(key, effort:effort)
+            let revision = (row.composerRouteRevision ?? 0) + 1
+            route["revision"] = revision
+            let active = sessionHasWork(row.id) && row.canonicalBinding != nil
+            let environment = active ? secretEnvironment(action:"composer.route") : nil
+            guard !active || environment != nil else { return }
+            var candidate = store
+            candidate.sessions[index].composerModel = key
+            candidate.sessions[index].composerEffort = effort
+            candidate.sessions[index].composerRouteRevision = revision
+            guard persistStore(candidate) else { return }
+            store = candidate
+            pushState()
+            if let environment {
+                agrippaGateway.conversationCall("agrippa.conversation.route", params:["conversation_id":row.id, "route":route],
+                    configuration:runtimeConfiguration(environment), environment:environment) { [weak self] reply in
+                        if reply["error"] != nil {
+                            self?.reportActionError(action:"composer.route", message:"Could not switch this turn. The selection will be used on the next turn.")
+                        }
+                    }
+            }
+        } catch {
+            reportActionError(action:"composer.route", message:"This conversation’s model is unavailable. Select another model.")
+        }
     }
 
     private func editRoutes(_ action: String, _ payload: [String: Any]) {
@@ -1667,7 +1900,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             let changed = AgrippaHarnessConfiguration.yaml(store: candidate) != AgrippaHarnessConfiguration.yaml(store: self.store)
             guard self.persistStore(candidate) else { return }
             self.store = candidate
-            if changed { self.agrippaGateway.stop() }
+            if changed { self.stopRuntimes() }
         }
     }
 
@@ -1724,7 +1957,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         normalizeSelection()
     }
     private func saveStore() { _ = persistStore(store) }
-    @discardableResult private func persistStore(_ value: DesktopStore) -> Bool {
+    @discardableResult private func persistStore(_ candidate: DesktopStore) -> Bool {
+        var value = candidate
+        foregroundSelection?.apply(to: &value)
         guard !storeLoadingFailed else { return false }
         do {
             let data = try JSONEncoder().encode(value)
@@ -1749,12 +1984,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         // runtime home and no external Agrippa state.
     }
 
+    private var modeBusyReason: String? {
+        if coordinators.values.contains(where: { $0.hasProjectWrite }) { return "Finish workspace selection before changing profiles." }
+        return modePolicy.busyReason
+    }
+    private var identityBusyReason: String? {
+        if let reason = modeBusyReason { return reason }
+        if store.conversationIntents.contains(where: { $0.owner == runtimeOwner && $0.unresolved }) {
+            return "Reconcile saved conversation operations before changing profiles."
+        }
+        if turnOperations.values.contains(runtimeOwner) { return "Wait for runtime work before changing accounts." }
+        return nil
+    }
     private var connectionBusyReason: String? {
-        modePolicy.busyReason ?? runtimeBusyReason
+        modeBusyReason ?? runtimeBusyReason
     }
 
     private var runtimeBusyReason: String? {
         if store.conversationIntents.contains(where: { $0.owner == runtimeOwner && $0.unresolved }) { return "Reconcile saved conversation operations before changing profiles." }
+        if !turnOperations.isEmpty { return "Wait for all running work to finish." }
         if !store.pendingApprovals.isEmpty { return "Resolve pending approvals before changing connection mode." }
         if store.runtimeStatuses.values.contains(where: { $0.active }) ||
             store.sideTasks.contains(where: { ["running", "intervened", "ending", "summarizing"].contains($0.state) }) {
@@ -1814,6 +2062,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             store = candidate
             startCompanionIfNeeded()
         } else {
+            store.preferences.agentSharingAccounts.remove(account)
             store.preferences.companionDisabledAccounts.insert(account)
             stopCompanion()
             saveStore()
@@ -1847,14 +2096,101 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
     }
 
+    private var agentSharing: Bool {
+        companionEnabled && guardianAccount.map { store.preferences.agentSharingAccounts.contains($0) } == true
+    }
+
+    private func companionInteraction(_ id: String) -> CompanionInteraction? {
+        let sides = store.sideTasks.filter { $0.sessionID == id }
+        for target in [id] + sides.map(\.id) where mayReceiveRuntimeEvent(target) {
+            let task = sides.first { $0.id == target }?.title
+            if let item = store.pendingApprovals.first(where: { $0.gatewaySessionID == target && $0.gatewayRPCID != nil }) {
+                return CompanionInteraction(kind: "approval", id: item.id, task: task, command: item.command, reason: item.reason)
+            }
+            if let item = interactions.pendingQuestions.first(where: { $0.gatewaySessionID == target }) {
+                let rows = item.questions.map { CompanionQuestion(qid: $0.qid, question: $0.question, choices: $0.choices, multi_select: $0.multi_select) }
+                return CompanionInteraction(kind: "question", id: item.id, task: task, questions: rows, answers: item.answers)
+            }
+        }
+        return nil
+    }
+
+    private func companionControls(_ original: CompanionThread) -> CompanionThread {
+        guard agentSharing, !original.chat else { return original }
+        var info = original
+        info.waiting = companionInteraction(info.id) != nil
+        info.turnID = store.conversationIntents.first {
+            $0.owner == runtimeOwner && $0.conversationID == info.id && $0.kind == .submit && ["pending","running"].contains($0.status)
+        }?.id
+        return info
+    }
+
+    private func remoteAction(_ request: CompanionRequest) -> CompanionReply {
+        guard agentSharing, connectionReady else { return CompanionReply(error: "agent_disabled") }
+        let source = CompanionTranscript.visible(store, owner: runtimeOwner).first { $0.id == request.session && $0.textOnly != true }
+        let changed = CompanionReply(error: "changed")
+        func reply(_ row: Session) -> CompanionReply {
+            CompanionReply(thread: companionControls(CompanionTranscript.thread(row, busy: sessionHasWork(row.id))))
+        }
+        if request.action == "agent.send" {
+            guard let text = request.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty,
+                  text.utf8.count <= 16384, let op = request.messageID?.lowercased(), UUID(uuidString: op) != nil
+            else { return CompanionReply(error:"invalid_text") }
+            if let old = store.conversationIntents.first(where: { $0.id == op }) {
+                guard old.owner == runtimeOwner, old.remote == true,
+                      let row = store.sessions.first(where: { !$0.archived && $0.id == old.conversationID && mayUseRuntime($0) }),
+                      request.session == nil || source?.id == row.id,
+                      row.messages.contains(where: { $0.id == old.userMessageID && $0.text == text }) else { return changed }
+                return reply(row)
+            }
+            guard request.session == nil || (source != nil && source?.transcriptRevision == request.revision) else { return changed }
+            guard activeModel() != nil, secretEnvironment(action:"message.send") != nil else { return CompanionReply(error:"model") }
+            let selected = source ?? Session(id:UUID().uuidString, title:"Untitled", pinned:false, archived:false, messages:[], runtimeOwner:runtimeOwner)
+            guard conversations.submitRemote(selected, text:text, operationID:op),
+                  let row = store.sessions.first(where: { $0.id == selected.id }) else { return CompanionReply(error:storeLoadingFailed ? "storage" : "busy") }
+            return reply(row)
+        }
+        guard let source else { return changed }
+        let item = companionInteraction(source.id)
+        var response = reply(source)
+        if request.action == "agent.inspect" {
+            response.interaction = item
+            guard let data = try? JSONEncoder().encode(response), data.count <= 46000 else { return CompanionReply(error:"desktop_required") }
+            return response
+        }
+        guard let id = request.requestID else { return changed }
+        if request.action == "agent.stop", response.thread?.turnID == id {
+            conversations.cancel(source.id, operationID:id)
+            return reply(source)
+        }
+        guard let item, item.id == id else { return changed }
+        switch (request.action,item.kind) {
+        case ("agent.approve","approval"), ("agent.deny","approval"):
+            resolveCommandApproval(id:id, approved:request.action == "agent.approve")
+        case ("agent.answer","question"):
+            guard let prompt = interactions.pendingQuestions.first(where: { $0.id == id }),
+                  let answers = request.answers, answers.count == prompt.questions.count,
+                  prompt.answers.allSatisfy({ answers[$0.key] == $0.value }),
+                  prompt.questions.allSatisfy({ q in answers[q.qid].map(q.accepts) == true }) else { return changed }
+            agrippaGateway.respondToQuestion("clarify.answer",payload:["sessionID":prompt.gatewaySessionID,"id":id,"answers":answers])
+        default: return changed
+        }
+        return reply(source)
+    }
+
     private func textRequest(_ request: CompanionRequest) -> CompanionReply {
         guard !storeLoadingFailed, guardianAccount != nil, !modePolicy.blocksNewTurns else {
             return CompanionReply(error: "busy")
         }
         let owner = runtimeOwner
         if ["list", "read"].contains(request.action) {
-            return CompanionTranscript.page(store, owner: owner, request: request, busy: sessionHasWork)
+            var result = CompanionTranscript.page(store, owner: owner, request: request, busy: sessionHasWork)
+            result.agentEnabled = agentSharing
+            result.threads = result.threads?.map(companionControls)
+            result.thread = result.thread.map(companionControls)
+            return result
         }
+        if request.action.hasPrefix("agent.") { return remoteAction(request) }
         let (receipt, prepared) = CompanionTranscript.prepare(request, store: store, owner: owner, busy: sessionHasWork)
         guard var session = prepared else { return receipt }
         guard activeModel() != nil, let environment = secretEnvironment(action: "message.send") else {
@@ -2001,41 +2337,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             reportActionError(action: "connection.setMode", message: "Unknown connection mode."); return
         }
         if requested == store.preferences.connectionMode { pushState(); return }
-        guard connectionBusyReason == nil, let token = modePolicy.reserveTransition() else {
-            reportActionError(action: "connection.setMode", message: connectionBusyReason ?? "Connection is busy."); pushState(); return
+        if requested == .localOnly, let restoring = restoringMode, modePolicy.transition == restoring {
+            restoringMode = nil
+            modePolicy.finishTransition(restoring)
+        }
+        guard modeBusyReason == nil, let token = modePolicy.reserveTransition() else {
+            reportActionError(action: "connection.setMode", message: modeBusyReason ?? "Connection is busy."); pushState(); return
+        }
+        selections[runtimeOwner] = Selection(store)
+        let previous = store
+        store.preferences.connectionMode = requested
+        restoreSelection()
+        guard persistStore(store) else {
+            store = previous
+            modePolicy.finishTransition(token); pushState(); return
         }
         stopCompanion()
-        // Reserve on main BEFORE querying the serial gateway. All work-starting
-        // entry points see the reservation while the idle answer is in flight.
-        pushState()
-        agrippaGateway.checkIdle { [weak self] idle in
-            guard let self, self.modePolicy.transition == token else { return }
-            guard idle else {
-                self.modePolicy.finishTransition(token)
-                self.reportActionError(action: "connection.setMode", message: "The runtime is busy. Wait for its work to finish.")
-                self.accountChanged(); return
-            }
-            var candidate = self.store
-            candidate.preferences.connectionMode = requested
-            guard self.persistStore(candidate) else {
-                self.modePolicy.finishTransition(token); self.accountChanged(); return
-            }
-            self.store.preferences.connectionMode = requested
-            self.invalidateConnection()
-            self.agrippaConnection.suspend()
-            self.guardianAccount = nil; self.guardianDevice = nil
-            self.boundToOlderCentral = false
-            self.clearConnectionMetadata()
-            self.store.pendingApprovals.removeAll()
-            self.agrippaGateway.setAccount(nil, device: nil, force: true) { [weak self] in
-                guard let self, self.modePolicy.transition == token else { return }
-                if requested == .connected {
-                    self.agrippaConnection.activate()
-                    self.agrippaConnection.restore { [weak self] _ in self?.completeIdentityChange(token, clearAccount: false) }
-                } else {
-                    self.modePolicy.finishTransition(token)
-                    self.normalizeSelection(); self.saveStore(); self.pushState()
-                }
+        invalidateConnection()
+        agrippaConnection.suspend()
+        clearConnectionMetadata()
+        modelSync = [:]; modelsReceived = [:]
+        if requested == .localOnly {
+            modePolicy.finishTransition(token)
+            pushState()
+        } else {
+            restoringMode = token
+            pushState()
+            agrippaConnection.activate()
+            agrippaConnection.restore { [weak self] _ in
+                guard let self, self.restoringMode == token else { return }
+                self.restoringMode = nil
+                self.completeIdentityChange(token, clearAccount: false)
             }
         }
     }
@@ -2047,8 +2379,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
         if command == "syncModels" { sendModels(payload); return }
         if ["login", "restore", "logout"].contains(command) {
-            guard connectionBusyReason == nil, let token = modePolicy.reserveTransition() else {
-                reportActionError(action: action, message: connectionBusyReason ?? "Connection is busy."); return
+            guard identityBusyReason == nil, let token = modePolicy.reserveTransition() else {
+                reportActionError(action: action, message: identityBusyReason ?? "Connection is busy."); return
             }
             stopCompanion()
             pushState()
@@ -2067,7 +2399,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                 else { self.agrippaConnection.perform(command: command, payload: payload, completion: finish) }
             }
         } else {
-            guard requireConnected(action), let token = modePolicy.begin("Wait for the Agrippa operation to finish.") else { return }
+            guard requireConnected(action) else { return }
+            if ["devices", "ping", "select"].contains(command) {
+                agrippaConnection.perform(command: command, payload: payload) { _ in }
+                return
+            }
+            guard let token = modePolicy.begin("Wait for the Agrippa operation to finish.") else { return }
             agrippaConnection.perform(command: command, payload: payload) { [weak self] _ in
                 self?.modePolicy.finish(token); self?.pushState(); self?.accountChanged()
             }
@@ -2086,6 +2423,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             modePolicy.finishTransition(token)
             reportActionError(action: "agrippa", message: "Invalid account identity."); pushState(); return
         }
+        let changed = account != guardianAccount || device != guardianDevice || (online && boundToOlderCentral != agrippaConnection.upgradeRequired)
+        if changed && turnOperations.values.contains(runtimeOwner) {
+            modePolicy.finishTransition(token); pushState(); return
+        }
+        selections[runtimeOwner] = Selection(store)
         invalidateConnection()
         guardianAccount = account; guardianDevice = device
         if online || clearAccount { boundToOlderCentral = online && agrippaConnection.upgradeRequired }
@@ -2095,7 +2437,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         agrippaGateway.setAccount(account, device: boundToOlderCentral ? nil : device) { [weak self] in
             guard let self, self.modePolicy.transition == token else { return }
             self.modePolicy.finishTransition(token)
-            self.normalizeSelection(); self.saveStore(); self.pushState()
+            self.restoreSelection(); self.saveStore(); self.pushState()
             self.accountChanged()
             self.refreshGuardian(start: false)
         }
@@ -2112,6 +2454,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func accountChanged() {
+        guard !backgroundDelivery else { return }
         let online = store.preferences.connectionMode == .connected && agrippaConnection.snapshot["status"] as? String == "online"
         let identity = ((agrippaConnection.snapshot["account"] as? [String: Any])?["id"] as? String ?? "") + "|" + (agrippaConnection.snapshot["device_id"] as? String ?? "")
         if online != transportWasOnline || identity != transportIdentity {
@@ -2131,7 +2474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
         // Unsolicited identity changes defer until every turn/approval/operation
         // is done. Terminal callbacks retry reconciliation, never cancel a turn.
-        guard connectionBusyReason == nil, let token = modePolicy.reserveTransition() else { pushState(); return }
+        guard identityBusyReason == nil, let token = modePolicy.reserveTransition() else { pushState(); return }
         agrippaGateway.checkIdle { [weak self] idle in
             guard let self, self.modePolicy.transition == token else { return }
             if idle { self.completeIdentityChange(token, clearAccount: false) }
@@ -2162,10 +2505,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         if let selected = store.sessions.first(where: { $0.id == store.selectedSessionID }), selected.fork != nil && selected.canonicalBinding == nil {
             reportActionError(action: action, message: "This hatch contains display provenance only. An Agrippa runtime must attach its execution context before it can run."); return false
         }
-        guard !modePolicy.blocksNewTurns else {
+        guard backgroundDelivery || !modePolicy.blocksNewTurns else {
             reportActionError(action: action, message: modePolicy.busyReason ?? "Connection change in progress."); return false
         }
-        if store.preferences.connectionMode == .connected {
+        if runtimeMode == .connected {
             if agrippaConnection.upgradeRequired, let index = selectedSessionIndex, store.sessions[index].syncAccountID != nil {
                 reportActionError(action: action, message: "Update Central and reconnect to use encrypted sync.")
                 return false
@@ -2182,7 +2525,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func mayReceiveRuntimeEvent(_ id: String) -> Bool {
-        guard turnOperations[id] != nil else { return false }
+        guard turnOperations[id] == runtimeOwner else { return false }
         if let session = store.sessions.first(where: { $0.id == id }) { return mayUseRuntime(session) }
         guard let task = store.sideTasks.first(where: { $0.id == id }),
               let parent = store.sessions.first(where: { $0.id == task.sessionID }) else { return false }
@@ -2194,10 +2537,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         interactions.plans.removeValue(forKey: id)
         interactions.contextUsage.removeValue(forKey: id)
         interactions.questionReceipts.removeValue(forKey: id)
-        turnOperations[id] = modePolicy.begin("Wait for all conversations and side tasks to finish before changing connection mode.")
+        turnOperations[id] = runtimeOwner
     }
     private func finishTurn(_ id: String) {
-        if let token = turnOperations.removeValue(forKey: id) { modePolicy.finish(token) }
+        turnOperations.removeValue(forKey: id)
         store.pendingApprovals.removeAll { $0.gatewaySessionID == id }
     }
 
@@ -2282,8 +2625,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             return
         }
         let epoch = modePolicy.generation
-        agrippaGateway.guardianCall("guardian.status") { [weak self] result in
-            self?.agrippaGateway.deliverToMain {
+        connectedGateway.guardianCall("guardian.status") { [weak self] result in
+            self?.connectedGateway.deliverToMain {
                 guard let self, self.modePolicy.isCurrent(epoch), self.guardianAccount == account,
                       self.store.preferences.connectionMode == .connected, self.modePolicy.transition == nil,
                       self.agrippaConnection.snapshot["status"] as? String == "online" else { return }
@@ -2361,8 +2704,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func guardianRequest(_ method: String, params: [String: Any], completion: @escaping ([String: Any]) -> Void) {
-        guard requireConnected(method), let environment = secretEnvironment(action: method),
-              let token = modePolicy.begin("Wait for the synchronization operation to finish.", blocksTurns: ["guardian.takeover", "guardian.repair", "agrippa.recovery.preview"].contains(method)) else { return }
+        guard requireConnected(method), let environment = secretEnvironment(action: method) else { return }
+        let token = method == "guardian.status" ? nil : modePolicy.begin("Wait for the synchronization operation to finish.", blocksTurns: ["guardian.takeover", "guardian.repair", "agrippa.recovery.preview"].contains(method))
+        guard method == "guardian.status" || token != nil else { return }
         let recovery = ["agrippa.recovery.preview", "guardian.takeover"].contains(method)
         if recovery {
             recoveryPhase = method == "guardian.takeover" ? "restoring" : "checking"
@@ -2370,10 +2714,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
         let epoch = modePolicy.generation
         agrippaGateway.guardianCall(method, params: params, start: true, configuration: runtimeConfiguration(environment), environment: environment) { [weak self] result in
-            let valid = self?.agrippaGateway.currentCallbackValidator() ?? { false }
+            let valid = self?.connectedGateway.currentCallbackValidator() ?? { false }
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.modePolicy.finish(token) // Even stale, failed or timed-out requests own this release.
+                if let token { self.modePolicy.finish(token) }
                 if recovery { self.recoveryPhase = "" }
                 defer { self.pushState(); self.accountChanged() }
                 guard valid(), self.modePolicy.isCurrent(epoch), self.store.preferences.connectionMode == .connected,
@@ -2605,7 +2949,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func configureAgrippaGateway() {
-        agrippaGateway.onInteractions = { [weak self] current in self?.agrippaGateway.deliverToMain {
+        configure(localGateway, for: .localOnly)
+        configure(connectedGateway, for: .connected)
+    }
+    private func configure(_ gateway: AgrippaGateway, for mode: GuardianMode) {
+        gateway.deliveryScope = { [weak self] callback in self?.deliver(mode, callback) }
+        gateway.onInteractions = { [weak self, weak gateway] current in gateway?.deliverToMain {
             guard let self else { return }
             let previous = Set(self.interactions.pendingQuestions.map(\.id))
             self.interactions = current
@@ -2619,7 +2968,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                 UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: prompt.id, content: content, trigger: nil))
             }
         }}
-        agrippaGateway.onQuestionIssue = { [weak self] action, issue in self?.agrippaGateway.deliverToMain {
+        gateway.onQuestionIssue = { [weak self, weak gateway] action, issue in gateway?.deliverToMain {
             guard let self else { return }
             let message: String
             switch issue {
@@ -2630,37 +2979,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             }
             self.reportActionError(action: action, message: message)
         }}
-        agrippaGateway.onManagedSteer = { [weak self] id, receipt in self?.agrippaGateway.deliverToMain {
+        gateway.onManagedSteer = { [weak self, weak gateway] id, receipt in gateway?.deliverToMain {
             self?.conversations.steered(id, result: receipt)
         }}
-        agrippaGateway.onManagedComplete = { [weak self] metadata, text in self?.agrippaGateway.deliverToMain {
+        gateway.onManagedComplete = { [weak self, weak gateway] metadata, text in gateway?.deliverToMain {
             self?.conversations.completed(metadata, text: text)
         }}
-        agrippaGateway.onRequestCancelled = { [weak self] sessionID, rpcID in self?.agrippaGateway.deliverToMain {
+        gateway.onRequestCancelled = { [weak self, weak gateway] sessionID, rpcID in gateway?.deliverToMain {
             guard let self else { return }
             self.store.pendingApprovals.removeAll { $0.gatewaySessionID == sessionID && $0.gatewayRPCID == rpcID }
             self.saveStore(); self.pushState()
         }}
-        agrippaGateway.onPrivateCredentials = { [weak self] id, epoch, tokens in
-            self?.agrippaGateway.deliverToMain { [weak self] in
+        gateway.onPrivateCredentials = { [weak self, weak gateway] id, epoch, tokens in
+            gateway?.deliverToMain { [weak self] in
                 self?.acceptRuntimeCredentials(id: id, epoch: epoch, tokens: tokens)
             }
         }
-        agrippaGateway.onSyncRequest = { [weak self] account, device, operation, payload, completion in
+        gateway.onSyncRequest = { [weak self, weak gateway] account, device, operation, payload, completion in
             let epoch = self?.transportFence.current
-            self?.agrippaGateway.deliverToMain {
+            gateway?.deliverToMain {
                 guard let self, epoch == self.transportFence.current, self.connectionReady, self.guardianAccount == account, self.guardianDevice == device else { completion(["ok": false, "result": [:], "error": "Account changed"]); return }
                 self.agrippaConnection.performSync(operation: operation, payload: payload, completion: completion)
             }
         }
-        agrippaGateway.onGuardianUpdate = { [weak self] account, payload in
+        gateway.onGuardianUpdate = { [weak self, weak gateway] account, payload in
             let epoch = self?.transportFence.current
-            self?.agrippaGateway.deliverToMain {
+            gateway?.deliverToMain {
                 guard let self, epoch == self.transportFence.current, self.connectionReady, self.guardianAccount == account else { return }
                 self.acceptGuardianMetadata(payload)
             }
         }
-        agrippaGateway.onStatus = { [weak self] sessionID, kind, text in self?.agrippaGateway.deliverToMain {
+        gateway.onStatus = { [weak self, weak gateway] sessionID, kind, text in gateway?.deliverToMain {
             guard let self, self.mayReceiveRuntimeEvent(sessionID) else { return }
             let normalizedKind: String
             switch kind {
@@ -2670,7 +3019,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             self.setRuntimeStatus(sessionID: sessionID, phase: normalizedKind, detail: text)
             self.pushState()
         }}
-        agrippaGateway.onDelta = { [weak self] sessionID, text in self?.agrippaGateway.deliverToMain {
+        gateway.onDelta = { [weak self, weak gateway] sessionID, text in gateway?.deliverToMain {
             guard let self, self.mayReceiveRuntimeEvent(sessionID) else { return }
             self.setRuntimeStatus(sessionID: sessionID, phase: "writing", detail: "Writing response")
             let firstVisible: Bool
@@ -2682,7 +3031,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             if firstVisible { self.saveStore() }
             self.pushState()
         }}
-        agrippaGateway.onComplete = { [weak self] sessionID, text in self?.agrippaGateway.deliverToMain {
+        gateway.onComplete = { [weak self, weak gateway] sessionID, text in gateway?.deliverToMain {
             guard let self, self.mayReceiveRuntimeEvent(sessionID) else { return }
             if self.conversations.isManagedTurn(sessionID) {
                 self.setRuntimeStatus(sessionID: sessionID, phase: "error", detail: "Check saved operation status.", active: false)
@@ -2718,7 +3067,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             }
             self.saveStore(); self.pushState(); self.accountChanged()
         }}
-        agrippaGateway.onTool = { [weak self] sessionID, type, name, payload in self?.agrippaGateway.deliverToMain {
+        gateway.onTool = { [weak self, weak gateway] sessionID, type, name, payload in gateway?.deliverToMain {
             guard let self, self.mayReceiveRuntimeEvent(sessionID) else { return }
             let status = self.toolStatusDetail(name: name, payload: payload)
             if type == "tool.complete" {
@@ -2730,7 +3079,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             }
             self.saveStore(); self.pushState()
         }}
-        agrippaGateway.onFailure = { [weak self] sessionID, message in self?.agrippaGateway.deliverToMain {
+        gateway.onFailure = { [weak self, weak gateway] sessionID, message in gateway?.deliverToMain {
             guard let self, self.mayReceiveRuntimeEvent(sessionID) else { return }
             if self.conversations.isManagedTurn(sessionID) {
                 self.conversations.unknownTurn(sessionID)
@@ -2758,7 +3107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             }
             self.accountChanged()
         }}
-        agrippaGateway.onApproval = { [weak self] approval in self?.agrippaGateway.deliverToMain {
+        gateway.onApproval = { [weak self, weak gateway] approval in gateway?.deliverToMain {
             guard let self, self.mayReceiveRuntimeEvent(approval.sessionID) else { return }
             let id = self.shortID()
             self.setRuntimeStatus(sessionID: approval.sessionID, phase: "waiting", detail: approval.command.isEmpty ? "Waiting for your approval" : approval.command)
@@ -2827,15 +3176,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             providerSecrets[id] = secret
         } catch {
             providerCredentialEpochs[id] = nil
-            agrippaGateway.stop()
+            stopRuntimes()
             reportActionError(action: "provider.credentials", message: "Refreshed model credentials could not be saved securely. The runtime was stopped. Check secure storage and reconnect the account before continuing.")
             pushState()
         }
     }
     private func visibleStore() -> DesktopStore {
         var visible = store
+        visible.preferences.agentSharingAccounts = []
         visible.preferences.companionDisabledAccounts = []
         visible.sessions = store.sessions.filter { mayUseRuntime($0) }
+        visible.activities = store.activities.filter { ($0.owner ?? "local") == runtimeOwner }
         visible.memories = store.memories.filter { ($0.owner ?? "local") == runtimeOwner }
         visible.skills = store.skills.filter { ($0.owner ?? "local") == runtimeOwner }
         visible.hatchReceipts = store.hatchReceipts.filter { $0.owner == runtimeOwner }
@@ -2874,9 +3225,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private var connectionState: [String: Any] {
         var transition: [String: Any] = ["pending": modePolicy.transition != nil]
-        if let reason = connectionBusyReason { transition["busyReason"] = reason }
+        if let reason = identityBusyReason { transition["busyReason"] = reason }
+        if restoringMode != nil { transition["canReturnLocal"] = true }
+        else if let reason = modeBusyReason { transition["modeBusyReason"] = reason }
         return ["mode": store.preferences.connectionMode.rawValue, "transition": transition, "systemClock": systemClock,
-                "runtimeOwner": runtimeOwner, "companionEnabled": companionEnabled, "companionActive": companionActive, "recoveryPhase": recoveryPhase, "agrippa": agrippaConnection.snapshot, "guardian": syncMetadata,
+                "runtimeOwner": runtimeOwner, "homeFolder": FileManager.default.homeDirectoryForCurrentUser.path, "agentSharing": agentSharing, "companionEnabled": companionEnabled, "companionActive": companionActive, "recoveryPhase": recoveryPhase, "agrippa": agrippaConnection.snapshot, "guardian": syncMetadata,
                 "credentialVault": credentialVault.snapshot,
                 "modelSync": modelSync, "modelsReceived": modelsReceived,
                 "modelRefresh": modelRefreshState, "modelComparison": modelComparisonState, "codexVersion": codexVersionState]
@@ -2912,6 +3265,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func pushState() {
+        guard !backgroundDelivery else { return }
         var projects = [String:String]()
         var pageSessions = Set<String>()
         for row in store.sessions where !row.archived && row.textOnly != true && row.repairTicketID == nil && mayUseRuntime(row) {
@@ -2940,6 +3294,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     var webStateForTesting: [String: Any] {
         try! JSONSerialization.jsonObject(with: JSONEncoder().encode(webState())) as! [String: Any]
     }
+    var accountGatewayForTesting: AgrippaGateway { connectedGateway }
     var connectionForTesting: [String: Any] { connectionState }
     var errorsForTesting: [(String, String)] { actionErrors }
     func textForTesting(_ request: CompanionRequest) -> CompanionReply {

@@ -16,7 +16,9 @@ async function until(test, name) {
   throw new Error('Timeout: ' + name);
 }
 
-async function fixture(deployed = false, binary = 'target/debug/agrippa-device', server = 'target/debug/agrippa-central',
+async function fixture(deployed = false,
+                       binary = process.env.AGRIPPA_TEST_MODEL_DEVICE || 'target/debug/agrippa-device',
+                       server = process.env.AGRIPPA_TEST_MODEL_CENTRAL || 'target/debug/agrippa-central',
                        environment = require('../native/desktop/host/transport.cjs').environment) {
   const portProbe = createServer();
   portProbe.listen(0,'127.0.0.1');

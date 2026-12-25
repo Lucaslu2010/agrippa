@@ -39,6 +39,8 @@ def source_digest(root: Path) -> str:
 
 
 _COMPATIBLE_DESKTOP_SOURCES = (
+    '9e87edbb4080ef0df052aeb8d35a6cfffdf5db4b254289261db198526e961352',
+    'feff3a9c659c48284ae826726bbfdfd03fb61098ae634a56c247e1fe1582d8a9',
     '54cf0025178d956206fb070b7be7e61009275252035ba9af1c6dc4af4892a28a',
     'ed8f1c71ee54966641e30cf86910637037d0a4fd78ebc54454684c2a502dadb1',
 )

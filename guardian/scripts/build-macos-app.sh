@@ -6,8 +6,8 @@ OUT=${1:-"$ROOT/build/Agrippa.app"}
 BUILD_VENV=${AGRIPPA_BUILD_VENV:-"$ROOT/.venvs/agrippa-harness"}
 MACHINE=${ARCH:-"$(uname -m)"}
 case "$MACHINE" in
-  arm64|aarch64) TARGET="aarch64-apple-darwin"; ARCH="aarch64" ;;
-  x86_64|amd64) TARGET="x86_64-apple-darwin"; ARCH="x86_64" ;;
+  arm64|aarch64) GO_ARCH="arm64"; ARCH="aarch64" ;;
+  x86_64|amd64) GO_ARCH="amd64"; ARCH="x86_64" ;;
   *) echo "unsupported macOS architecture: $MACHINE" >&2; exit 2 ;;
 esac
 
@@ -32,17 +32,14 @@ for destination in "$OUT" "$ARCHIVE" "$ARCHIVE.sha256"; do
 done
 mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources" "$(dirname "$ARCHIVE")"
 
-export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build"
 export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-14.0}
-cargo build --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" --release --locked -p agrippa-device
-cp "$ROOT/target/$TARGET/release/agrippa-device" "$OUT/Contents/MacOS/agrippa-device"
-strip -x "$OUT/Contents/MacOS/agrippa-device"
+python3 -B "$ROOT/scripts/build-agrippa-go.py" device --target "darwin/$GO_ARCH" --out "$OUT/Contents/MacOS/agrippa-device"
 codesign --force --sign - --timestamp=none "$OUT/Contents/MacOS/agrippa-device"
 
 swiftc -O -D AGRIPPA_BUNDLED -file-prefix-map "$ROOT=/src" -framework AppKit -framework Security -framework WebKit -framework UserNotifications "$ROOT/native/macos/GuardianMode.swift" "$ROOT/native/macos/ConversationStore.swift" "$ROOT/native/macos/DesktopStore.swift" "$ROOT/native/macos/ManagedConversation.swift" "$ROOT/native/macos/CredentialVault.swift" "$ROOT/native/macos/PastedFiles.swift" "$ROOT/native/macos/ProjectTerminal.swift" "$ROOT/native/macos/ProjectBrowser.swift" "$ROOT/native/macos/GuardianApp.swift" "$ROOT/native/macos/AgrippaHarness.swift" "$ROOT/native/macos/AgrippaGateway.swift" "$ROOT/native/macos/AgrippaConnection.swift" "$ROOT/native/macos/CompanionProtocol.swift" "$ROOT/native/macos/CompanionHost.swift" "$ROOT/native/macos/main.swift" \
   -o "$OUT/Contents/MacOS/Agrippa"
 
-python3 -I "$ROOT/scripts/agrippa_notices.py" "$TARGET" "$OUT/Contents/Resources/ThirdPartyNotices.txt"
+python3 -I "$ROOT/scripts/agrippa_go.py" "$OUT/Contents/MacOS/agrippa-device" "$OUT/Contents/Resources/ThirdPartyNotices.txt"
 cp "$ROOT/native/macos/roman-icon.icns" "$OUT/Contents/Resources/"
 cp "$ROOT/native/desktop/GuardianUI.html" "$OUT/Contents/Resources/"
 cp -R "$ROOT/native/desktop/GuardianUI" "$OUT/Contents/Resources/GuardianUI"

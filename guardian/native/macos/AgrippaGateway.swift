@@ -220,6 +220,12 @@ final class AgrippaGateway: NSObject, URLSessionWebSocketDelegate {
         self.startBoundary = startBoundary; self.requestBoundary = requestBoundary
         super.init()
     }
+    // Installed and invoked on main. Keep callbacks bound to the gateway
+    // which accepted the work, even while the other profile is visible.
+    var deliveryScope: ((() -> Void) -> Void)?
+    func sibling() -> AgrippaGateway {
+        AgrippaGateway(startBoundary: startBoundary, requestBoundary: requestBoundary)
+    }
     func currentCallbackValidator() -> () -> Bool {
         let epoch = callbackFence.current
         return { [weak self] in self?.callbackFence.accepts(epoch) == true }
@@ -228,7 +234,7 @@ final class AgrippaGateway: NSObject, URLSessionWebSocketDelegate {
         let epoch = callbackFence.current
         DispatchQueue.main.async { [weak self] in
             guard self?.callbackFence.accepts(epoch) == true else { return }
-            callback()
+            if let scope = self?.deliveryScope { scope(callback) } else { callback() }
         }
     }
     func checkIdle(forRouteChange: Bool = false, _ completion: @escaping (Bool) -> Void) {
@@ -475,11 +481,36 @@ final class AgrippaGateway: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
+    private var retiringProcess: Process?
+
+    func restartAfterStall(completion: @escaping () -> Void) {
+        queue.async {
+            guard self.retiringProcess == nil else { return }
+            let child = self.process
+            if child?.isRunning == true { self.retiringProcess = child }
+            self.shutdownRuntime()
+            let deadline = DispatchTime.now() + 8
+            func waitForExit() {
+                if let child = self.retiringProcess, child.isRunning {
+                    if DispatchTime.now() >= deadline { kill(child.processIdentifier, SIGKILL) }
+                    self.queue.asyncAfter(deadline: .now() + 0.1, execute: waitForExit)
+                    return
+                }
+                self.retiringProcess = nil
+                DispatchQueue.main.async(execute: completion)
+            }
+            waitForExit()
+        }
+    }
+
     func stop() {
         queue.async { [weak self] in self?.shutdownRuntime() }
     }
 
     private func ensureStarted(configuration: String, environment: [String: String], generation: Int? = nil, completion: @escaping (Result<Void, Error>) -> Void) {
+        guard retiringProcess == nil else {
+            completion(.failure(URLError(.resourceUnavailable))); return
+        }
         if (task != nil || process != nil || injectedStarted), let current = runtimeConfiguration, current != configuration {
             completion(.failure(NSError(domain: "GuardianHarness", code: 10, userInfo: [NSLocalizedDescriptionKey: "Model routing changed. Restart Agrippa to apply it without altering active sessions."]))); return
         }

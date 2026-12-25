@@ -504,10 +504,16 @@ def _prepare_turn_input(sid: str, session: dict, st: _TurnRun, text: Any, images
         # model before the turn runs (#29923 review defect). Any config.yaml change is adopted on the NEXT
         # turn, after the finally-restore below.
         _apply_pending_model_switch(sid, session)
-        _sync_agent_model_with_config(sid, session)
+        # The desktop launches with its default config and owns live route
+        # changes. The generic sync can splice a marker into a frozen hatch.
+        if not session.get('_agrippa_conversation'):
+            _sync_agent_model_with_config(sid, session)
         _sync_agent_compression_with_config(sid, session)
     _sync_bot_capabilities(sid, session)  # Bot Chat: adopt Settings->Capabilities edits
     st.agent = agent = session["agent"]
+    if '_agrippa_pending_route' in session:
+        from guardian_harness.conversation_routes import apply_pending
+        apply_pending(session, agent)
     # Snapshot after the model sync: a deferred switch's history mutation belongs to this turn.
     with session["history_lock"]:
         st.history = list(session["history"])
@@ -542,6 +548,7 @@ def _prepare_turn_input(sid: str, session: dict, st: _TurnRun, text: Any, images
     if take_speech_interrupted():
         run_message = _prepend_note(run_message, SPEECH_INTERRUPTED_NOTE)
     run_message = _prepend_note(run_message, _pending_reaction_notes(session))
+    run_message = _prepend_note(run_message, session.pop('_agrippa_artifact_note', ''))
     return prompt, _prepend_note(run_message, _hud_surface_note(session)), cols, streamer
 
 
@@ -603,10 +610,18 @@ def _invoke_agent(
         "session.title", sid, {"session_id": _k, "title": t})
     _usage_stop, _usage_thread = _start_usage_ticker(sid, agent)
     steer = session.get('_agrippa_steer')
+    managed = bool(session.get('_agrippa_operation'))
     try:
         from guardian_harness.planning import desktop_plan
         if steer:
             agent._turn_steer_callback = steer
+        # A native receipt covers one turn. Detached children would re-enter
+        # through the generic notification loop without a managed receipt.
+        if managed:
+            from guardian_harness.conversation_routes import apply_pending
+            agent._delegate_inline = True
+
+            agent._turn_route_callback = lambda: apply_pending(session, agent)
         scope = contextlib.nullcontext()
         if session.get('_agrippa_project') and session.get('_agrippa_operation'):
             from guardian_harness.project_history import record_turn
@@ -614,6 +629,9 @@ def _invoke_agent(
         with desktop_plan(session, agent), scope:
             st.result = agent.run_conversation(run_message, **st.run_kwargs)
     finally:
+        if managed:
+            agent._delegate_inline = False
+            agent._turn_route_callback = None
         if steer:
             agent._turn_steer_callback = None
         # Stop AND join before anything emits: a tick surviving past message.complete would

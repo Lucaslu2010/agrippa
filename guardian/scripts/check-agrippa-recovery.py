@@ -23,16 +23,17 @@ def verify(archive):
             raise ValueError('The local release checksum or filename does not match')
     venv = Path(os.environ.get('AGRIPPA_BUILD_VENV', ROOT / '.venvs/agrippa-harness')).absolute()
     python = venv / 'bin/python'
-    run('cargo', 'build', '--locked', '-p', 'agrippa-central')
     with tempfile.TemporaryDirectory(prefix='Agrippa recovery ') as sandbox:
         root = Path(sandbox)
+        central = root / 'agrippa-central'
+        run(sys.executable, '-B', ROOT / 'scripts/build-agrippa-go.py', 'central', '--out', central)
         app = root / 'Agrippa.app'
         home = root / 'test-home'
         home.mkdir(mode=0o700)
         run('ditto', '-x', '-k', archive, root)
         run('codesign', '--verify', '--deep', '--strict', app)
         run(sys.executable, '-I', ROOT / 'scripts/check-bundled-runtime.py', app, ROOT / 'agrippa-runtime', python)
-        env = {'HOME':str(home), 'AGRIPPA_PYTHON':str(python),
+        env = {'HOME':str(home), 'AGRIPPA_PYTHON':str(python), 'AGRIPPA_TEST_CENTRAL':str(central),
                'PATH':os.environ['PATH'], 'LANG':'C.UTF-8', 'TZ':'UTC'}
         run('scripts/run_tests.sh', '-j', '2', 'tests/guardian_harness/test_distributed_process.py',
             'tests/guardian_harness/test_conversation_process.py',

@@ -12,6 +12,8 @@ import Foundation
         var profile = "local", errors: [String] = [], busyIDs = Set<String>()
         var requests: [(String, [String: Any], ([String: Any]) -> Void)] = []
         var bindings: [(String, String)] = []
+        var delayFileCheck = false
+        var fileCheck: ((Bool) -> Void)?
         lazy var manager = ManagedConversationCoordinator(read: { self.store }, publish: { self.store = $0 },
             persist: { candidate in
                 self.writes += 1
@@ -20,7 +22,10 @@ import Foundation
             }, owner: { self.profile }, allowed: { _ in true },
             call: { self.requests.append(($0, $1, $2)) }, bind: { self.bindings.append(($0, $1)) },
             busy: { self.busyIDs.contains($0) }, stateChanged: {}, error: { self.errors.append($0 + ": " + $1) },
-            turnStarted: { _ in self.starts += 1 }, turnFinished: { _ in self.finishes += 1 }, queueContext: { self.route })
+            turnStarted: { _ in self.starts += 1 }, turnFinished: { _ in self.finishes += 1 }, queueContext: { self.route },
+            checkFiles: { _, _, done in
+                if self.delayFileCheck { self.fileCheck = done } else { done(true) }
+            })
         init() {
             var message = ChatMessage(id: "reply", role: "assistant", text: "Canonical completed reply")
             message.canonicalAnchor = CanonicalAnchor(conversationID: "main", operationID: "original", anchorID: "canonical-anchor")
@@ -64,6 +69,7 @@ import Foundation
         f.manager.hatch(original)
         require(f.requests.last!.0 == "agrippa.conversation.operation", "Replayed hatch dispatched a second create")
         let query = f.requests.last!
+        require(query.1["close_missing_branch"] as? [String:String] == ["parent_id": original.parentSessionID, "child_id": intent.conversationID], "Lost branch cannot be closed safely")
         query.2(["operation_id": original.operationID, "conversation_id": intent.conversationID, "status": "complete"])
         require(f.store.sessions.count == 2 && f.store.hatchReceipts.count == 1, "Reconciled child/receipt not published together")
         let child = f.store.sessions[1]
@@ -114,7 +120,7 @@ import Foundation
         require(failed.requests.isEmpty && failed.store.conversationIntents.isEmpty && failed.errors.count > 0, "Uncertain persistence did not fence coordinator")
         let busy = Fixture(); busy.busyIDs.insert("main")
         busy.manager.hatch(busy.request())
-        require(busy.requests.isEmpty, "Busy parent hatched")
+        require(busy.requests.last?.0 == "agrippa.conversation.hatch", "Saved reply could not branch during work")
         let stale = Fixture(), r = Fixture().request()
         stale.manager.hatch(r)
         require(stale.requests.isEmpty, "Wrong revision hatched")
@@ -323,8 +329,7 @@ import Foundation
         }
         revise("edit", UUID().uuidString, target: "user")
         revise("edit", UUID().uuidString, revision: "stale")
-        f.busyIDs.insert("main"); revise("edit", UUID().uuidString); f.busyIDs.remove("main")
-        require(f.requests.count == 2, "Legacy, stale or busy parent reached the runtime")
+        require(f.requests.count == 2, "Legacy or stale parent reached the runtime")
         revise("edit", op); revise("edit", op)
         let edit = f.requests.last!
         require(edit.0 == "agrippa.conversation.revise" && edit.1["source_operation_id"] as? String == turn.id &&
@@ -338,8 +343,41 @@ import Foundation
                 "Revision supplied display context")
         f.openReply(child.id)
         require(f.requests.last!.1["text"] as? String == "new question", "Revised question was not sent")
+        let busy = Fixture()
+        busy.manager.submit("main", text: "running question")
+        busy.openReply("main")
+        let running = busy.store.conversationIntents.last!
+        let runningSubmit = busy.requests.last!
+        runningSubmit.2(["operation_id":running.id, "conversation_id":"main", "status":"running", "can_revise":true])
+        let original = busy.store.sessions[0]
+        busy.busyIDs.insert("main")
+        busy.delayFileCheck = true
+        let file = AttachmentReference(path:"/tmp/synthetic-picture.png", size:1, sha256:String(repeating:"a",count:64))
+        busy.manager.revise("main", operationID:UUID().uuidString, messageID:original.messages[2].id,
+                            expectedRevision:original.transcriptRevision, mode:"edit", text:"draft during work\n" + file.path,
+                            attachments:[file])
+        require(busy.fileCheck != nil, "Edited attachment skipped verification")
+        busy.store.sessions[0].messages[3].receiveAssistantText("Streaming while files are verified", delta:true)
+        let verify = busy.fileCheck
+        busy.fileCheck = nil
+        verify?(true)
+        let branch = busy.requests.last!
+        require(branch.0 == "agrippa.conversation.revise", "Active request has no editable predecessor")
+        busy.store.sessions[0].messages[3].receiveAssistantText("Later output", delta:true)
+        busy.result(branch)
+        require(busy.store.sessions[1].fork?.rewindDraft == "draft during work" &&
+                busy.store.sessions[1].messages.isEmpty, "Busy source should keep the edited branch as a draft")
+
         f.result(f.requests.last!,text: "revised answer",conversation: child.id)
         f.store.selectedSessionID = "main"
+        let missing = UUID().uuidString
+        revise("edit", missing)
+        f.requests.last!.2(["error":"timeout"])
+        let lost = f.store.conversationIntents.last!
+        f.manager.reconcile(missing)
+        require(f.requests.last!.1["close_missing_branch"] != nil, "Missing edit reconciliation was read-only")
+        f.requests.last!.2(["operation_id":missing, "conversation_id":lost.conversationID, "kind":"hatch", "status":"failed", "error":"revision_unavailable"])
+        require(f.store.conversationIntents.last?.status == "failed" && f.store.sessions.count == 2, "Confirmed failed edit still blocked switching")
         let regenerate = UUID().uuidString
         revise("regenerate", regenerate)
         f.requests.last!.2(["error": "lost acknowledgement"])

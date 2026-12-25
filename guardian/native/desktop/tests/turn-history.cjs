@@ -75,6 +75,42 @@ async function check() {
     assert.equal(model.calls.length,11);
     assert.equal(JSON.stringify(model.calls.at(-1).messages).split('Keep the footer.').length,2);
     console.log('PASS current-turn note received exactly once after tool result');
+
+    for (const mode of ['direct','queued','restart']) {
+      const old = `Interrupted ${mode}`, next = `Follow-up ${mode}`;
+      const count = model.calls.length;
+      model.pause();
+      await action('message.send',{sessionID,text:old});
+      await until(()=>model.calls.length>count,'held request');
+      const operationID = state().conversationIntents.at(-1).id, itemID=randomUUID();
+      if (mode!=='direct') await action('message.queue',{sessionID,after:operationID,itemID,text:next});
+      if (mode==='restart') {
+        // Drop only the first cancel RPC to force an unconfirmed cancellation.
+        const turns=app.turns, perform=turns.perform;
+        turns.perform=async function(job,method,...args) {
+          if(method==='cancel') { this.perform=perform; return; }
+          return perform.call(this,job,method,...args);
+        };
+      }
+      await action('conversation.cancel',{sessionID,operationID});
+      if (mode==='restart') await action('runtime.restart',{operationID});
+      await ready();
+      assert.equal(state().conversationIntents.at(-1).status,'failed');
+      assert.equal(model.calls.length,count+1);
+      model.release();
+      if(mode==='direct') await action('message.send',{sessionID,text:next});
+      else await action('queue.resume',{sessionID,itemID});
+      await ready();
+      assert.deepEqual(errors,[]);
+      assert.equal(model.calls.length,count+2);
+      const messages=model.calls.at(-1).messages;
+      assert.equal(messages.at(-1).content,next);
+      assert.equal(messages.at(-2).role,'assistant');
+      assert.match(messages.at(-2).content,/interrupted/i);
+      assert.equal(messages.at(-3).content,old);
+      assert.equal(current().messages.at(-3).completion,'interrupted');
+    }
+    console.log('PASS canceled instructions stay historical across direct sends, queued sends and runtime restart');
   } finally {
     model.release();
     await f.close();

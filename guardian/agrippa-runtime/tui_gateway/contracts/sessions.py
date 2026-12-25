@@ -146,6 +146,7 @@ method("session.create", params=SessionCreateParams, result=SessionCreateResult,
 
 
 class SessionResumeParams(SessionParams):
+    desktop_use_config: bool = False
     """``session_id`` is the STORED id (or an exact title); the reply's ``session_id`` is the runtime id."""
 
     cols: int | None = None

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <title>Agrippa Setup</title>
+  <link rel="stylesheet" href="GuardianUI/styles.css">
+  <link rel="stylesheet" href="installer.css">
+  <script src="installer.js" defer></script>
+</head>
+<body>
+  <main class="setup">
+    <header><img width="56" height="56" src="GuardianUI/mark.png" alt=""><h1>Agrippa Setup</h1></header>
+    <p id="status" class="caption" role="status"></p>
+    <progress id="progress" aria-label="Setup progress" hidden></progress>
+    <ul id="stages" hidden></ul>
+    <div class="row-actions">
+      <button id="start" class="primary" type="button" hidden>Install Agrippa</button>
+      <button id="cancel" type="button" hidden>Cancel</button>
+      <button id="open" class="primary" type="button" hidden>Open Agrippa</button>
+      <button id="logs" class="secondary" type="button" hidden>Open logs</button>
+    </div>
+    <details id="output" hidden>
+      <summary>Setup details</summary>
+      <pre id="log"></pre>
+    </details>
+  </main>
+</body>
+</html>

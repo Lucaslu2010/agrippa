@@ -88,6 +88,14 @@ _EXIT_REASON_PREFIX_EXPLANATIONS = (
 
 # ``session_persistence_failed`` refined by the classified cause (lock contention ≠ disk full).
 _PERSISTENCE_CAUSE_EXPLANATIONS: Dict[str, str] = {
+    "sync_workspace_limit": (
+        "Agrippa paused because this workspace exceeds the sync snapshot limits. "
+        "Start a synced conversation in a smaller workspace."
+    ),
+    "sync_checkpoint": (
+        "Agrippa paused because it couldn't complete the sync checkpoint. "
+        "Check the conversation's sync status before continuing."
+    ),
     "compression": (
         "the turn was stopped because another process was "
         "compressing this session. Your message should already be "

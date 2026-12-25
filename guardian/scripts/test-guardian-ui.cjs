@@ -70,7 +70,7 @@ function settlePendingError(action = 'guardian') { window.guardian.actionError({
 receive(); settings('connection');
 assert.match(text(), /Local only is not a network ban/);
 assert.match(text(), /remote model APIs remain available/);
-assert.match(text(), /History stays in its local or account profile/);
+assert.match(text(), /Switching keeps your chats, running tasks and pending requests in their original profile/);
 assert.equal(document.querySelectorAll('.settings-link').length, 5);
 assert.equal($('.mode-choice.selected').dataset.mode, 'localOnly');
 noAction(() => run("send('agrippa.login',{username:'synthetic',password:'not-a-real-password'})"));
@@ -120,9 +120,9 @@ clickAction('agrippa.restore'); lastAction('agrippa.restore', {});
 assert.equal(run('connection.mode'), 'connected');
 assert.equal(run('connection.runtimeOwner'), 'fixture-account');
 settlePendingError('agrippa.restore');
-receive(base, { ...online, transition: { pending: false, busyReason: 'A side task is still summarizing.' } });
+receive(base, { ...online, transition: { pending: false, modeBusyReason: 'Finish workspace selection before changing profiles.' } });
 noAction(() => clickCall('requestMode', args => args[0] === 'localOnly'));
-assert.match(text(), /side task is still summarizing/);
+assert.match(text(), /Finish workspace selection before changing profiles/);
 receive(base, online);
 clickCall('requestMode', args => args[0] === 'localOnly');
 lastAction('connection.setMode', { mode: 'localOnly' });
@@ -597,7 +597,8 @@ settings('appearance');
 byID('appearance').value = 'dark'; document.emit('change', { target: byID('appearance') }); lastAction('preference.update', { appearance: 'dark' });
 byID('reduced-motion').checked = true; document.emit('change', { target: byID('reduced-motion') }); lastAction('preference.update', { reducedMotion: true });
 receive(); chat(); byID('prompt').value = 'Private draft in one runtime';
-receive(base, online); assert.equal(byID('prompt').value, '', 'draft controls must not cross runtime owners');
+receive(base, online); assert.equal(byID('prompt').value, 'Keep this draft while signing in', 'each runtime restores only its own draft');
+receive(); assert.equal(byID('prompt').value, 'Private draft in one runtime');
 console.log('PASS memory/skill/provider editor payloads, fresh defaults, modal focus trap and runtime-private drafts');
 
 // Markdown contract and CSP are exercised against the actual loaded renderer.
@@ -605,7 +606,7 @@ context.markdown = '# Heading\n\n**bold** *italic* ~~strike~~ ==mark==\n\n- [x] 
 const rendered = run('renderModelText(markdown)');
 const container = document.createElement('div'); container.innerHTML = rendered;
 assert.ok(container.querySelector('h1')); assert.ok(container.querySelector('strong')); assert.ok(container.querySelector('em'));
-assert.ok(container.querySelector('.md-table')); assert.ok(container.querySelector('.fraction')); assert.ok(container.querySelector('input').disabled);
+assert.ok(container.querySelector('.md-table')); assert.ok(container.querySelector('mfrac')); assert.ok(container.querySelector('input').disabled);
 assert.equal(container.querySelector('img'), null); assert.equal(container.querySelector('script'), null);
 assert.ok(container.querySelectorAll('a').every(anchor => !anchor.getAttribute('href').startsWith('javascript:')));
 assert.ok(container.textContent.includes('<img src=x onerror=alert(1)>'));
@@ -971,7 +972,8 @@ const activeTurn = { ...unknown, id:'active', purpose:'normal', status:'running'
 const busyQueue = {...childState, conversationIntents:[activeTurn],modelHierarchy:['synthetic/local-model']};
 receive(busyQueue);
 assert.match(text(), /Working on your reply/);
-assert.doesNotMatch(text(), /Check status|before sending again/);
+assert.match(text(), /Check status/);
+assert.doesNotMatch(text(), /before sending again/);
 assert.match(text(), /Cancel this turn/);
 const queuedField=byID('prompt');
 queuedField.value='Unsent <draft> first';

@@ -37,7 +37,7 @@ def install(server, sync_service):
 
     handlers = {
         'chat': 'chat', 'open': 'open', 'hatch': 'hatch', 'operation': 'operation',
-        'submit': 'submit', 'cancel': 'cancel', 'revise': 'revise', 'steer': 'steer',
+        'submit': 'submit', 'route': 'route', 'cancel': 'cancel', 'revise': 'revise', 'steer': 'steer',
         'summary.attach': 'summary_attach', 'sync': 'sync', 'rename': 'rename',
     }
     # These handlers may wait on native requests (lease/key/credential) or this

@@ -18,6 +18,8 @@ struct CompanionRequest: Codable {
     var offset: Int?
     var text: String?
     var messageID: String?
+    var requestID: String?
+    var answers: [String:String]?
 }
 
 struct CompanionThread: Codable, Equatable, Identifiable {
@@ -26,6 +28,25 @@ struct CompanionThread: Codable, Equatable, Identifiable {
     let chat: Bool
     let busy: Bool
     let revision: String
+    var waiting: Bool?
+    var turnID: String?
+}
+
+struct CompanionQuestion: Codable, Equatable {
+    let qid: String
+    let question: String
+    let choices: [String]
+    let multi_select: Bool
+}
+
+struct CompanionInteraction: Codable, Equatable, Identifiable {
+    let kind: String
+    let id: String
+    var task: String?
+    var command: String?
+    var reason: String?
+    var questions: [CompanionQuestion]?
+    var answers: [String:String]?
 }
 
 struct CompanionLine: Codable, Identifiable, Equatable {
@@ -41,6 +62,8 @@ struct CompanionReply: Codable {
     var threads: [CompanionThread]?
     var more: Bool?
     var thread: CompanionThread?
+    var agentEnabled: Bool?
+    var interaction: CompanionInteraction?
     var messages: [CompanionLine]?
     var before: String?
 }

@@ -1,0 +1,7 @@
+:root { color-scheme: light dark; font-family: -apple-system, sans-serif; color: CanvasText; background: transparent; }
+html, body { margin: 0; padding: 0; min-width: 0; }
+#message { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; padding-bottom: 2px; }
+.agrippa-math-block { margin: 12px 0; padding: 8px 0; overflow-x: auto; white-space: normal; }
+.agrippa-math-inline { white-space: normal; }
+.katex math { font-size: 1.12em; }
+.math-source { white-space: pre-wrap; font-size: .9em; }

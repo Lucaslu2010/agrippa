@@ -50,7 +50,14 @@ class _TerminalSlot:
             # Read policy only. _plan_execution/_acquire_env resolve cwd and
             # shell state later, after the previous result has been persisted.
             config = tt._get_env_config()
-            if isinstance(ref.args.get("command"), str):
+            command = ref.args.get("command")
+            from tools.approval_context import get_current_session_key
+
+            workspace = (tt._readonly_python_workspace(command, config["env_type"], get_current_session_key())
+                         if isinstance(command, str) and not (ref.args.get("background") or ref.args.get("pty")) else None)
+            # Read-only Python resolves the actual execution cwd and launches
+            # its sandbox after earlier calls have settled.
+            if isinstance(command, str) and not workspace:
                 from tools.approval_context import set_current_observability_context, reset_current_observability_context
                 tokens = set_current_observability_context(
                     tool_call_id=ref.call_id, session_id=self.batch.agent.session_id or "",

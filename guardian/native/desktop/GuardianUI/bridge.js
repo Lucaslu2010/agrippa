@@ -73,9 +73,14 @@ function transportReason(requireOnline = true) {
   if (requireOnline && !isOnline()) return tr("An online Agrippa account is required.");
   return '';
 }
+function modeBusyReason() {
+  if (!modeRequest && connection.transition?.canReturnLocal && isConnectedMode()) return '';
+  return transitionPending() ? tr("Wait for the current mode transition.") : tr(connection.transition?.modeBusyReason) || '';
+}
 function workBusyReason() {
   if (transitionPending()) return tr("Wait for the current mode transition.");
   if (nativeBusyReason()) return nativeBusyReason();
+  if (list(state.conversationIntents).some(operationUnresolved)) return tr("Reconcile saved conversation operations before changing profiles.");
   if (Object.values(state.runtimeStatuses || {}).some(status => status?.active)) return tr("Wait for all running work to finish.");
   if (list(state.pendingQuestions).length) return localText('Answer or cancel the open question first.','请先回答问题或取消本轮。');
   if (list(state.pendingApprovals).length) return tr("Resolve the pending command approvals first.");
@@ -163,7 +168,7 @@ function actionBlockReason(action, payload) {
     if (transitionPending()) return tr("Wait for the mode transition.");
     if (action === 'conversation.hatch') {
       const parent = state.sessions.find(item => item.id === payload.parentSessionID);
-      if (!parent || parent.transcriptRevision !== payload.expectedRevision || conversationBusy(parent)) return tr("Refresh the completed parent reply before hatching.");
+      if (!parent || parent.transcriptRevision !== payload.expectedRevision) return tr("Refresh the completed parent reply before hatching.");
     }
   }
   if (['message.send', 'message.queue', 'message.steer', 'queue.resume', 'task.start', 'task.message'].includes(action)) return executionBlockReason();
@@ -236,8 +241,8 @@ function send(action, payload = {}) {
   return true;
 }
 function requestMode(mode) {
-  if (!['localOnly', 'connected'].includes(mode) || mode === connection.mode || transitionPending()) return;
-  const busy = workBusyReason();
+  if (!['localOnly', 'connected'].includes(mode) || mode === connection.mode || modeRequest) return;
+  const busy = modeBusyReason();
   if (busy) { showActionError({ action: 'connection.setMode', message: busy }); return; }
   modeRequest = mode;
   modeTransitionSeen = false;
@@ -250,6 +255,9 @@ function showActionError(error) {
     modelSyncDialog.request=null;
     modelSyncDialog.error=modelSyncFailure('model_network');
   }
+  const refreshControls = pendingMainSend || pendingTaskStart || pendingSideSend || pendingOperation ||
+    modeRequest || credentialVaultInFlight || codexVersionInFlight || modelSyncDialog || revisionDialog ||
+    pendingSteers.size || answerDrafts.size;
   questionFailure(action);
   revisionFailure(action, String(tr(error?.message) || tr('Action failed. Try again.')));
   if (action === 'credentialVault.authorize' || action === 'credentialVault') credentialVaultInFlight = false;
@@ -265,20 +273,21 @@ function showActionError(error) {
     pendingOperation = null;
     clearTimeout(pendingTimer);
   }
-  render();
+  if (refreshControls) render();
+  else renderNotice();
 }
 function receive(next, incoming) {
-  const priorOwner = connection.runtimeOwner, priorSession = state.selectedSessionID;
+  const previous = connection, priorOwner = connection.runtimeOwner, priorSession = state.selectedSessionID;
   state = { ...next, sessions: list(next?.sessions), sideTasks: list(next?.sideTasks), providers: list(next?.providers), modelHierarchy: list(next?.modelHierarchy), preferences: next?.preferences || {} };
   connection = { ...incoming, mode: incoming?.mode === 'connected' ? 'connected' : 'localOnly', transition: incoming?.transition || { pending: false, busyReason: null } };
   if (modeRequest) {
     if (connection.transition.pending) modeTransitionSeen = true;
-    if (connection.mode === modeRequest || (!connection.transition.pending && (modeTransitionSeen || connection.transition.busyReason))) {
+    if (connection.mode === modeRequest || (!connection.transition.pending && (modeTransitionSeen || connection.transition.modeBusyReason))) {
       modeRequest = null;
       modeTransitionSeen = false;
     }
   }
-  if (priorOwner !== undefined && priorOwner !== connection.runtimeOwner) resetPrivateSurface();
+  if (priorOwner !== undefined && priorOwner !== connection.runtimeOwner) switchPrivateSurface(previous);
   if (priorSession !== state.selectedSessionID) {
     quick=null;
     sideTaskDraftOpen = false;

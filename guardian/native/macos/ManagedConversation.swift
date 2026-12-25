@@ -89,6 +89,7 @@ struct ConversationIntent: Codable, Equatable, Identifiable {
     var userMessageID: String? = nil
     var revisionRequest: RevisionRequest? = nil
     var revisionSubmitID: String? = nil
+    var remote: Bool? = nil
     var canSteer: Bool? = nil
     var steers: [TurnSteer]? = nil
 
@@ -160,6 +161,8 @@ final class ManagedConversationCoordinator {
     private func session(_ id: String) -> Session? {
         read().sessions.first { $0.id == id && !$0.archived && $0.effectiveRuntimeOwner == owner() }
     }
+    var hasProjectWrite: Bool { !projectWrites.isEmpty }
+
     func isManagedTurn(_ id: String) -> Bool {
         read().conversationIntents.contains { $0.owner == owner() && $0.conversationID == id && $0.kind == .submit && $0.unresolved }
     }
@@ -173,7 +176,7 @@ final class ManagedConversationCoordinator {
             guard old.kind == .hatch, old.hatchRequest == request else { error("conversation.hatch", "Operation ID conflicts with saved intent."); return }
             reconcile(old.id); return
         }
-        guard let parent = session(request.parentSessionID), !busy(parent.id), !pending(parent.id),
+        guard let parent = session(request.parentSessionID),
               parent.transcriptRevision == request.expectedRevision,
               let index = parent.displayMessages.firstIndex(where: { $0.id == request.parentMessageID }),
               let anchor = parent.displayMessages[index].canonicalAnchor,
@@ -183,7 +186,7 @@ final class ManagedConversationCoordinator {
               parent.displayMessages[...index].allSatisfy({ $0.completion == .complete }),
               !request.title.isEmpty, request.title.count <= 200,
               !request.operationID.isEmpty else {
-            error("conversation.hatch", "Choose an idle conversation's runtime-confirmed completed reply. Refresh if the transcript changed."); return
+            error("conversation.hatch", "Choose a runtime-confirmed completed reply. Refresh if the transcript changed."); return
         }
         var candidate = read()
         guard candidate.conversationIntents.count < 4096, candidate.hatchReceipts.count < ConversationArchive.receiptLimit else { error("conversation.hatch", "Durable operation limit reached; no receipts were evicted."); return }
@@ -214,7 +217,7 @@ final class ManagedConversationCoordinator {
     }
 
     func revise(_ id: String, operationID: String, messageID: String, expectedRevision: String,
-                mode: String, text: String, attachments: [AttachmentReference]? = nil, restore: RevisionRestore? = nil) {
+                mode: String, text: String, attachments: [AttachmentReference]? = nil, restore: RevisionRestore? = nil, draftOnly: Bool = false) {
         let action = "conversation.revise"
         guard !fenced, allowed(action), let parent = session(id),
               let source = parent.messages.first(where: { $0.id == messageID && $0.role == "user" }),
@@ -222,7 +225,7 @@ final class ManagedConversationCoordinator {
               parent.textOnly != true, parent.repairTicketID == nil,
               read().conversationIntents.contains(where: {
                   $0.id == oid && $0.conversationID == id && $0.owner == owner() && $0.userMessageID == messageID &&
-                  $0.kind == .submit && $0.purpose == "normal" && !$0.unresolved
+                  $0.kind == .submit && $0.purpose == "normal"
               }), let request = RevisionRequest(source: source, sessionID: id, operationID: operationID,
                   expectedRevision: expectedRevision, mode: mode, text: text, attachments: attachments, restore: restore) else {
             error(action, "This message has no matching revision boundary. Copy it to a draft."); return
@@ -232,23 +235,32 @@ final class ManagedConversationCoordinator {
             if old.status == "unknown" { reconcile(old.id) }
             return
         }
+        guard parent.transcriptRevision == expectedRevision,
+              let offset = parent.displayMessages.firstIndex(where: { $0.id == messageID }) else {
+            error(action, "Review this version again before continuing."); return
+        }
+        let boundary = Array(parent.displayMessages[...offset])
         verified(request.attachments, action: action) { [weak self] in
-            self?.beginRevision(request, sourceOperationID: oid)
+            self?.beginRevision(request, sourceOperationID: oid, boundary: boundary, draftOnly: draftOnly)
         }
     }
 
-    private func beginRevision(_ request: RevisionRequest, sourceOperationID: String) {
+    private func beginRevision(_ request: RevisionRequest, sourceOperationID: String, boundary: [ChatMessage], draftOnly: Bool) {
         let action = "conversation.revise"
         var candidate = read()
         let id = request.sessionID
         if candidate.conversationIntents.contains(where: { $0.id == request.operationID && $0.revisionRequest == request }) { return }
-        guard !fenced, allowed(action), let parent = session(id), !busy(id), !pending(id),
-              candidate.selectedSessionID == id, candidate.selectedSideTaskID == nil, parent.followUps == nil,
-              parent.transcriptRevision == request.expectedRevision, itemAvailable(request.operationID, in: candidate),
-              let offset = parent.displayMessages.firstIndex(where: { $0.id == request.messageID }) else {
+        let blocked = busy(id) || pending(id)
+        guard !fenced, allowed(action), let parent = session(id),
+              request.mode != "resend" || (!blocked && parent.followUps == nil),
+              request.restore == nil || !blocked,
+              candidate.selectedSessionID == id, candidate.selectedSideTaskID == nil,
+              request.mode != "resend" || parent.transcriptRevision == request.expectedRevision,
+              parent.displayMessages.prefix(boundary.count).elementsEqual(boundary),
+              itemAvailable(request.operationID, in: candidate) else {
             error(action, "Wait for active work, check queued messages, then review this version again."); return
         }
-        let needsSubmit = request.mode != "rewind"
+        let needsSubmit = request.mode != "rewind" && !draftOnly && !blocked
         guard candidate.conversationIntents.count + (needsSubmit && request.mode != "resend" ? 2 : 1) <= 4096,
               candidate.hatchReceipts.count < ConversationArchive.receiptLimit else {
             error(action, "The saved operation limit was reached. No history was removed."); return
@@ -264,7 +276,7 @@ final class ManagedConversationCoordinator {
                                  expectedRevision: request.expectedRevision, title: title)
         let intent = ConversationIntent(id: request.operationID, owner: owner(), kind: .hatch,
             conversationID: UUID().uuidString, status: "pending", hatchRequest: hatch,
-            inheritedMessages: Array(parent.displayMessages[..<offset]), parentID: parent.id,
+            inheritedMessages: Array(boundary.dropLast()), parentID: parent.id,
             revisionRequest: request, revisionSubmitID: needsSubmit ? UUID().uuidString : nil)
         candidate.conversationIntents.append(intent)
         guard commit(candidate) else { return }
@@ -332,9 +344,9 @@ final class ManagedConversationCoordinator {
         var candidate = read()
         guard !fenced, allowed(action), let context = queueContext(), let current = session(id),
               current.textOnly != true, let index = candidate.sessions.firstIndex(where: { $0.id == id }),
-              candidate.conversationIntents.contains(where: {
+              let original = candidate.conversationIntents.first(where: {
                   $0.owner == owner() && $0.id == predecessor && $0.conversationID == id &&
-                  $0.kind == .submit && $0.purpose == "normal" && ["pending", "running"].contains($0.status)
+                  $0.kind == .submit && $0.purpose == "normal" && $0.unresolved
               }), itemAvailable(itemID, in: candidate), attachments.allSatisfy({ $0.valid && clean.contains($0.path) }) else {
             error(action, "The turn changed. Review your draft and send again."); return
         }
@@ -342,7 +354,8 @@ final class ManagedConversationCoordinator {
         queue.items.append(.init(id: itemID, text: clean, attachments: attachments.isEmpty ? nil : attachments,
                                  contextSelection: contextSelection))
         guard queue.valid else { error(action, "Queue up to 8 messages of 64 KB each."); return }
-        if queue.after != predecessor || (armed[predecessor] != nil && armed[predecessor] != context) {
+        if !["pending", "running"].contains(original.status) || queue.after != predecessor ||
+            (armed[predecessor] != nil && armed[predecessor] != context) {
             queue.after = nil
         }
         candidate.sessions[index].followUps = queue
@@ -434,9 +447,25 @@ final class ManagedConversationCoordinator {
                      contextSelection: selected.followUps?.items.first?.contextSelection ?? contextSelection)
     }
 
+    func submitRemote(_ selected: Session, text: String, operationID: String) -> Bool {
+        var candidate = read()
+        guard !fenced, allowed("message.send"), itemAvailable(operationID, in: candidate),
+              candidate.conversationIntents.count < 4096, !busy(selected.id), !pending(selected.id),
+              selected.effectiveRuntimeOwner == owner(), !selected.archived, selected.textOnly != true,
+              selected.repairTicketID == nil, selected.followUps == nil,
+              selected.canonicalBinding != nil || (selected.fork == nil && selected.logicalSessionID == nil)
+        else { return false }
+        if !candidate.sessions.contains(where: { $0.id == selected.id }) {
+            candidate.sessions.insert(selected, at: 0)
+        }
+        commitSubmit(candidate, selected: selected, text: text, purpose: "normal",
+                     operationID: operationID, attachments: [], remote: true)
+        return read().conversationIntents.contains { $0.id == operationID && $0.owner == owner() && $0.remote == true }
+    }
+
     private func commitSubmit(_ initial: DesktopStore, selected: Session, text: String, purpose: String,
                               operationID: String, attachments: [AttachmentReference], revision: RevisionRequest? = nil,
-                              contextSelection: ContextSelection? = nil) {
+                              contextSelection: ContextSelection? = nil, remote: Bool = false) {
         var candidate = initial
         let id = selected.id
         guard let index = candidate.sessions.firstIndex(where: { $0.id == id }) else { return }
@@ -461,7 +490,7 @@ final class ManagedConversationCoordinator {
         let reply = ChatMessage(role: "assistant", text: "", completion: .streaming)
         let intent = ConversationIntent(id: operationID, owner: owner(), kind: .submit,
             conversationID: id, status: "pending", purpose: purpose, messageID: reply.id,
-            userMessageID: user.id, revisionRequest: revision)
+            userMessageID: user.id, revisionRequest: revision, remote: remote ? true : nil)
         candidate.conversationIntents.append(intent)
         candidate.sessions[index].messages.append(user)
         candidate.sessions[index].messages.append(reply)
@@ -470,8 +499,8 @@ final class ManagedConversationCoordinator {
         turnStarted(id)
         let named = candidate.sessions[index]
         var params: Reply = ["conversation_id": id, "title": String(named.title.unicodeScalars.prefix(200)),
-            "require_existing": selected.canonicalBinding != nil || selected.fork != nil,
-            "cwd": selected.workspacePath ?? FileManager.default.homeDirectoryForCurrentUser.path]
+            "require_existing": selected.canonicalBinding != nil || selected.fork != nil]
+        if let project = selected.workspacePath { params["cwd"] = project }
         if named.logicalSessionID == id, named.untitled != true, !named.title.isEmpty, named.title.utf8.count <= 1000 {
             params["display_title"] = named.title
         }
@@ -528,13 +557,22 @@ final class ManagedConversationCoordinator {
             guard let self else { return }
             self.requests.remove(key)
             guard self.owner() == expectedOwner else { return }
+            if method == "agrippa.conversation.operation", result["error"] != nil, result["status"] == nil {
+                self.error("conversation.reconcile", "Could not check the turn. You can retry or cancel it.")
+                return
+            }
             self.accept(intent.id, result: result)
         }
     }
     func reconcile(_ operationID: String) {
         guard !fenced, allowed("conversation.reconcile"),
               let intent = read().conversationIntents.first(where: { $0.id == operationID && $0.owner == owner() }) else { return }
-        invoke(intent, method: "agrippa.conversation.operation", params: ["operation_id": operationID])
+        var params: Reply = ["operation_id": operationID]
+        if intent.kind == .hatch, let parent = intent.parentID, intent.revisionRequest?.restore == nil,
+           ["unknown", "not_found"].contains(intent.status) {
+            params["close_missing_branch"] = ["parent_id": parent, "child_id": intent.conversationID]
+        }
+        invoke(intent, method: "agrippa.conversation.operation", params: params)
     }
     func cancel(_ id: String, operationID: String) {
         guard !fenced, allowed("conversation.cancel"),
@@ -637,6 +675,8 @@ final class ManagedConversationCoordinator {
               let status = result["status"] as? String,
               (result["conversation_id"] as? String == (intent.kind == .summaryAttach ? intent.parentID : intent.conversationID) || status == "not_found"),
               ["complete", "running", "unknown", "failed", "not_found", "cancel_requested"].contains(status) else { unknown(id); return }
+        if status == "not_found", intent.status == "pending" ||
+            requests.contains("agrippa.conversation.submit\u{0}" + id) { return }
         let followUp = session(intent.conversationID)?.followUps
         let advance = status == "complete" && intent.kind == .submit && intent.purpose == "normal" &&
             ["pending", "running"].contains(intent.status) && followUp?.after == id &&
@@ -650,7 +690,7 @@ final class ManagedConversationCoordinator {
         if intent.kind == .submit {
             candidate.conversationIntents[index].canSteer = status == "running" && result["can_steer"] as? Bool == true
             candidate.conversationIntents[index].settleSteers(result, terminal: !["running", "cancel_requested"].contains(status))
-            if ["complete", "failed"].contains(status), result["can_revise"] as? Bool == true,
+            if result["can_revise"] as? Bool == true,
                let s = candidate.sessions.firstIndex(where: { $0.id == intent.conversationID }),
                let m = candidate.sessions[s].messages.firstIndex(where: { $0.id == intent.userMessageID && $0.operationID == id }) {
                 candidate.sessions[s].messages[m].canRevise = true
@@ -663,13 +703,15 @@ final class ManagedConversationCoordinator {
                 guard let request = intent.hatchRequest, let inherited = intent.inheritedMessages,
                       let parent = candidate.sessions.first(where: { $0.id == request.parentSessionID && $0.effectiveRuntimeOwner == intent.owner }),
                       !candidate.sessions.contains(where: { $0.id == intent.conversationID }) else { unknown(id); return }
+                let parentStillRunning = candidate.conversationIntents.contains {
+                    $0.owner == owner() && $0.conversationID == parent.id && $0.kind == .submit && $0.unresolved
+                }
                 var fork = ConversationFork(parentSessionID: parent.id, parentMessageID: request.parentMessageID,
                     parentRevision: request.expectedRevision, inheritedMessages: inherited)
                 if let revision = intent.revisionRequest {
-                    guard parent.transcriptRevision == request.expectedRevision else { unknown(id); return }
                     fork.revisionMode = revision.mode
                     fork.revisionOperationID = revision.operationID
-                    if revision.mode == "rewind" || intent.status != "pending" {
+                    if intent.revisionSubmitID == nil || intent.status != "pending" || parentStillRunning {
                         let paths = Set(revision.attachments.map(\.path))
                         fork.rewindDraft = revision.text.components(separatedBy: "\n").filter { !paths.contains($0) }
                             .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -677,13 +719,16 @@ final class ManagedConversationCoordinator {
                 }
                 // The operation result proves mapping existence; open obtains the
                 // concrete stored identity later, never seeds this child.
-                candidate.sessions.append(Session(id: intent.conversationID, title: request.title, pinned: false, archived: false,
+                var child = Session(id: intent.conversationID, title: request.title, pinned: false, archived: false,
                     messages: [], workspacePath: parent.workspacePath, workspaceID: parent.workspaceID,
-                    runtimeOwner: intent.owner, fork: fork, canonicalBinding: CanonicalBinding(storedSessionID: nil)))
+                    runtimeOwner: intent.owner, fork: fork, canonicalBinding: CanonicalBinding(storedSessionID: nil))
+                child.composerModel = parent.composerModel
+                child.composerEffort = parent.composerEffort
+                candidate.sessions.append(child)
                 candidate.hatchReceipts.append(HatchReceipt(owner: intent.owner, request: request, childSessionID: intent.conversationID, state: .created))
                 candidate.selectedSessionID = intent.conversationID; candidate.selectedSideTaskID = nil
                 if !candidate.openSessionIDs.contains(intent.conversationID) { candidate.openSessionIDs.append(intent.conversationID) }
-                if intent.status == "pending", let revision = intent.revisionRequest, let nextID = intent.revisionSubmitID,
+                if !parentStillRunning, intent.status == "pending", let revision = intent.revisionRequest, let nextID = intent.revisionSubmitID,
                    let child = candidate.sessions.last {
                     commitSubmit(candidate, selected: child, text: revision.text, purpose: "normal",
                                  operationID: nextID, attachments: revision.attachments, revision: revision)
@@ -779,7 +824,7 @@ struct RecoveryPreview: Decodable {
 extension ManagedConversationCoordinator {
     private static let projectMethods: Set<String> = [
         "list", "read", "search", "changes", "outputs", "locate", "history", "history.clear",
-        "worktree", "restore.preview", "restore.apply", "restore.undo", "edit", "reveal"
+        "worktree", "restore.preview", "restore.apply", "restore.undo", "edit", "reveal", "subagents", "download", "thumbnail"
     ]
 
     func workspace(_ payload: Reply, completion: @escaping (Reply) -> Void) {
@@ -787,9 +832,34 @@ extension ManagedConversationCoordinator {
               let id = payload["sessionID"] as? String, let params = payload["params"] as? Reply,
               params["conversation_id"] == nil else { completion(["error":"invalid"]); return }
         guard !fenced, allowed("conversation.workspace"), let row = session(id), read().selectedSessionID == id,
-              row.textOnly != true, row.repairTicketID == nil, row.fork == nil || row.canonicalBinding != nil,
-              let root = row.workspacePath, Self.scopedWorkspace(root) else { completion(["error":"unavailable"]); return }
+              row.textOnly != true, row.repairTicketID == nil else { completion(["error":"unavailable"]); return }
         let ownerAtOpen = owner()
+        let stage = method == "download" || method == "thumbnail"
+        let artifact = (params["path"] as? String)?.hasPrefix("artifact:") == true
+        if artifact || method == "subagents" || row.workspacePath == nil {
+            if method == "subagents" && row.canonicalBinding == nil {
+                completion(["conversation_id":id, "subagents":[], "messages":[], "truncated":false]); return
+            }
+            guard stage || method == "subagents" || ["list", "read", "search"].contains(method) else {
+                completion(["error":"unavailable"]); return
+            }
+            guard !artifact || stage || method == "read" else { completion(["error":"invalid"]); return }
+            let operation = method == "subagents" ? method : (artifact ? "artifact." : "home.") + (stage ? "stage" : method)
+            var request = params
+            request["conversation_id"] = id
+            call("agrippa.workspace." + operation, request) { [weak self] response in
+                guard let self, !self.fenced, self.owner() == ownerAtOpen, self.read().selectedSessionID == id,
+                      self.session(id)?.workspacePath == row.workspacePath else {
+                    if let file = Self.stagedFile(response) { Self.removeStagedFile(file) }
+                    completion(["error":"changed"]); return
+                }
+                completion(response["conversation_id"] as? String == id ? response :
+                    ["error":response["projectReason"] as? String ?? "unavailable"])
+            }
+            return
+        }
+        guard row.fork == nil || row.canonicalBinding != nil, let root = row.workspacePath,
+              Self.scopedWorkspace(root) else { completion(["error":"unavailable"]); return }
         let valid = { [weak self] in
             guard let self else { return false }
             return !self.fenced && self.owner() == ownerAtOpen && self.read().selectedSessionID == id &&
@@ -832,8 +902,11 @@ extension ManagedConversationCoordinator {
             let external = ["edit","reveal"].contains(method)
             var request = params
             request["conversation_id"] = id
-            self.call("agrippa.workspace." + (external ? "read" : method), request) { response in
-                guard valid() else { finish(["error":"changed"]); return }
+            self.call("agrippa.workspace." + (stage ? "stage" : external ? "read" : method), request) { response in
+                guard valid() else {
+                    if let file = Self.stagedFile(response) { Self.removeStagedFile(file) }
+                    finish(["error":"changed"]); return
+                }
                 guard response["conversation_id"] as? String == id else {
                     finish(["error":response["projectReason"] as? String ?? "unavailable"]); return
                 }
@@ -854,6 +927,23 @@ extension ManagedConversationCoordinator {
                 } else { finish(response) }
             }
         }
+    }
+
+    static func stagedFile(_ result: Reply) -> URL? {
+        guard let path = result["staged_file"] as? String, let original = result["path"] as? String else { return nil }
+        let file = URL(fileURLWithPath:path).standardizedFileURL
+        let folder = file.deletingLastPathComponent()
+        let temporary = URL(fileURLWithPath:NSTemporaryDirectory()).resolvingSymlinksInPath().standardizedFileURL
+        guard folder.lastPathComponent.hasPrefix("agrippa-file-"),
+              folder.deletingLastPathComponent().resolvingSymlinksInPath().path == temporary.path,
+              file.lastPathComponent == (original.replacingOccurrences(of:"^artifact:", with:"", options:.regularExpression) as NSString).lastPathComponent,
+              file.resolvingSymlinksInPath().path == temporary.appendingPathComponent(folder.lastPathComponent).appendingPathComponent(file.lastPathComponent).path,
+              (try? file.resourceValues(forKeys:[.isRegularFileKey]))?.isRegularFile == true else { return nil }
+        return file
+    }
+
+    static func removeStagedFile(_ file: URL) {
+        try? FileManager.default.removeItem(at:file.deletingLastPathComponent())
     }
 
     private func createWorktreeConversation(_ result: Reply, source: String) -> Reply {

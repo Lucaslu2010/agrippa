@@ -4,8 +4,7 @@ const {isDeepStrictEqual} = require('node:util');
 const {references,verifyFiles} = require('./pasted-files.cjs');
 const {revisionRequest,updateSteers,itemAvailable,turnSelection,turnSources} = require('./turn-actions.cjs');
 const {randomUUID} = require('node:crypto');
-const {join} = require('node:path');
-const {demand, fault, session, privateDir} = require('./storage.cjs');
+const {demand, fault, session} = require('./storage.cjs');
 const {assignAutomaticTitle} = require('./titles.cjs');
 
 const complete = (role,text,timestampMs) => ({id:randomUUID(), role, text, completion:'complete',
@@ -39,13 +38,13 @@ function editQueue(row,action,payload,history) {
   if (action === 'message.queue') {
     const current = history.conversationIntents.find(i => i.conversationID === row.id && i.id === payload.after);
     demand(!row.textOnly && current?.kind === 'submit' && current.purpose === 'normal' &&
-      ['pending','running'].includes(current.status), 'changed');
+      pending(current), 'changed');
     demand(newID(payload.itemID) && itemAvailable(history,payload.itemID),'changed');
     demand(queue.items.length < 8,'queue');
     const text = userText(payload.text);
     const attachments = references(text,payload.attachments);
     const contextSelection = turnSelection(payload.contextSelection);
-    queue.after = !queue.items.length || queue.after === current.id ? current.id : null;
+    queue.after = ['pending','running'].includes(current.status) && (!queue.items.length || queue.after === current.id) ? current.id : null;
     queue.items.push({id:payload.itemID,text,...(attachments.length && {attachments}),...(contextSelection && {contextSelection})});
     return;
   }
@@ -115,10 +114,6 @@ class Conversations {
     if (row.logicalSessionID === row.id && row.untitled !== true && row.title && Buffer.byteLength(row.title) <= 1000)
       params.display_title = row.title;
     if (directory) params.cwd = directory;
-    else if (!row.canonicalBinding) {
-      params.cwd = join(this.app.home,'scratch',row.id);
-      privateDir(params.cwd);
-    }
     if (!row.canonicalBinding) params.messages = seed.filter(m => m.completion === 'complete' &&
       ['user','assistant'].includes(m.role) && m.text?.trim()).map(m => ({role:m.role,content:m.text}));
     const result = await runtime.call('agrippa.conversation.open',params);
@@ -173,7 +168,7 @@ class Conversations {
     const user = {...complete('user',text,purpose === 'normal' ? Date.now():undefined),operationID:id};
     if (attachments.length) user.attachments = attachments;
     const job = this.saveIntent({id,kind:'submit',purpose,conversationID:row.id,messageID:reply.id,
-      userMessageID:user.id,revisionRequest:options.request});
+      userMessageID:user.id,revisionRequest:options.request,...(options.remote && {remote:true})});
     const handoffs = notes.filter(m=>m.handoff);
     const prompt = handoffs.length ? 'Side-task summaries for context only:\n' + handoffs.map(m=>m.text).join('\n') +
       '\n\nCurrent user message:\n' + text : text;
@@ -198,12 +193,15 @@ class Conversations {
       const turnActions = await this.open(runtime,row,seed);
       if (attachments.length) await verifyFiles(attachments,!!job.revisionRequest);
       if (job.status === 'cancel_requested') return this.finish(job,'failed');
+      const route = typeof row.composerModel === 'string' ? {
+        ...this.app.composerRoute(row.composerModel,row.composerEffort),revision:row.composerRouteRevision || 0,
+      } : undefined;
       this.app.progress(row.id,'thinking');
       this.executing.set(row.id,job);
       sent = true;
       const receipt = await runtime.call('agrippa.conversation.submit',{
         conversation_id:row.id, operation_id:job.id, ...(turnActions && {message_id:job.userMessageID}),
-        purpose:job.purpose, text,...submission,
+        purpose:job.purpose, text,...submission,...(route && {desktop_route:route}),
       });
       if (pending(job)) this.accept(job,receipt);
     } catch (e) {
@@ -219,29 +217,40 @@ class Conversations {
     const source = row.messages.find(m=>m.id === payload.messageID && m.role === 'user');
     demand(source?.operationID && source.canRevise && row.canonicalBinding && !row.textOnly,'boundary');
     const original = this.history.conversationIntents.find(i=>i.id === source.operationID);
-    demand(original?.kind === 'submit' && original.purpose === 'normal' && !pending(original) &&
+    demand(original?.kind === 'submit' && original.purpose === 'normal' &&
       original.conversationID === row.id && original.userMessageID === source.id,'boundary');
     const request = revisionRequest(source,payload,userText);
     const {mode,operationID,expectedRevision,text,attachments} = request;
-    const previous = () => this.history.conversationIntents.find(i=>i.id === operationID);
-    if (attachments.length && !previous()) await verifyFiles(attachments,true);
-    demand(this === this.app.turns,'changed');
-    const existing = previous();
+    const existing = this.history.conversationIntents.find(i=>i.id === operationID);
     if (existing) {
       demand(isDeepStrictEqual(existing.revisionRequest,request),'operation');
       if (existing.status === 'unknown') await this.reconcile(operationID);
       return;
     }
-    this.ready(row);
-    demand(this.row(row.id) === row && this.history.selectedSessionID === row.id && !this.history.selectedSideTaskID &&
-      row.transcriptRevision === expectedRevision && itemAvailable(this.history,operationID),'changed');
-    demand(!row.followUps.items.length,'paused');
-    if (mode === 'resend') return this.submit(row,text,'normal',undefined,{operationID,attachments,request});
-    demand(this.history.conversationIntents.length + (mode === 'rewind' ? 1 : 2) <= 4096,'storage');
+    this.app.canWork();
+    const offset = visible(row).findIndex(m=>m.id===source.id);
+    demand(offset >= 0 && row.transcriptRevision === expectedRevision,'changed');
+    const boundary = structuredClone(visible(row).slice(0,offset+1));
+    if (attachments.length) await verifyFiles(attachments,true);
+    demand(this === this.app.turns && this.row(row.id) === row && this.history.selectedSessionID === row.id &&
+      !this.history.selectedSideTaskID && itemAvailable(this.history,operationID) &&
+      isDeepStrictEqual(visible(row).slice(0,boundary.length),boundary),'changed');
+    if (mode === 'resend') {
+      demand(row.transcriptRevision === expectedRevision,'changed');
+      return this.submit(row,text,'normal',undefined,{operationID,attachments,request});
+    }
+    const blocked = this.busy(row.id);
+    demand(!request.restore || !blocked,'busy');
+    let sendDraft = mode !== 'rewind' && !blocked && payload.draftOnly !== true;
+    if (sendDraft) {
+      try { this.app.providers.ready(); } catch { sendDraft = false; }
+    }
+    demand(this.history.conversationIntents.length + (sendDraft ? 2 : 1) <= 4096,'storage');
     const title = [...row.title.trim()].slice(0,180).join('') || 'Untitled';
     const child = randomUUID();
     const job = this.saveIntent({id:operationID,kind:'hatch',conversationID:child,parentID:row.id,
-      revisionRequest:request,revisionSubmitID:mode === 'rewind' ? undefined : randomUUID(),
+      revisionRequest:request,revisionSubmitID:sendDraft ? randomUUID() : undefined,
+      inheritedMessages:boundary.slice(0,-1),
       hatchRequest:{operationID,parentSessionID:row.id,parentMessageID:source.id,expectedRevision,title}});
     this.app.commit();
     await this.perform(job,'revise',{parent_conversation_id:row.id,child_conversation_id:child,
@@ -279,7 +288,7 @@ class Conversations {
 
   async hatch(request) {
     const parent = this.row(request.parentSessionID);
-    this.ready(parent);
+    this.app.canWork();
     demand(!parent.textOnly && parent.transcriptRevision === request.expectedRevision, 'changed');
     const list = visible(parent);
     const index = list.findIndex(m => m.id === request.parentMessageID);
@@ -289,6 +298,7 @@ class Conversations {
     const title = [...userText(request.title,1000)].slice(0,200).join('');
     const child = randomUUID();
     const job = this.saveIntent({id:request.operationID, kind:'hatch',conversationID:child,parentID:parent.id,
+      inheritedMessages:structuredClone(list.slice(0,index+1)),
       hatchRequest:{operationID:request.operationID,parentSessionID:parent.id,parentMessageID:message.id,
         expectedRevision:parent.transcriptRevision,title}});
     this.app.commit();
@@ -318,7 +328,7 @@ class Conversations {
       sent = true;
       this.accept(job,await runtime.call('agrippa.conversation.' + method,{...fields, operation_id:job.id}));
     } catch (e) {
-      if (pending(job)) this.finish(job,sent ? 'unknown':'failed');
+      if (pending(job) && method !== 'operation') this.finish(job,sent ? 'unknown':'failed');
       throw e;
     }
   }
@@ -336,7 +346,12 @@ class Conversations {
     const job = this.history.conversationIntents.find(i => i.id === id);
     if (!job || !pending(job) || this.checks.has(id)) return;
     this.checks.set(id,true);
-    try { await this.perform(job,'operation',{}); }
+    const closeMissing = job.kind === 'hatch' && job.parentID && !job.revisionRequest?.restore &&
+      ['unknown','not_found'].includes(job.status);
+    try {
+      await this.perform(job,'operation',closeMissing ?
+        {close_missing_branch:{parent_id:job.parentID,child_id:job.conversationID}} : {});
+    }
     finally { this.checks.delete(id); }
   }
 
@@ -345,9 +360,16 @@ class Conversations {
     const target = job.kind === 'summaryAttach' ? job.parentID : job.conversationID;
     const kind = job.kind === 'summaryAttach' ? 'summary.attach' : job.kind;
     demand(result.operation_id === job.id,'operation');
-    if (result.status === 'not_found') return this.finish(job,'unknown');
+    if (result.status === 'not_found') {
+      if (job.status === 'pending' || this.executing.get(job.conversationID) === job) return;
+      return this.finish(job,'unknown');
+    }
     demand(result.kind === kind && result.conversation_id === target,'operation');
     if (job.kind === 'submit') {
+      if (result.can_revise === true) {
+        const source = this.row(job.conversationID).messages.find(m=>m.id===job.userMessageID && m.operationID===job.id);
+        if (source) source.canRevise = true;
+      }
       job.canSteer = result.can_steer === true && result.status === 'running';
       updateSteers(job,result);
     }
@@ -367,25 +389,29 @@ class Conversations {
       const request = job.hatchRequest;
       const list = visible(parent);
       const index = list.findIndex(m => m.id === request.parentMessageID);
-      demand(parent.transcriptRevision === request.expectedRevision && index >= 0,'changed');
+      demand(job.inheritedMessages || parent.transcriptRevision === request.expectedRevision && index >= 0,'changed');
       const child = session(request.title,job.conversationID);
       child.workspacePath = parent.workspacePath;
       child.workspaceID = parent.workspaceID;
       child.canonicalBinding = {};
+      child.composerModel = parent.composerModel;
+      child.composerEffort = parent.composerEffort;
       const revision = job.revisionRequest;
       child.fork = {parentSessionID:parent.id,parentMessageID:request.parentMessageID,
-        parentRevision:request.expectedRevision,inheritedMessages:structuredClone(list.slice(0,revision ? index : index+1))};
+        parentRevision:request.expectedRevision,inheritedMessages:job.inheritedMessages || structuredClone(list.slice(0,revision ? index : index+1))};
+      const parentStillRunning = this.history.conversationIntents.some(item=>item.conversationID === parent.id &&
+        item.kind === 'submit' && pending(item));
       if (revision) {
         child.fork.revisionMode = revision.mode;
         child.fork.revisionOperationID = job.id;
-        if (revision.mode === 'rewind' || job.status !== 'pending') {
+        if (!job.revisionSubmitID || job.status !== 'pending' || parentStillRunning) {
           const paths = new Set(revision.attachments.map(file=>file.path));
           child.fork.rewindDraft = revision.text.split('\n').filter(line=>!paths.has(line)).join('\n').trim();
         }
       }
       this.history.hatchReceipts.push({request, childSessionID:child.id,state:'created'});
       this.app.add(child);
-      if (job.revisionSubmitID && job.status === 'pending') {
+      if (job.revisionSubmitID && job.status === 'pending' && !parentStillRunning) {
         job.status = 'complete';
         this.submit(child,revision.text,'normal',undefined,{operationID:job.revisionSubmitID,
           attachments:revision.attachments,request:revision});
@@ -460,7 +486,7 @@ class Conversations {
       this.app.progress(id,'writing');
       if (firstText) this.app.commit();
     } else if (['tool.start','tool.generating'].includes(type)) {
-      this.app.toolProgress(id,payload);
+      this.app.toolProgress(id,payload,type === 'tool.start');
     } else if (['message.complete','error'].includes(type)) {
       // A matching durable receipt, never the last stream delta, releases a queue.
       void this.reconcile(job.id).catch(e => this.app.report('conversation',e));

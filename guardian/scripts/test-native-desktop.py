@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -13,9 +12,10 @@ import tarfile
 import tempfile
 import zipfile
 
+from desktop_bundle import VERSION, CLI_VERSION
+
 ROOT = Path(__file__).resolve().parents[1]
 DESKTOP = ROOT / 'native/desktop'
-VERSION = json.loads((DESKTOP / 'package.json').read_text(encoding='utf-8'))['version']
 
 
 def unpack(file: Path, work: Path):
@@ -48,10 +48,14 @@ def electron_sdk(work: Path, cache: Path, windows: bool):
 
 def check(args, work):
     windows = sys.platform == 'win32'
-    system = 'windows' if windows else 'linux'
-    suffix = '.zip' if windows else '.tar.gz'
+    macos = sys.platform == 'darwin'
+    system = 'windows' if windows else 'macos' if macos else 'linux'
+    suffix = '.zip' if windows or macos else '.tar.gz'
+    arch = 'arm64' if macos else 'x64'
+    if macos and not args.cli_only:
+        raise ValueError('Use check-agrippa-recovery.py for the macOS desktop archive')
     for kind in (('-cli',) if args.cli_only else ('', '-cli')):
-        unpack(args.archives / f'Agrippa-{VERSION}-{system}-x64{kind}{suffix}', work)
+        unpack(args.archives / f'Agrippa-{CLI_VERSION if kind else VERSION}-{system}-{arch}{kind}{suffix}', work)
     app = work / 'Agrippa'
     resources = app / 'resources'
     runtime = resources / 'runtime'
@@ -66,10 +70,14 @@ def check(args, work):
     tmp.mkdir()
     env.update(TMP=str(tmp), TEMP=str(tmp), TMPDIR=str(tmp))
     standalone = work / 'Agrippa-CLI' / desktop.name
-    if not args.cli_only and helper.read_bytes() != standalone.read_bytes():
-        raise ValueError(f'{system} desktop and standalone CLI contain different executables')
+    if macos:
+        with zipfile.ZipFile(args.archives / f'Agrippa-{CLI_VERSION}-{system}-{arch}-cli{suffix}') as archive:
+            mode = archive.getinfo('Agrippa-CLI/agrippa').external_attr >> 16 & 0o777
+        if not mode & 0o111:
+            raise ValueError('macOS CLI is not executable')
+        standalone.chmod(mode)
     for cli in ((standalone,) if args.cli_only else (helper, standalone)):
-        for flags, expected in [(['--version'], 'Agrippa ' + VERSION), (['chat', '--help'], 'Agrippa chat')]:
+        for flags, expected in [(['agent','--help'], '/settings'), (['--version'], 'Agrippa ' + (CLI_VERSION if cli == standalone else VERSION)), (['chat', '--help'], 'Agrippa chat')]:
             reply = subprocess.run([cli, *flags], env=env, timeout=20, check=True, capture_output=True)
             if expected.encode() not in reply.stdout + reply.stderr:
                 raise ValueError(f'Unexpected {flags} from {cli.name}')
@@ -79,6 +87,8 @@ def check(args, work):
         return
     subprocess.run([python, '-I', '-S', '-B', '-u', '-X', 'utf8', ROOT / 'scripts/test-desktop-runtime.py',
                     runtime], check=True, timeout=240, env=env)
+    subprocess.run([sys.executable, '-B', ROOT / 'scripts/test-terminal-agent.py', standalone,
+                    '--runtime', runtime], check=True, timeout=540, env=env)
     paths = [resources / 'app', python, runtime / 'launch.py', helper]
     tests = DESKTOP / 'tests'
     node = dict(env, ELECTRON_RUN_AS_NODE='1')
@@ -94,7 +104,7 @@ def check(args, work):
             # Exercise the actual standalone binary with a controlling terminal.
             for language in ('--en', '--zh'):
                 subprocess.run([desktop, ROOT / 'scripts/test-agrippa-mobile.cjs', '--terminal',
-                                standalone, args.central.resolve(), language],
+                                standalone, args.central.resolve(), '--desktop', helper, language],
                                cwd=ROOT, env=node, check=True, timeout=180)
     sdk = args.electron or electron_sdk(work, args.cache, windows)
     subprocess.run([sdk, tests / 'window-integration.cjs', *paths, args.results.resolve(), resources / 'mark.png'],
@@ -112,7 +122,7 @@ if __name__ == '__main__':
     parser.add_argument('--cache', type=Path, default=ROOT / 'build/downloads-cache')
     parser.add_argument('--results', type=Path, default=ROOT / 'build/desktop-qa')
     options = parser.parse_args()
-    if sys.platform not in ('win32', 'linux'):
-        parser.error('Run this check on a Windows or Linux x64 desktop')
+    if sys.platform not in ('win32', 'linux') and not (sys.platform == 'darwin' and options.cli_only):
+        parser.error('Run the desktop check on Windows or Linux x64, or the CLI-only check on Apple silicon')
     with tempfile.TemporaryDirectory(prefix='Agrippa QA ') as temp:
         check(options, Path(temp).resolve())

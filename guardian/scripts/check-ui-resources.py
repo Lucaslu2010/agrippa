@@ -43,6 +43,8 @@ def check(resources: Path, source: Path | None = None):
         paths.append('GuardianUI/mark.png')
     if 'GuardianUI/browser.js' in paths:
         paths.append('GuardianUI/inspect-page.js')
+    if 'GuardianUI/vendor/katex.min.js' in paths:
+        paths.append('GuardianUI/vendor/LICENSE.katex')
     if 'GuardianUI/terminal.js' in paths:
         paths.extend('GuardianUI/vendor/' + name for name in ('xterm.js', 'addon-fit.js', 'LICENSE.xterm', 'LICENSE.addon-fit'))
     for relative in paths:

@@ -41,6 +41,86 @@ function application() {
   return { document, window, actions, click, receive, clipboard };
 }
 
+test('repeated notices preserve controls and interrupted composition cannot freeze the next dialog', () => {
+  const {document,window,receive,click} = application();
+  const sessions = [{id:'notice',title:'Sample',messages:[]}];
+  receive(sessions);
+  const prompt = document.querySelector('#prompt');
+  prompt.value = '保留草稿';
+  prompt.focus();
+  const original = document.querySelector('.new');
+  const warn = () => window.guardian.actionError({action:'provider.test',message:'重复提醒'});
+  warn();
+  const dismiss = document.querySelector('[data-call="dismissNotice"]');
+  warn();
+  assert.ok(original === document.querySelector('.new'));
+  receive(sessions);
+  assert.ok(dismiss === document.querySelector('[data-call="dismissNotice"]'));
+  document.emit('compositionstart',{target:prompt});
+  receive(sessions);
+  document.emit('focusout',{target:prompt});
+  dismiss.click();
+  assert.equal(document.querySelector('.noticebar'),null);
+  assert.equal(document.querySelector('#prompt').value,'保留草稿');
+  click('renameSession');
+  assert.ok(document.querySelector('#editor-title'));
+  click('closeDialog');
+  assert.equal(document.querySelector('.app-shell').hasAttribute('inert'),false);
+});
+
+test('both hosts allow mode switching and retain profile recovery controls', () => {
+  for (const nativeReason of [null, 'Reconcile saved conversation operations before changing profiles.']) {
+    const {document,receive,click,actions} = application();
+    const row = {id:'blocked',title:'Economics <draft>',messages:[]};
+    const job = {id:'stalled',conversationID:row.id,kind:'submit',status:'unknown'};
+    const show = status => receive([row],[],{conversationIntents:[{...job,status}]},
+      {transition:{pending:false,busyReason:status === 'unknown' ? nativeReason : null}});
+    show('unknown');
+    const settings = document.querySelector('[data-call="openView"][data-args="[&quot;settings&quot;,&quot;connection&quot;]"]') ||
+      document.querySelectorAll('[data-call="openView"]').find(node=>JSON.parse(node.dataset.args)[0]==='settings');
+    assert.ok(settings); settings.click();
+    const connectionTab = document.querySelectorAll('[data-call="openView"]').find(node=>JSON.parse(node.dataset.args)[1]==='connection');
+    assert.ok(connectionTab); connectionTab.click();
+    const recovery = document.querySelector('.connection-recovery');
+    assert.ok(recovery);
+    assert.match(recovery.textContent,/Economics <draft>.*Confirmation needed/s);
+    assert.match(recovery.textContent,/does not mean work is still running/);
+    assert.equal(document.querySelector('.mode-choice').disabled,false);
+    recovery.querySelector('[data-action="conversation.reconcile"]').click();
+    assert.deepEqual(actions.at(-1),{action:'conversation.reconcile',payload:{operationID:'stalled'}});
+    recovery.querySelector('[data-action="conversation.cancel"]').click();
+    assert.deepEqual(actions.at(-1),{action:'conversation.cancel',payload:{sessionID:'blocked',operationID:'stalled'}});
+    click('confirmRuntimeRestart');
+    assert.match(document.querySelector('[role="dialog"]').textContent,/interrupts all running conversations/);
+    click('closeDialog');
+    Object.assign(job,{kind:'hatch',parentID:row.id,conversationID:'missing',
+      revisionRequest:{mode:'edit',text:'saved <draft>'}});
+    show('unknown');
+    const branch = document.querySelector('.connection-recovery');
+    assert.match(branch.textContent,/No message will be sent/);
+    assert.equal(branch.querySelector('pre').textContent,'saved <draft>');
+    assert.equal(branch.querySelector('[data-action="conversation.cancel"]'),null);
+    show('failed');
+    assert.equal(document.querySelector('.connection-recovery'),null);
+    assert.equal(document.querySelector('.mode-choice').disabled,false);
+    show('unknown');
+    document.querySelectorAll('.mode-choice')[1].click();
+    assert.deepEqual(actions.at(-1),{action:'connection.setMode',payload:{mode:'connected'}});
+  }
+});
+
+test('assistant display and inline math render while copy preserves original LaTeX', async () => {
+  const {document,receive,click,clipboard} = application();
+  const text = String.raw`\[\text{MSB} = \text{MPB} + \text{marginal external benefit}\]` + '\n\n' + String.raw`Inline $x_i^2 + \frac{1}{2}$`;
+  receive([{id:'math',title:'Benefits',messages:[{id:'answer',role:'assistant',text}]}]);
+  assert.equal(document.querySelectorAll('.message math').length,2);
+  assert.equal(document.querySelector('.md-math-block mtext').textContent,'MSB');
+  assert.ok(document.querySelector('.math-inline mfrac'));
+  assert.equal(document.querySelector('.math-source'),null);
+  click('copyReply'); await Promise.resolve();
+  assert.deepEqual(clipboard,[text]);
+});
+
 test('hatched chats stay in collapsible parent groups and reveal the selected descendant', () => {
   const {document,receive,actions}=application();
   const root={id:'root',title:'Parent conversation',messages:[]};
@@ -587,43 +667,30 @@ test('side tasks and inherited messages retain their own clock times and old row
   assert.deepEqual(document.querySelectorAll('time').map(t=>t.textContent),['17:33','17:35']);
 });
 
-test('single-model effort uses the selected provider catalog, confirms changes and resets without losing a draft', () => {
-  const {document, actions, receive, click} = application();
+test('composer effort is scoped to the chat and can change while a turn is running', () => {
+  const {document, actions, receive} = application();
   const row = savedTurn(), key = 'p/vendor/model';
-  const providers = [
-    {id:'p', title:'Alpha', models:['vendor/model'], reasoningLevels:{'vendor/model':['low','high','unknown','max']}},
-    {id:'q', title:'Beta', models:['vendor/model'], reasoningLevels:{'vendor/model':['medium','high']}},
-  ];
-  const preferences = {language:'Chinese',singleModelMode:true,singleModel:key,modelEfforts:{'q/vendor/model':'medium'}};
-  const show = extra => receive([row], [key], {providers, preferences, ...extra});
+  const providers = [{id:'p',title:'Alpha',models:['vendor/model'],reasoningLevels:{'vendor/model':['low','high','unknown','max']}}];
+  const preferences = {language:'Chinese',singleModelMode:true,singleModel:key};
+  const show = extra => receive([row], [key], {providers,preferences,...extra});
   const field = () => document.getElementById('composer-effort');
-  const choose = (target,value) => { target.value = value; document.emit('change',{target}); };
+  const choose = value => { const target = field(); target.value = value; document.emit('change',{target}); };
   show();
   document.getElementById('prompt').value = '未发送的草稿';
   assert.equal(field().value,'default');
   assert.match(field().getAttribute('aria-label'),/推理强度/);
   assert.deepEqual(field().querySelectorAll('option').map(o=>o.value),['default','low','high','max']);
-  choose(field(),'high');
-  assert.deepEqual(actions.at(-1),{action:'model.effort',payload:{model:key,effort:'high'}});
-  assert.equal(field().value,'default','control should show confirmed value');
-  preferences.modelEfforts[key] = 'high';
-  show();
-  assert.equal(field().value,'high');
-  assert.equal(document.getElementById('prompt').value,'未发送的草稿');
-  click('toggleHierarchyPreview');
-  assert.equal(document.querySelector('.hierarchy-popover #model-effort').value,'high');
+  choose('high');
+  assert.deepEqual(actions.at(-1),{action:'composer.route',payload:{sessionID:'one',model:key,effort:'high'}});
+  assert.equal(field().value,'default','control should show the confirmed selection');
+  row.composerModel = key;
+  row.composerEffort = 'high';
   show({runtimeStatuses:{one:{active:true,phase:'thinking'}}});
-  assert.ok(field().disabled && document.getElementById('model-effort').disabled);
-  choose(field(),'low');
-  assert.equal(actions.length,1);
-  show({preferences:{...preferences,singleModel:'q/vendor/model'}});
-  assert.equal(field().value,'medium');
-  assert.deepEqual(field().querySelectorAll('option').map(o=>o.value),['default','medium','high']);
-  choose(document.getElementById('model-effort'),'default');
-  assert.deepEqual(actions.at(-1),{action:'model.effort',payload:{model:'q/vendor/model',effort:'default'}});
-  show({preferences:{...preferences,singleModelMode:false}});
-  assert.equal(field(),null);
-  assert.equal(document.getElementById('model-effort'),null);
+  assert.equal(field().value,'high');
+  assert.equal(field().disabled,false);
+  assert.equal(document.getElementById('prompt').value,'未发送的草稿');
+  choose('default');
+  assert.deepEqual(actions.at(-1),{action:'composer.route',payload:{sessionID:'one',model:key,effort:'default'}});
 });
 
 test('effort options in model settings respect model capabilities and stale catalog preferences', () => {
@@ -683,29 +750,22 @@ test('active tab allows naming a blank chat and editing an existing title withou
   assert.equal(document.getElementById('prompt').value,'正文草稿');
 });
 
-test('model picker searches providers and models and waits for native mode confirmation', () => {
-  const { document, actions, receive, click } = application();
-  const sessions = [{ id: 'one', title: 'One', messages: [] }];
-  const providers = [{ id: 'p', title: 'Alpha', models: ['one', 'two/x'] }, { id: 'q', title: 'Beta', models: ['three'], paused: true }];
-  const hierarchy = ['p/one', 'p/two/x'];
-  receive(sessions, hierarchy, { providers });
+test('composer model picker searches available models and keeps the confirmed selection during a switch', () => {
+  const {document,actions,receive,click} = application();
+  const row = {id:'one',title:'One',messages:[]};
+  const providers = [{id:'p',title:'Alpha',models:['one','two/x']},{id:'q',title:'Beta',models:['three'],paused:true}];
+  const extra = {providers,runtimeStatuses:{one:{active:true,phase:'thinking'}}};
+  receive([row],['p/one','p/two/x'],extra);
   click('toggleHierarchyPreview');
-  document.querySelector('[data-action="model.select"]').click();
-  assert.deepEqual(actions.at(-1), { action: 'model.select', payload: { single: true } });
-  assert.ok(document.querySelector('[data-action="model.reorder"]'));
-  const preferences = { singleModelMode: true, singleModel: 'p/one' };
-  receive(sessions, hierarchy, { providers, preferences });
   const search = document.getElementById('model-search');
-  search.value = 'beta'; document.emit('input', { target: search });
-  assert.equal(document.querySelector('.catalog-results button').disabled, true);
-  search.value = 'TWO/X'; document.emit('input', { target: search });
-  document.querySelector('.catalog-results button').click();
-  assert.deepEqual(actions.at(-1), { action: 'model.select', payload: { single: true, model: 'p/two/x' } });
-  assert.equal(document.querySelector('.model-toggle span').textContent, 'one');
-  receive(sessions, hierarchy, { providers, preferences: { ...preferences, singleModel: 'p/two/x' } });
-  assert.equal(document.querySelector('.model-toggle span').textContent, 'two/x');
-  receive(sessions, hierarchy, { providers, preferences: { ...preferences, singleModel: 'q/three' } });
-  assert.ok(document.querySelector('.send').disabled, 'single model must not fall through to the saved hierarchy');
+  search.value = 'beta'; document.emit('input',{target:search});
+  assert.equal(document.querySelectorAll('[data-call="selectComposerModel"]').length,1);
+  search.value = 'TWO/X'; document.emit('input',{target:search});
+  document.querySelectorAll('[data-call="selectComposerModel"]')[1].click();
+  assert.deepEqual(actions.at(-1),{action:'composer.route',payload:{sessionID:'one',model:'p/two/x',effort:'default'}});
+  assert.equal(document.querySelector('.model-toggle span').textContent,'one');
+  receive([{...row,composerModel:'p/two/x'}],['p/one','p/two/x'],extra);
+  assert.equal(document.querySelector('.model-toggle span').textContent,'two/x');
 });
 
 test('side task drafts survive refusal and only matching native updates acknowledge them', () => {
@@ -825,6 +885,23 @@ test('an automatic plan shows the current step in one collapsed line and never a
   assert.equal(document.querySelectorAll('[data-action="conversation.cancel"]').length,1);
   assert.equal(document.querySelectorAll('.command-approval').length,0);
   assert.deepEqual(actions,[]);
+});
+
+test('bulk approval lists and submits only the commands shown in the current conversation', () => {
+  const ui = application(), {document,actions} = ui;
+  const {update,row,other} = inFlight(ui);
+  const first = {id:'first',gatewaySessionID:row.id,command:'pwd'};
+  const second = {id:'second',gatewaySessionID:row.id,command:'git status'};
+  const elsewhere = {id:'other',gatewaySessionID:other.id,command:'git diff'};
+  const selector = '[data-action="command.approveShown"]';
+  update({pendingQuestions:[],pendingApprovals:[first,elsewhere]});
+  assert.equal(document.querySelector(selector),null);
+  update({pendingQuestions:[],pendingApprovals:[first,second,elsewhere]});
+  assert.deepEqual(document.querySelectorAll('.command-approval pre').map(node => node.textContent),['pwd','git status']);
+  const approve = document.querySelector(selector);
+  assert.match(approve.textContent,/2/);
+  approve.click();
+  assert.deepEqual(actions,[{action:'command.approveShown',payload:{sessionID:row.id,ids:['first','second']}}]);
 });
 
 function savedTurn() {
@@ -1078,7 +1155,7 @@ test('pending cancellation locks the question and leaves only one cancellation s
   update({conversationIntents:[{...active,status:'cancel_requested'}]});
   for(const control of document.querySelectorAll('.question-card button')) assert.ok(control.disabled);
   assert.ok(document.querySelector('.answer-text')?.disabled);
-  assert.equal(document.querySelectorAll('[data-action="conversation.cancel"]').length,0);
+  assert.equal(document.querySelectorAll('[data-action="conversation.cancel"]').length,1);
   assert.deepEqual(actions,[]);
 });
 
@@ -1092,7 +1169,7 @@ test('chat-only rewind works with no model and earlier changes are bound to thei
     return {conversation_id:'one',scope:'turn',files:[],operation_id:request.params.operation_id};
   }};
   receive([row],[]);
-  assert.ok(document.querySelector('[data-call="editPast"]').disabled);
+  assert.ok(!document.querySelector('[data-call="editPast"]').disabled);
   assert.ok(!document.querySelector('[data-call="rewindPast"]').disabled);
   click('turnChanges');
   await resolved();
@@ -1324,4 +1401,132 @@ test('tabs, sidebar and version picker keep one number before long or manually e
   }
   receive([root],['p/m']);
   assert.equal(document.querySelector('.tab-label').textContent,title);
+});
+
+test('home files and subagent transcripts open in the same workspace', async()=>{
+  const {document,receive,click,window} = application();
+  const row = {id:'one',title:'One',messages:[],canonicalBinding:{storedSessionID:'stored'}};
+  const calls = [];
+  window.webkit.messageHandlers.workspace = {postMessage:async request=>{
+    calls.push(request);
+    const {method,params} = request;
+    if (method==='subagents') return {conversation_id:'one',
+      subagents:[{id:'child',title:'Draft outline',status:'finished'}],
+      messages:params.subagent_id ? [{role:'user',text:'Make an outline'},{role:'assistant',text:'Outline ready'}] : []};
+    return {conversation_id:'one',entries:[{kind:'directory',path:'Documents',name:'Documents'}]};
+  }};
+  receive([row],['p/one']);
+  click('toggleBench');
+  await resolved();
+  assert.match(document.querySelector('.bench-body').textContent,/Home folder.*Documents/s);
+  document.querySelectorAll('[data-call="switchBench"]').find(node=>node.dataset.args.includes('subagents')).click();
+  await resolved();
+  click('showSubagent');
+  await resolved();
+  assert.match(document.querySelector('.bench-body').textContent,/Make an outline.*Outline ready/s);
+  assert.equal(calls.at(-1).params.subagent_id,'child');
+});
+
+test('interrupted replies keep one warning and partial text across later turns',()=>{
+  const {document,receive} = application();
+  const failed = {id:'old',kind:'submit',conversationID:'one',messageID:'lost',status:'failed'};
+  const row = {id:'one',title:'Recovery',messages:[{id:'a',role:'user',text:'First'},
+    {id:'lost',role:'assistant',text:'',completion:'interrupted'}]};
+  const show = (status) => receive([row],['p/m'],{
+    conversationIntents:status ? [failed,{...failed,id:'new',messageID:'reply',status}] : [failed],
+    runtimeStatuses:{one:{active:status==='running'}},
+  });
+  const check = () => {
+    assert.equal((document.body.textContent.match(/This step didn’t finish/g)||[]).length,1);
+    assert.match(document.querySelector('[data-message-id="lost"]').textContent,/This step didn’t finish/);
+  };
+  show();check();
+  row.messages.push({id:'b',role:'user',text:'Second'},{id:'reply',role:'assistant',text:'',completion:'streaming'});
+  show('running');check();
+  row.messages[1].text='Partial answer';
+  Object.assign(row.messages.at(-1),{text:'Done',completion:'complete'});
+  show('complete');check();
+  assert.match(document.querySelector('[data-message-id="lost"]').textContent,/Partial answer/);
+});
+
+test('active work keeps saved boundaries, composer routing, and cancellation recovery available',()=>{
+  const {document,receive,click,actions} = application();
+  const row = savedTurn();
+  row.messages.push({id:'later',role:'assistant',text:'Streaming',completion:'streaming'});
+  const current = {id:'active',kind:'submit',purpose:'normal',conversationID:'one',status:'running'};
+  const show = (data,turn=current) => receive([data],['p/m'],{
+    conversationIntents:[turn],runtimeStatuses:{one:{active:true,phase:'writing'}},
+  });
+  show(row);
+  click('editPast');
+  document.getElementById('revision-prompt').value = 'Updated request';
+  const updated = {...row,transcriptRevision:'r2',messages:[...row.messages.slice(0,-1),{...row.messages.at(-1),text:'Still writing'}]};
+  show(updated);
+  click('commitRevision');
+  assert.equal(actions.at(-1).action,'conversation.revise');
+  assert.equal(actions.at(-1).payload.expectedRevision,'r2');
+  assert.equal(actions.at(-1).payload.draftOnly,true);
+  click('closeDialog');
+  click('rewindPast');
+  click('commitRevision');
+  assert.equal(actions.at(-1).payload.mode,'rewind');
+  click('closeDialog');
+  click('resendPast');
+  click('commitRevision');
+  assert.equal(actions.at(-1).action,'message.queue');
+  assert.equal(actions.at(-1).payload.after,'active');
+  assert.ok(document.querySelector('[data-action="conversation.reconcile"]'));
+  show(updated,{...current,status:'cancel_requested'});
+  document.getElementById('prompt').value = 'Hold this for later';
+  click('sendMain');
+  assert.equal(actions.at(-1).action,'message.queue');
+  assert.equal(actions.at(-1).payload.after,'active');
+  click('confirmRuntimeRestart');
+  click('restartRuntime');
+  assert.deepEqual(actions.at(-1),{action:'runtime.restart',payload:{operationID:'active'}});
+});
+
+test('inline images open the file pane and downloads use scoped paths on macOS, Linux and Windows', async()=>{
+  for (const [home,path] of [
+    ['/Users/test','file:///Users/test/diagram.svg'],
+    ['/home/test','file:///home/test/diagram.svg'],
+    ['C:\\Users\\Test','file:///c:/Users/test/diagram.svg'],
+  ]) {
+    const {document,receive,window} = application();
+    const row={id:'one',title:'Attachments',messages:[{id:'a',role:'assistant',text:
+      '![Diagram](artifact:sample.svg)\n\n[Download old diagram]('+path+')\n\n[Data](artifact:sample.unknown)'}]};
+    const calls=[];
+    window.webkit.messageHandlers.workspace={postMessage:async request=>{
+      calls.push(request);
+      return {conversation_id:'one',path:request.params.path,version:'v1',kind:'image',size:32,
+        data_url:'data:image/svg+xml;base64,PHN2Zy8+'};
+    }};
+    receive([row],['p/m'],{},{homeFolder:home});
+    document.querySelector('.chat-file-image').click();
+    await resolved();
+    assert.ok(document.querySelector('.file-view .project-image'));
+    document.querySelector('[data-call="downloadProjectFile"]').click();
+    await resolved();
+    assert.equal(calls.at(-1).method,'download');
+    assert.equal(calls.at(-1).params.path,'diagram.svg');
+    assert.ok(document.querySelectorAll('[data-call="openProjectFile"]').some(control=>control.dataset.args.includes("sample.unknown")));
+  }
+});
+
+test('profile drafts remain private across mode switches and are dropped on logout',()=>{
+  const {receive,document}=application();
+  const show=(mode,runtimeOwner)=>receive([{id:'same',title:'test',messages:[]}],[],{},{mode,runtimeOwner});
+  const field=()=>document.getElementById('prompt');
+  show('localOnly','local');
+  field().value='本地草稿';
+  show('connected','account-a');
+  assert.equal(field().value,'');
+  field().value='account draft';
+  show('localOnly','local');
+  assert.equal(field().value,'本地草稿');
+  show('connected','account-a');
+  assert.equal(field().value,'account draft');
+  show('connected',null);
+  show('connected','account-a');
+  assert.equal(field().value,'');
 });

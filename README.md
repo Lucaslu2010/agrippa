@@ -84,36 +84,30 @@ Each desktop application bundles the same agent source and a platform-specific P
 
 ## Platform support
 
-The source tree supports three desktop packages and two standalone CLI packages; this does not imply those versions are published. Check the public release version before connecting clients, back up keys, and coordinate upgrades across the account service and clients.
+The source tree supports desktop and standalone terminal packages for all three systems; this does not imply those versions are published. Check public release versions, back up keys, and coordinate upgrades across the account service and clients.
 
-| Platform | Open the desktop application | Terminal chat from the desktop package |
+| Platform | Open the desktop application | Terminal agent from the desktop package |
 | --- | --- | --- |
-| Windows 10/11 x64 | Extract the entire ZIP and open `Agrippa.exe`. This preview has no publisher signature. | `.\agrippa-cli.exe chat --en` |
-| Linux x64 | Extract the tarball and run `./agrippa` as a regular user in a graphical session. | `./agrippa-cli chat --en` |
+| Windows 10/11 x64 | Extract the entire ZIP and open `Agrippa.exe`. This preview has no publisher signature. | `.\agrippa-cli.exe agent` |
+| Linux x64 | Extract the tarball and run `./agrippa` as a regular user in a graphical session. | `./agrippa-cli agent` |
 | macOS 14+ on Apple silicon | Move `Agrippa.app` to Applications. The development archive is ad hoc signed and has no Apple notarization. | See the bundled helper path in the [build guide](guardian/README.md#build-the-clients). |
 
-For a smaller download choose the Windows or Linux archive ending in `-cli`. In the extracted `Agrippa-CLI` folder run `.\Agrippa.exe chat --zh` on Windows or `./agrippa chat --zh` on Linux. Both support `--en` and `--zh`. Use `/list` to return to conversations, `/older` for earlier messages and `/quit` to exit. Text remains visible in terminal scrollback. Terminal chat requires an online desktop with a model and the same account. Any of the three desktop systems can host it.
+For the [standalone local agent](guardian/native/desktop/README.md#run-the-local-agent), extract the archive ending in `-cli`. Install Node.js 22 or later and Python 3.13 with pip. Add the extracted `Agrippa-CLI` directory to your PATH. Run `agrippa` in your project and use `/setup` and `/settings`. The agent can edit files and run tools without an online desktop.
+
+For remote text chat, use `agrippa chat --en` or `agrippa chat --zh`. This mode requires a desktop signed in to the same account. Use `/list` to return to conversations, `/older` for earlier messages and `/quit` to exit.
 
 [iPhone and iPad](guardian/native/ios/README.md) have a native development build for iOS and iPadOS 17+. Android and other devices can use [web chat](https://agrippa.wh1spered.com/#chat). The web and mobile clients view conversations and send text.
 
 ## Build and verify
 
-Start in `guardian/`. The [build guide](guardian/README.md#build-the-clients) covers Windows with MSVC, Linux with Rust and musl, and Apple silicon with Xcode. Each platform can build its own package. The [shared desktop](guardian/native/desktop/) contains the single interface, the Windows and Linux host, the runtime launcher and automated interaction tests.
+Start in `guardian/`. The [build guide](guardian/README.md#build-the-clients) covers Go networking binaries, cross-compiled terminal clients, and the Apple silicon desktop build with Xcode. The [shared desktop](guardian/native/desktop/) contains Agrippa’s interface, the Windows and Linux host, the runtime launcher, and interaction tests.
 
 ## Deploy the experimental distributed services
 
 The following commands are for the separate legacy GAP workspace. This stack uses a group key and has its own worker and coordinator. The website, desktop app and companion clients use the account service described above. Build the legacy roles on each host from `guardian/`.
 
-**macOS or Windows:**
-
 ```sh
-cargo build --release
-```
-
-**Linux:**
-
-```sh
-cargo build --release -p gap -p guardian-agent
+go -C go build -mod=readonly -trimpath -o ../build/gap/ ./cmd/gap-bus ./cmd/guardian-agent ./cmd/guardian-hub
 ```
 
 Configure the same private `GUARDIAN_KEY` and a `GUARDIAN_BUS` WSS relay URL on participating endpoints. Provision the separate `GUARDIAN_BUS_AUTH_KEY` on the relay; do not give it the payload key. Supply secrets through private configuration rather than shell history. Public relay connections require TLS; plaintext WS is restricted to explicitly opted-in loopback development connections.
@@ -122,17 +116,17 @@ Run the roles on their respective machines:
 
 | Role | Command |
 | --- | --- |
-| Relay server | `./target/release/gap-bus 0.0.0.0:9500` |
-| Project worker | `./target/release/guardian-agent` |
-| macOS/Windows coordinator | `./target/release/guardian-hub "your task"` |
+| Relay server | `./build/gap/gap-bus 127.0.0.1:9500` |
+| Project worker | `./build/gap/guardian-agent` |
+| macOS/Windows coordinator | `./build/gap/guardian-hub "your task"` |
 
-Windows executables are under `target\release\` with `.exe` suffixes. Allow the configured relay TCP port through the server firewall. Worker machines need the relevant `claude` or `codex` executable and its configured account; the relay does not. The worker discovers project directories from local Claude/Codex session records.
+Windows executables are under `build/gap/` with `.exe` suffixes. Worker machines need the relevant `claude` or `codex` executable and its account. The worker discovers project directories from local Claude/Codex session records.
 
 See the [service reference](guardian/README.md) for provider configuration, workspace destinations, task inspection, and protocol operations. Treat multi-device deployment as experimental and validate its recovery behavior for your setup.
 
 ## Development checks
 
-From `guardian/`, install stable Rust, Node.js 22 or newer and Python 3.13. Install Chrome and the locked Playwright dependency in `agrippa-runtime/` to run browser tests.
+From `guardian/`, install Go 1.26 or newer, Node.js 22 or newer, and Python 3.13. Install Chrome and the locked Playwright dependency in `agrippa-runtime/` to run browser tests.
 
 ```sh
 npm ci --ignore-scripts --prefix native/desktop
@@ -140,7 +134,7 @@ npm ci --ignore-scripts --prefix native/desktop
 ./scripts/check-agrippa-clients.sh
 ```
 
-The first command checks Rust formatting, dependency version floors, Clippy, workspace tests and the shared desktop. The second exercises desktop and browser interactions with synthetic accounts. POSIX hosts also test the terminal. Apple hosts with Swift run the additional Swift client checks. See [native archive verification](guardian/native/desktop/README.md#verify-the-packages) for platform-specific tests.
+The checks cover Go formatting, vet, workspace tests, and the shared desktop. Client tests use synthetic accounts with the Go server and device helper. Apple hosts with Swift run the additional Swift client checks. See [native archive verification](guardian/native/desktop/README.md#verify-the-packages) for platform-specific tests.
 
 ## License
 

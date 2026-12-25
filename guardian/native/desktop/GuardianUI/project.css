@@ -25,6 +25,7 @@
 .file-status.deleted { color:var(--danger); }
 .file-status.modified { color:var(--warning); }
 .project-image { display:block; margin:auto; max-width:100%; max-height:100%; padding:14px; }
+.project-document { margin:0; padding:8px 14px; font:inherit; white-space:pre-wrap; overflow-wrap:anywhere; }
 .file-view, .diff-view { padding-block:8px 30px; }
 .file-line, .diff-line {
   width:100%; padding:2px 12px 2px 6px; gap:8px; min-height:22px; display:flex; align-items:baseline;
@@ -58,3 +59,5 @@
 .compare-info code { display:block; margin-top:5px; }
 .compare-row small { display:block; margin:-2px var(--panel-gutter) 10px; color:var(--warning); font-size:12px; }
 @container (max-width:425px) { .bench-switch button { font-size:11px; padding-inline:6px; } }
+.chat-file-image { display:inline-flex; flex-direction:column; align-items:flex-start; gap:5px; max-width:100%; white-space:normal; text-align:start; background:var(--soft); }
+.chat-file-image img { max-width:100%; max-height:420px; object-fit:contain; }

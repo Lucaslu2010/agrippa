@@ -230,7 +230,8 @@ function runtimeStatusMarkup(id) {
   const counter = total ? `<span class="plan-count">${finished} / ${total}</span>` : '';
   const started = status?.startedAt || status?.updatedAt;
   const elapsed = live && started ? `<span class="process-elapsed" data-started="${esc(started)}" aria-hidden="true">${processElapsed(started)}</span>` : '';
-  const stop = live && turn ? button(tr('Cancel this turn'),'conversation.cancel',{sessionID:id,operationID:turn.id},{className:'secondary turn-stop'}) : '';
+  const stop = live && turn ? button(tr('Check status'),'conversation.reconcile',{operationID:turn.id},{className:'secondary'}) +
+    button(tr('Cancel this turn'),'conversation.cancel',{sessionID:id,operationID:turn.id},{className:'secondary turn-stop'}) : '';
   const overview=live && current ? `<span class="plan-title">${localText('Working through the plan','执行计划')}</span>` : '';
   const heading = `<span class="step-title" role="status">${esc(title)}</span>${overview}${counter}${elapsed}`;
   const now = live && title!==activity && !['thinking','writing','starting','ready'].includes(status.phase) && activity;

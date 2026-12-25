@@ -69,8 +69,11 @@ def _windows_owner(handle, *, private):
     acl = descriptor.GetSecurityDescriptorDacl()
     if acl is None:
         return False
+    # Python's mode 0700 directory ACL grants access to Owner Rights, which
+    # represents the owner already checked above.
+    owner_rights = security.ConvertStringSidToSid('S-1-3-4')
     allowed = (user, admins, security.CreateWellKnownSid(security.WinLocalSystemSid, None),
-               security.CreateWellKnownSid(security.WinCreatorOwnerSid, None))
+               security.CreateWellKnownSid(security.WinCreatorOwnerSid, None), owner_rights)
     for index in range(acl.GetAceCount()):
         header, _, *details = acl.GetAce(index)
         if header[0] == security.ACCESS_DENIED_ACE_TYPE or header[1] & win32con.INHERIT_ONLY_ACE:

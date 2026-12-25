@@ -4,10 +4,12 @@ import base64
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
-from io import StringIO
+from io import BytesIO, StringIO
 import os
 from pathlib import Path
 import stat
+import tempfile
+import shutil
 import unicodedata
 
 from pathspec import GitIgnoreSpec
@@ -26,6 +28,8 @@ _HIDDEN = {'.git-credentials', '.pgpass', '.kube', '.docker', '.azure', '.config
            'credentials', 'secrets', 'tokens.json', 'token.json', 'state.db', '.envrc'}
 _IMAGE_TYPES = ((b'\x89PNG\r\n\x1a\n', 'png'), (b'\xff\xd8\xff', 'jpeg'),
                 (b'GIF87a', 'gif'), (b'GIF89a', 'gif'), (b'BM', 'bmp'))
+_DOCUMENT_TYPES = {'.pdf', '.doc', '.docx', '.docm', '.ppt', '.pptx', '.pptm', '.ppsx',
+                   '.xlsx', '.xlsm', '.odt', '.ods', '.odp', '.rtf', '.epub'}
 
 
 class WorkspaceError(ValueError):
@@ -43,6 +47,25 @@ def check_public(data):
         text = data.decode('utf-8', errors='replace')
         if redact_sensitive_text(text, force=True, redact_url_credentials=True) != text:
             raise WorkspaceError('path')
+
+
+def document_preview(data, suffix):
+    if len(data) > MAX_FILE or suffix not in _DOCUMENT_TYPES:
+        return None
+    try:
+        from anydoc import ConvertError, format_from_extension, to_markdown_bytes
+    except ImportError:
+        return None
+    try:
+        text = to_markdown_bytes(data, format_from_extension(suffix)).strip()
+    except ConvertError:
+        return None
+    if not text:
+        return None
+    encoded = text[:MAX_TEXT].encode('utf-8')
+    preview = encoded[:MAX_TEXT].decode('utf-8', errors='ignore')
+    check_public(preview.encode('utf-8'))
+    return {'kind': 'document', 'text': preview, 'truncated': len(preview) < len(text)}
 
 
 def _hidden(name):
@@ -105,15 +128,16 @@ def _name_key(name):
 
 
 class Project:
-    def __init__(self, root: Path, key: str, home: Path):
+    def __init__(self, root: Path, key: str, home: Path, *, personal=False):
         self.root = root
         self.key = key
         self.home = home
+        self.personal = personal
         self._ignores = {}
         self.check_root()
 
     def refresh(self):
-        return Project(self.root, self.key, self.home)
+        return Project(self.root, self.key, self.home, personal=self.personal)
 
     def check_root(self):
         try:
@@ -138,7 +162,7 @@ class Project:
         return self._ignores[parent]
 
     def _allowed(self, parent, name, directory):
-        if _hidden(name):
+        if _hidden(name) or (self.personal and (name.startswith('.') or not parent and name.casefold() in {'library', 'appdata'})):
             return False
         parts = (*parent, name)
         if self.root.joinpath(*parts) == self.home:
@@ -199,13 +223,52 @@ class Project:
         version = _digest([parent, _stamp(info), sha256(data).hexdigest()])
         return Snapshot(data, stat.S_IMODE(info.st_mode), version, file_identity(info))
 
+    def stage(self, path, version=None):
+        """Create a private, verified copy for a native save or preview."""
+        parts = self.parts(path)
+        directory = Path(tempfile.mkdtemp(prefix='agrippa-file-'))
+        target = directory / parts[-1]
+        try:
+            parent = self._parent_id(parts[:-1])
+            digest = sha256()
+            with native.open_owned(self.root, parts) as source, target.open('xb') as output:
+                info = os.fstat(source.fileno())
+                if not _valid_leaf(info):
+                    raise WorkspaceError('path')
+                read = 0
+                overlap = b''
+                while chunk := source.read(1024 * 1024):
+                    read += len(chunk)
+                    if read > info.st_size:
+                        raise WorkspaceError('changed')
+                    check_public(overlap + chunk)
+                    overlap = chunk[-4096:]
+                    digest.update(chunk)
+                    output.write(chunk)
+                if read != info.st_size or _stamp(info) != _stamp(os.fstat(source.fileno())):
+                    raise WorkspaceError('changed')
+            actual = _digest([parent, _stamp(info), digest.hexdigest()])
+            if version and version != actual:
+                raise WorkspaceError('changed')
+            return {'path': path, 'staged_file': str(target), 'size': read}
+        except BaseException:
+            shutil.rmtree(directory, ignore_errors=True)
+            raise
+
     def read(self, path, start_line=1, limit=300, version=None):
         try:
             snap = self.capture(path, limit=MAX_PREVIEW)
         except WorkspaceError as error:
             if version and error.reason == 'path':
                 raise WorkspaceError('changed') from error
-            raise
+            if error.reason != 'limit':
+                raise
+            parts = self.parts(path)
+            with native.open_owned(self.root, parts) as source:
+                info = os.fstat(source.fileno())
+                if not _valid_leaf(info):
+                    raise WorkspaceError('path')
+            return {'path': path, 'size': info.st_size, 'kind': 'binary'}
         if version and version != snap.version:
             raise WorkspaceError('changed')
         data = snap.data
@@ -213,6 +276,33 @@ class Project:
         image = next((mime for prefix, mime in _IMAGE_TYPES if data.startswith(prefix)), None)
         if data.startswith(b'RIFF') and data[8:12] == b'WEBP':
             image = 'webp'
+        if path.lower().endswith(('.tif', '.tiff', '.heif', '.heic', '.avif', '.ico')) and len(data) <= MAX_FILE:
+            try:
+                from PIL import Image
+                if path.lower().endswith(('.heif', '.heic')):
+                    from pillow_heif import register_heif_opener
+                    register_heif_opener()
+                with Image.open(BytesIO(data), formats=['TIFF', 'HEIF', 'AVIF', 'ICO']) as source:
+                    if source.width * source.height <= 32_000_000:
+                        source.thumbnail((1400, 1400))
+                        preview = BytesIO()
+                        source.convert('RGBA').save(preview, format='PNG')
+                        if preview.tell() <= MAX_FILE:
+                            encoded = base64.b64encode(preview.getvalue()).decode('ascii')
+                            return {**result, 'kind': 'image', 'data_url': f'data:image/png;base64,{encoded}'}
+            except (ImportError, OSError, ValueError):
+                pass
+            return {**result, 'kind': 'binary'}
+        suffix = Path(path).suffix.lower()
+        if data.startswith(b'%PDF-'):
+            suffix = '.pdf'
+        document = document_preview(data, suffix)
+        if document:
+            return {**result, **document}
+        if suffix == '.pdf':
+            return {**result, 'kind': 'binary'}
+        if path.lower().endswith('.svg') and b'<svg' in data[:4096]:
+            image = 'svg+xml'
         if image and len(data) <= MAX_FILE:
             encoded = base64.b64encode(data).decode('ascii')
             return {**result, 'kind': 'image', 'data_url': f'data:image/{image};base64,{encoded}'}
@@ -255,10 +345,16 @@ class Project:
                                 continue
                             info = entry.stat(follow_symlinks=False)
                             is_dir = stat.S_ISDIR(info.st_mode)
-                            if (not is_dir and not _valid_leaf(info)) or (
-                                    os.name == 'nt' and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                            if os.name == 'nt' and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                                 continue
                             if not self._allowed(parent, name, is_dir):
+                                continue
+                            # Windows directory entries omit the hard-link count.
+                            if os.name == 'nt' and not is_dir:
+                                info = os.lstat(entry.path)
+                                if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                                    continue
+                            if not is_dir and not _valid_leaf(info):
                                 continue
                             safe_relative(rel)
                             rel.encode('utf-8')

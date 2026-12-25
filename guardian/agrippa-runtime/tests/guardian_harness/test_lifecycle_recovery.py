@@ -10,7 +10,8 @@ import pytest
 
 from guardian_harness.lifecycle import RecoveryBlocked, SyncService, guard_execution, durable_boundary
 from guardian_harness.workspace import Workspace, WorkspaceWatcher
-from agrippa_state import SessionDB
+from agrippa_state import SessionDB, classify_persistence_error
+from agent.turn_explainers import TurnExplainersMixin
 from tests.guardian_harness.test_replication_service import Backend
 
 
@@ -72,6 +73,31 @@ def tracked(tmp_path):
     svc._watch = lambda *_: None
     svc.create('logical', str(workspace), 'Synthetic', [])
     return svc, backend, db, workspace
+
+
+def test_sync_checkpoint_ignores_nested_virtualenv_and_reports_workspace_limit(tmp_path, monkeypatch):
+    svc, backend, db, workspace = tracked(tmp_path)
+    try:
+        venv_bin = workspace / 'project' / '.venvs' / 'env' / 'bin'
+        venv_bin.mkdir(parents=True)
+        (venv_bin / 'python').symlink_to(tmp_path / 'local-python')
+        agent = SimpleNamespace(session_id='stored', _session_db=db)
+
+        durable_boundary(agent)
+        assert backend.publications
+        assert svc.records['logical']['workspace']['excluded'] == ['project/.venvs/']
+
+        monkeypatch.setattr('guardian_harness.workspace.MAX_BYTES', 32)
+        (workspace / 'large.txt').write_bytes(b'x' * 33)
+        with pytest.raises(RuntimeError) as failure:
+            durable_boundary(agent)
+        cause = classify_persistence_error(failure.value)
+        explanation = TurnExplainersMixin._format_turn_completion_explanation('session_persistence_failed', cause)
+        assert 'exceeds the sync snapshot limits' in explanation
+        assert agent._incremental_persistence_failed
+    finally:
+        svc.close()
+        db.close()
 
 
 def test_display_name_is_local_until_encrypted_checkpoint_and_survives_lost_ack(tmp_path):

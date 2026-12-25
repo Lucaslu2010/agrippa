@@ -74,6 +74,16 @@ _STORAGE_FAILURES: dict[str, tuple[str, str, str]] = {
         "another Agrippa process took over this session",
         "Wait for it to finish, then send your message again.",
     ),
+    "sync_workspace_limit": (
+        "sync_workspace_limit",
+        "the workspace exceeds the sync snapshot limits",
+        "Start a synced conversation in a smaller workspace.",
+    ),
+    "sync_checkpoint": (
+        "sync_checkpoint",
+        "the sync checkpoint could not be completed",
+        "Check the conversation's sync status before continuing.",
+    ),
     "unknown": (
         "storage_unavailable",
         "the session database could not be opened",

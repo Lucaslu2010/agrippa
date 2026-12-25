@@ -38,6 +38,15 @@ class OperationParams(Params):
     operation_id: str = Field(min_length=1, max_length=128)
 
 
+class MissingBranch(Params):
+    parent_id: str = Field(min_length=1, max_length=128)
+    child_id: str = Field(min_length=1, max_length=128)
+
+
+class OperationLookup(OperationParams):
+    close_missing_branch: MissingBranch | None = None
+
+
 class SteerReceipt(Result):
     item_id: str
     status: Literal['pending', 'accepted', 'missed', 'unknown']
@@ -96,7 +105,27 @@ class DesktopContext(Params):
     skills: list[str] = Field(default_factory=list, max_length=200)
 
 
+class ConversationRoute(Params):
+    revision: int = Field(default=0, ge=0, le=9007199254740991)
+    model: str | None = Field(default=None, min_length=1, max_length=512)
+    provider: Literal['openai-codex', 'custom'] | None = None
+    base_url: str | None = Field(default=None, max_length=2048)
+    api_mode: Literal['anthropic_messages', 'chat_completions'] | None = None
+    api_key: str | None = Field(default=None, max_length=131072, repr=False)
+    effort: Literal['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] = 'default'
+
+
+class RouteParams(ConversationParams):
+    route: ConversationRoute
+
+
+class RouteResult(Result):
+    conversation_id: str
+    accepted: bool
+
+
 class SubmitParams(ConversationParams, OperationParams):
+    desktop_route: ConversationRoute | None = None
     message_id: str | None = Field(default=None, min_length=1, max_length=128)
     desktop_context: DesktopContext | None = None
     summary_ids: list[Annotated[str, Field(min_length=1, max_length=128)]] | None = Field(default=None, max_length=200)
@@ -127,7 +156,7 @@ method('agrippa.conversation.open', params=OpenParams, result=OpenResult)
 method('agrippa.conversation.hatch', params=HatchParams, result=OperationResult)
 method('agrippa.conversation.revise', params=RevisionParams, result=OperationResult)
 method('agrippa.conversation.steer', params=SteerParams, result=OperationResult)
-method('agrippa.conversation.operation', params=OperationParams, result=OperationResult)
+method('agrippa.conversation.operation', params=OperationLookup, result=OperationResult)
 method('agrippa.conversation.submit', params=SubmitParams, result=OperationResult)
 method('agrippa.conversation.cancel', params=CancelParams, result=OperationResult)
 method('agrippa.conversation.summary.attach', params=SummaryAttachParams, result=OperationResult)
@@ -148,3 +177,5 @@ class TextReply(Result):
 
 
 method('agrippa.conversation.chat', params=TextTurn, result=TextReply)
+
+method('agrippa.conversation.route', params=RouteParams, result=RouteResult)
