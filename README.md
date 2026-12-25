@@ -8,7 +8,22 @@ Agrippa runs an assistant on Windows, Linux and macOS. Use it to work in a proje
 
 **Edit:** I know this project is like sewn together with parts and bits from different harnesses. I admit that I can be a person who lacks ideas, but I want to say in my defence, that these harnesses that I "stole" features from are **amazing**. I use and love every single one of them. But each have their own problems, I want to build something that takes every best feature, put them together, and make it the best. 
 
-Read the [desktop and CLI build guide](guardian/native/desktop/README.md) for source-build instructions and platform limitations.
+The official website is [agrippa.wh1spered.com](https://agrippa.wh1spered.com). Visit its [downloads page](https://agrippa.wh1spered.com/#download) for available desktop applications and standalone CLI packages. See the [desktop and CLI guide](guardian/native/desktop/README.md) for installation and source builds.
+
+## Download and start
+
+1. Open the [official downloads page](https://agrippa.wh1spered.com/#download) and choose the desktop application or standalone CLI for your operating system. Check the available version and platform before downloading.
+2. For the desktop application, extract the package and open Agrippa. Windows and Linux packages keep their resources alongside the executable; on macOS, move `Agrippa.app` to Applications.
+3. For the standalone CLI, extract the `-cli` archive and add its `Agrippa-CLI` directory to your PATH. Install Node.js 22 or later; if you are not using a bundled desktop runtime, also install Python 3.13 with pip.
+4. Open a new terminal in your project and start the local agent:
+
+   ```sh
+   agrippa
+   ```
+
+   Run `/setup` and `/settings` inside Agrippa to finish setup and configure a model provider. The local agent does not require an Agrippa account or a running desktop. If `agrippa` is not found, check that the extracted directory is on your PATH and reopen the terminal.
+
+The website lists available packages; source support for a platform or command does not guarantee that a matching version has been published. Older CLI packages may only provide remote chat. See the [CLI instructions](guardian/native/desktop/README.md#run-the-local-agent) for prerequisites and remote chat.
 
 ## First conversation
 

@@ -10,6 +10,16 @@ To [copy model access to another desktop](docs/model-sync.md), open **Settings â
 
 Desktop work chats and side tasks support [local file and photo previews](native/desktop/README.md#attach-files-and-photos). Each draft keeps its own cards. Sending passes the paths along with the text.
 
+## Download and use Agrippa
+
+Visit the [official Agrippa downloads page](https://agrippa.wh1spered.com/#download) for available desktop applications and standalone CLI packages. For the CLI, extract the `-cli` archive, add its `Agrippa-CLI` directory to your PATH, and open a new terminal in your project:
+
+```sh
+agrippa
+```
+
+Use `/setup` and `/settings` to configure the local agent in a package that supports it. Older published CLI packages may only support remote chat. See the [desktop and CLI guide](native/desktop/README.md#run-the-local-agent) for prerequisites, platform details and remote chat. Check the download page for published versions; not every source-supported package is necessarily available there.
+
 ## Build the clients
 
 Run commands from this directory. Check out the full `agrippa-runtime/` source, use Go 1.26 or newer and install the build tools for the selected platform. A single-platform build does not require the other operating systems.
