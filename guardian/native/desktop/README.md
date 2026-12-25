@@ -4,6 +4,8 @@ The renderer in [GuardianUI.html](GuardianUI.html) and [GuardianUI](GuardianUI/)
 
 ## First run
 
+Get the available desktop application or standalone CLI for your system from the [official Agrippa downloads page](https://agrippa.wh1spered.com/#download). Check the listed platform and version before downloading; the packages described here are source-supported and may not all be published in a given release.
+
 | System | Desktop | Included terminal |
 | --- | --- | --- |
 | Windows 10 or 11 x64 | Extract the entire ZIP. In the Agrippa folder open `Agrippa.exe`. | `.\agrippa-cli.exe agent` |
@@ -53,8 +55,14 @@ Adding a file keeps it in the draft. On **Send** or **Queue**, the local paths b
 
 Install Node.js 22 or later. If you use the standalone archive, install Python 3.13 with pip. The CLI can also use the Python runtime in a desktop package. On macOS it looks in `/Applications/Agrippa.app`. For another installation, set `AGRIPPA_TUI_RUNTIME` to the absolute path of `Contents/Resources/AgrippaRuntime` on macOS or `resources/runtime` on Windows and Linux.
 
-1. Extract the archive ending in `-cli`. Add its `Agrippa-CLI` directory to your PATH.
-2. Open a terminal in the project folder. Run `agrippa` or `agrippa agent`. The local agent needs no Agrippa account or running desktop.
+1. Download the standalone CLI for your system from [agrippa.wh1spered.com](https://agrippa.wh1spered.com/#download), extract the archive ending in `-cli`, and add its `Agrippa-CLI` directory to your PATH.
+2. Open a new terminal in the project folder and start the local agent:
+
+   ```sh
+   agrippa
+   ```
+
+   `agrippa agent` also starts the local agent in current source builds. It needs no Agrippa account or running desktop. If the command is not found, check PATH and reopen the terminal. Before adding the directory to PATH, run `./agrippa` from that directory on macOS or Linux, or `.\Agrippa.exe` in PowerShell on Windows. Older published CLI packages may only support remote chat; check the downloaded version's instructions.
 3. Run `/setup`. If no desktop runtime is available, confirm the download of the pinned Python dependencies.
 4. Use `/add-provider` to add a provider and `/model` to choose a model that supports tool calls. Use **Ctrl+U** to replace a field. The API key field hides input.
 5. Check the project path in the header. Enter a task such as `Create a file named hello.txt and verify its contents`. Your provider receives the prompt and tool results. The agent runs with your local permissions.
