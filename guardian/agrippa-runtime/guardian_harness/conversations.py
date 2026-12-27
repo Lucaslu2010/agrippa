@@ -87,8 +87,9 @@ class Conversations:
         provider, model, url, _ = self.server._current_model_runtime(None, '')
         validate_runtime(state, provider, model, url)
 
-    def open(self, params):
+    def open(self, params, service=None):
         cid = params['conversation_id']
+        sync = params.get('sync')
         from .project_rpc import artifact_directory, bind_project
         with self.lock:
             row = self.store.conversation(cid)
@@ -96,10 +97,15 @@ class Conversations:
                 directory = Path(requested)
                 if not directory.is_absolute() or not directory.is_dir() or (row and directory.resolve() != Path(row['cwd'])):
                     raise ValueError('conversation project unavailable or changed')
+            if sync and row:
+                record = service.records.get(sync['logical_session_id'])
+                if (not record or self.db.get_compression_tip(record['stored_session_id']) !=
+                        self.db.get_compression_tip(row['stored_id'])):
+                    raise ValueError('canonical and synchronized sessions differ; explicit recovery required')
             sid, session = self.live(cid)
             if sid:
                 self.row(cid)
-                bind_project(self, session, row, params.get('cwd'))
+                bind_project(self, session, row, params.get('cwd'),params.get('watch_id'))
                 return self.open_result(cid, sid, row)
             if row:
                 self.row(cid)
@@ -110,11 +116,25 @@ class Conversations:
             else:
                 if params.get('require_existing'):
                     raise ValueError('saved canonical binding is missing; never reconstruct it from display text')
-                result = self.rpc('session.create', {k: v for k, v in {
-                    'source': 'guardian', 'cwd': params.get('cwd') or str(artifact_directory(self, cid, create=True)),
-                    'title': params.get('title', ''),
-                    'messages': params.get('messages', [])}.items() if v is not None})
+                title, messages = params.get('title', ''), params.get('messages', [])
+                if sync:
+                    logical = sync['logical_session_id']
+                    if not params.get('cwd'):
+                        raise ValueError('synchronized conversation requires a workspace')
+                    opened = service.create(logical, params['cwd'], title, messages, sync.get('workspace_id'))
+                    if opened['status'] != 'ready':
+                        raise ValueError('synchronized conversation is paused')
+                    stored_id = service.records[logical]['stored_session_id']
+                    if self.store.rows('SELECT 1 FROM agrippa_conversations WHERE stored_id=?', (stored_id,)):
+                        raise ValueError('synchronized session already belongs to another conversation')
+                    result = {'session_id': opened['session_id'], 'stored_session_id': stored_id}
+                else:
+                    result = self.rpc('session.create', {
+                        'source': 'guardian', 'cwd': params.get('cwd') or str(artifact_directory(self, cid, create=True)),
+                        'title': title, 'messages': messages})
                 session = self.server._sessions[result['session_id']]
+                if session.get('_agrippa_conversation') not in (None, cid):
+                    raise ValueError('live session already belongs to another conversation')
                 if self.server._ensure_session_db_row(session) is False:
                     raise ValueError('conversation row could not be saved')
                 # This topical helper is deliberately rebound into the server's
@@ -125,7 +145,7 @@ class Conversations:
                     raise ValueError('canonical row persistence not confirmed')
                 # Match the existing ordinary-history normalization (empty display
                 # placeholders are not model messages), then verify every real row.
-                seed = self.server._coerce_seed_history(params.get('messages'))
+                seed = self.server._coerce_seed_history(messages) if not sync else []
                 if seed:
                     saved_seed = self.db.get_messages_as_conversation(result['stored_session_id'])
                     if [(m['role'], m.get('content')) for m in saved_seed] != [(m['role'], m['content']) for m in seed]:
@@ -137,7 +157,7 @@ class Conversations:
             sid = result['session_id']
             session = self.server._sessions[sid]
             session['_agrippa_conversation'] = cid
-            bind_project(self, session, row, params.get('cwd'))
+            bind_project(self, session, row, params.get('cwd'),params.get('watch_id'))
             return self.open_result(cid, sid, row)
 
     def open_result(self, cid, sid, row):
@@ -156,6 +176,16 @@ class Conversations:
             result['todo_state'] = {**snapshot, 'phase': phase_for(snapshot)}
         return result
 
+    def check_recovery(self, cid, service):
+        with self.lock:
+            row = self.store.conversation(cid)
+            previous = service.records.get(cid)
+            if row and (not previous or previous['stored_session_id'] != row['stored_id']):
+                raise ValueError('existing unrelated conversation')
+            for session in list(self.server._sessions.values()):
+                if session.get('_agrippa_conversation') == cid and session.get('running'):
+                    raise ValueError('previous local runtime is still draining')
+
     def adopt_recovered(self, cid, service):
         """Bind only a completed, lease-checked canonical takeover, never display text."""
         with self.lock:
@@ -173,8 +203,42 @@ class Conversations:
                 ON CONFLICT(conversation_id) DO UPDATE SET stored_id=excluded.stored_id,
                 parent_id=excluded.parent_id,fingerprint=excluded.fingerprint,cwd=excluded.cwd,title=excluded.title''',
                 (cid, record['stored_session_id'], parent, self.fingerprint, record['cwd'], record['title'])))
-            self.server._sessions[record['runtime_session_id']]['_agrippa_conversation'] = cid
+            session = self.server._sessions[record['runtime_session_id']]
+            if record.get('members'):
+                from .project_rpc import bind_project
+                for old in list(self.server._sessions.values()):
+                    if old is not session and old.get('_agrippa_conversation') == cid:
+                        old.pop('_agrippa_conversation', None)
+                def supersede(conn):
+                    conn.execute("""UPDATE agrippa_operations SET status='failed',
+                        error='Superseded by a verified device handoff. Check the saved tool results.'
+                        WHERE conversation_id=? AND status IN ('unknown','running','cancel_requested')""", (cid,))
+                    conn.execute("UPDATE agrippa_sync_intents SET status='complete' WHERE conversation_id=?", (cid,))
+                    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agrippa_project_bindings'").fetchone():
+                        conn.execute('DELETE FROM agrippa_project_bindings WHERE conversation_id=?', (cid,))
+                self.store.write(supersede)
+                bind_project(self, session, self.row(cid), record['cwd'])
+            session['_agrippa_conversation'] = cid
             return parent
+
+    def continue_recovered(self, cid, service):
+        from .handoff import CONTINUE
+        with self.lock:
+            parent = self.adopt_recovered(cid, service)
+            record = service.records[cid]
+            source = record['published_turn']['operation_id']
+            oid = str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([service.account, cid, source, record['epoch']])))
+            service.renew(cid, force=True)
+            handoff = {'operation_id': oid, 'stored_session_id': record['stored_session_id'],
+                       'cwd': record['cwd'], 'parent_conversation_id': parent}
+            with service.lock:
+                service.handoffs[cid] = handoff
+            # Bind the native stream before the first token or approval arrives.
+            service.notify(service.status())
+            receipt = self.submit({'conversation_id': cid, 'operation_id': oid, 'text': CONTINUE,
+                                   'summary_ids': []}, continuation=True)
+            if receipt['status'] not in ('running', 'complete'):
+                raise ValueError('automatic admission could not be verified')
 
     def operation(self, params):
         oid = params['operation_id']
@@ -314,11 +378,14 @@ class Conversations:
             session['history'].append({'role': 'assistant', 'content': notice, '_row_id': message_id})
             session['history_version'] = session.get('history_version', 0) + 1
 
-    def submit(self, params):
+    def submit(self, params, *, continuation=False):
         route = params.get('desktop_route')
         # A credential is transient; never include it in a durable operation.
         params = {k: v for k, v in params.items() if k != 'desktop_route'}
         params, guidance = turn_guidance(params)
+        if continuation:
+            from .handoff import GUIDANCE
+            guidance = GUIDANCE
         oid, cid = params['operation_id'], params['conversation_id']
         with self.lock:
             saved = self.store.operation(oid)
@@ -341,7 +408,8 @@ class Conversations:
                 queue_selection(self.server, session, route)
             from .project_rpc import artifact_directory
             inline = artifact_directory(self, cid, create=True)
-            self._close_interrupted_turn(row, session)
+            if not continuation:
+                self._close_interrupted_turn(row, session)
             boundary = before_turn(self, row, params)
             def admit(conn):
                 self.store.reserve(conn, oid, 'submit', cid, params, purpose=params.get('purpose', 'normal'))
@@ -352,6 +420,8 @@ class Conversations:
             if notes:
                 text = 'User-confirmed child summaries (context, not new authorization):\n' + '\n\n'.join(notes) + '\n\nCurrent user message:\n' + text
             session['_agrippa_operation'] = oid
+            if params.get('purpose', 'normal') == 'normal':
+                session['_agrippa_continuable'] = oid
             from .nested_conversation import bind_request
             bind_request(self, session, oid)
             session['_agrippa_guidance'] = guidance
@@ -363,12 +433,14 @@ class Conversations:
                 'Use the project location for edits or deliverables the user explicitly requests there.\n\n')
             session['_agrippa_steer'] = lambda messages: consume_steers(self, sid, session, oid, messages)
             try:
-                self.rpc('prompt.submit', {'session_id': sid, 'text': text})
+                self.rpc('prompt.submit', {'session_id': sid, 'text': text,
+                                           **({'display_kind': 'hidden'} if continuation else {})})
             except Exception:
                 # A non-atomic transport/provider boundary is never guessed safe
                 # to repeat. Status, not retry, is the recovery path.
                 self.store.finish(oid, 'unknown', error='Admission outcome requires reconciliation; do not resend automatically.')
                 session.pop('_agrippa_operation', None)
+                session.pop('_agrippa_continuable', None)
                 session.pop('_agrippa_guidance', None)
                 session.pop('_agrippa_artifact_note', None)
                 session.pop('_agrippa_steer', None)
@@ -398,6 +470,8 @@ class Conversations:
                 raise ValueError('active operation unavailable')
             self.rpc('session.interrupt', {'session_id': sid})
             self.store.write(lambda c: c.execute("UPDATE agrippa_operations SET status='cancel_requested' WHERE operation_id=? AND status='running'", (params['operation_id'],)))
+            from .lifecycle import end_turn
+            end_turn(session)
             return self.operation(params)
 
     def summary_attach(self, params):
@@ -431,18 +505,32 @@ class Conversations:
         cid = params['conversation_id']
         with self.lock:
             row = self.row(cid)
-            self.idle(cid)
+            sid, running = self.live(cid)
+            operation = running.get('_agrippa_continuable') if running and 'devices' in params else None
+            if not operation or running.get('_agrippa_operation') != operation:
+                operation = None
+                self.idle(cid)
             self.store.write(lambda c: c.execute("INSERT INTO agrippa_sync_intents VALUES (?,'pending') ON CONFLICT(conversation_id) DO UPDATE SET status='pending'", (cid,)))
-            opened = self.open({'conversation_id': cid})
-            result = service.adopt(cid, row['stored_id'], row['cwd'], row['title'], params.get('workspace_id'),
-                                   runtime_session_id=opened['session_id'], display_title=params.get('display_title'))
+            if params.get('devices') == []:
+                # Stopping a share does not require the project's files, model,
+                # or a freshly resumed agent. A closed conversation has no live ID.
+                result = service.detach(cid, row['stored_id'], sid or '', operation=operation)
+            else:
+                # Bulk sync reads the canonical DB. Creating an agent for every
+                # old chat would retain live runtimes for the entire folder.
+                if not operation and params.get('devices') is None:
+                    sid = self.open({'conversation_id': cid})['session_id']
+                result = service.adopt(cid, row['stored_id'], row['cwd'], row['title'], params.get('workspace_id'),
+                                       runtime_session_id=sid or '', display_title=params.get('display_title'),
+                                       devices=params.get('devices'), operation=operation)
             self.store.write(lambda c: c.execute("UPDATE agrippa_sync_intents SET status='complete' WHERE conversation_id=?", (cid,)))
             return result
 
     def rename(self, params, service):
         cid = params['conversation_id']
+        logical = (params.get('sync') or {}).get('logical_session_id', cid)
         with self.lock:
-            return service.rename(cid, self.row(cid)['stored_id'], params['display_title'])
+            return service.rename(logical, self.row(cid)['stored_id'], params['display_title'])
 
     def completed(self, session, status, text, *, warning=None, before_run=False):
         """Commit receipt/optional frozen anchor BEFORE the visible completion."""
@@ -493,6 +581,8 @@ class Conversations:
                              (terminal, text if isinstance(text, str) else '', anchor, None if terminal == 'complete' else 'Turn did not complete; tool effects are not assumed undone.', oid))
             self.store.write(finish)
             session.pop('_agrippa_operation', None)
+            from .lifecycle import end_turn
+            end_turn(session)
             session.pop('_agrippa_steer', None)
             session.pop('_agrippa_steer_pending', None)
             result = {'operation_id': oid, 'conversation_id': cid, 'purpose': row['purpose'] or 'normal'}

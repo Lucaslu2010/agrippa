@@ -91,6 +91,9 @@ class TestSmartApprovePromptHardening(unittest.TestCase):
         """Build a mock LLM response with the given one-word answer."""
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
+        mock_response.choices[0].finish_reason = "stop"
+        mock_response.choices[0].message.tool_calls = None
+        mock_response.choices[0].message.refusal = None
         mock_response.choices[0].message.content = answer
         return mock_response
 
@@ -161,10 +164,10 @@ class TestSmartApprovePromptHardening(unittest.TestCase):
         assert _smart_approve("rm -rf /", "recursive delete") == "deny"
 
     @patch("agent.auxiliary_client.call_llm")
-    def test_ambiguous_response_escalates(self, mock_call_llm):
-        """Unrecognizable LLM output must default to escalate (fail safe)."""
+    def test_ambiguous_response_is_invalid(self, mock_call_llm):
+        """Unrecognizable LLM output is an invalid response."""
         mock_call_llm.return_value = self._make_response("I think this is probably fine")
-        assert _smart_approve("rm -rf /", "recursive delete") == "escalate"
+        assert _smart_approve("rm -rf /", "recursive delete") == "invalid_response"
 
 
 import pytest
@@ -223,14 +226,14 @@ def test_effective_verdict_hooks_and_authoritative_gate_cannot_report_false_appr
     monkeypatch.setattr(approval_context, "_fire_approval_hook",
                         lambda name, **payload: captured.append((name, payload)))
     verdict = approval_smart._smart_verdict(command, "flagged", "risk", ["risk"], "session")
-    assert verdict == "escalate"
-    assert captured[-1][1]["choice"] == "smart_escalate"
+    assert verdict == "outside_auto_scope"
+    assert captured[-1][1]["choice"] == "smart_deny"
     assert captured[-1][1]["decided_by"] == "deterministic_policy"
     # The facade must enforce the ceiling even if a reviewer integration bypasses its wrapper.
     monkeypatch.setattr(approval, "_smart_verdict", lambda *_: "approve")
-    result, denied = approval._smart_gate(approval._COMMAND_GATE, command, "flagged", "risk",
-                                         ["risk"], "session", human_present=True)
-    assert result is None and not denied
+    result = approval._smart_gate(approval._COMMAND_GATE, command, "flagged", "risk",
+                                         ["risk"], "session")
+    assert not result["approved"] and result["reason_code"] == "outside_auto_scope"
     assert approval_smart._smart_approval_eligible("python -c 'print(1)' > /tmp/x") is False
     assert approval_smart._smart_approval_eligible("python -c 'print(1)'") is False
     assert approval_smart._smart_approval_eligible("python -I -S -c 'print(1)'") is True

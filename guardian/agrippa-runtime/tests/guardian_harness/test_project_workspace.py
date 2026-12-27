@@ -588,3 +588,175 @@ def test_compare_worktree_marks_overlap_includes_commits_and_never_merges(deskto
     assert not (root / 'new.txt').exists()
     desktop.git('-C', str(root), 'switch', '-c', 'unrelated')
     call('changes', cid='child', scope='compare', error='changed')
+
+
+def test_cross_session_work_notes_call_timeline_and_verified_diff(editing):
+    from tools.approval_context import set_current_observability_context, reset_current_observability_context
+    from tools.session_inspect_tool import _call
+    from guardian_harness import work_journal
+    target = editing.root / 'src.txt'
+    target.write_text('user edit\n')
+    with editing.turn('work-one') as ops:
+        recorder = file_state.edit_recorder.get()
+        args = {'path': 'src.txt', 'token': 'synthetic-secret'}
+        work_journal.record(recorder, 'write', 'write_file', args)
+        work_journal.record(recorder, 'waiting', 'terminal', {'command': 'echo check'})
+        token = set_current_observability_context(tool_call_id='write')
+        try:
+            assert not ops.write_file(str(target), 'replacement\n').error
+        finally:
+            reset_current_observability_context(token)
+        work_journal.record(recorder, 'write', 'write_file', args, '{"ok":true}', complete=True)
+        note = {'stage': 'next', 'text': 'Check the generated header', 'tool_call_id': 'write'}
+        assert json.loads(_call(note, write=True, task_id='a-stored'))['version'] == 2
+        assert json.loads(_call(dict(note,expected_version=0), write=True,task_id='a-stored'))['error']=='conflict'
+    editing.attach('b')
+    with editing.turn('work-two', cid='b'):
+        def read(**params):
+            return json.loads(_call({'work_id':'a', **params}, task_id='b-stored'))
+        assert read(view='notes')['entries'][-1]['text'] == note['text']
+        result = read(view='timeline')
+        assert [c['state'] for c in result['calls']] == ['returned','unknown']
+        assert 'synthetic-secret' not in json.dumps(result)
+        change = read(view='changes', path='src.txt')['calls'][0]
+        assert change['tool_call_id']=='write' and '-user edit' in change['diff'] and '+replacement' in change['diff']
+        assert read(view='call',tool_call_id='waiting')['calls'][0]['attribution']=='unknown'
+        assert read(view='call',tool_call_id='missing')['missing']
+        assert 'error' in read(view='notes',work_id='elsewhere')
+        assert 'error' in json.loads(_call({'view':'sessions'}, task_id='another'))
+
+
+def test_verified_experience_requires_evidence_is_revocable_and_scoped(editing):
+    from guardian_harness import work_journal as journal
+    from tools.registry import registry
+    from tools import session_inspect_tool  # noqa: F401
+    with editing.turn('proof'):
+        r=file_state.edit_recorder.get()
+        def note(call):
+            return json.loads(registry.dispatch('work_note',dict(stage='verification',text='verify with status probe',
+                tool_call_id=call),task_id='a-stored'))
+        journal.record(r,'err','terminal',{'command':'check'},'{"exit_code":1}',complete=True)
+        assert not note('err')['verified']
+        assert not note('absent')['verified']
+        journal.record(r,'ok','terminal',{'command':'probe'},'{"exit_code":0}',complete=True)
+        assert note('ok')['verified']
+        assert journal.inspect(r,{'view':'timeline'})['calls'][0]['state']=='failed'
+    editing.attach('b')
+    def manage(**params):
+        return editing.call('experience',cid='b',session_id='a-stored',**params)
+    item=manage(action='list')['items'][0]
+    assert item['enabled'] and item['verified'] and item['version']==1
+    assert item['operation_id']=='proof' and item['tool_call_id']=='ok'
+    with editing.turn('reuse',cid='b'):
+        r=file_state.edit_recorder.get()
+        assert 'verify with status probe' in journal.guidance(r.history.store,r.history.project.key,r.owner)
+        assert journal.inspect(r,{'view':'experience'})['items']==[item]
+        journal.append_note(r,dict(stage='failed',text='status changed',experience_session_id='a-stored'))
+        assert not journal.inspect(r,{'view':'experience'})['items']
+        assert 'verify with status probe' not in journal.guidance(r.history.store,r.history.project.key,r.owner)
+    assert not manage(action='list')['items'][0]['enabled']
+    manage(action='disable',version=1,error='changed')
+    assert not manage(action='edit',version=2,text='changed')['items'][0]['verified']
+    assert not manage(action='delete',version=3)['items']
+
+
+def test_work_proposal_is_only_a_session_draft(editing):
+    from guardian_harness.work_journal import append_note
+    with editing.turn('draft'):
+        result=append_note(file_state.edit_recorder.get(),dict(stage='proposal',text='same file only',
+            before='broken',after='fixed'))
+        assert not result['verified']
+    editing.attach('b')
+    assert editing.call('experience',action='list')['proposal']==dict(before='broken',after='fixed',notes='same file only')
+    assert 'proposal' not in editing.call('experience',action='list',cid='b')
+
+
+def test_history_messages_across_compression_and_out_of_order_tools(editing):
+    from guardian_harness import work_journal as j
+    from tools import approval, approval_context
+    db=editing.coordinator.db
+    db.create_session('a-stored',source='guardian')
+    db.append_message('a-stored','user',content='Inspect the release job')
+    db.append_message('a-stored','assistant',content='Checking',reasoning='hidden deliberation',
+                      tool_calls=[{'id':'cmd','type':'function','function':{'name':'terminal','arguments':'secret args'}}])
+    db.append_message('a-stored','tool',content='raw secret',tool_call_id='cmd',tool_name='terminal')
+    db.end_session('a-stored','compression')
+    db.create_session('tip',source='guardian',parent_session_id='a-stored')
+    db.append_message('tip','assistant',content='Later message')
+    with editing.turn('journal'):
+        r=file_state.edit_recorder.get()
+        j.record(r,'cmd','terminal',{'command':'cat .env'})
+        j.record(r,'x','read_file',{'path':'other.txt'})
+        j.record(r,'x','read_file',{'path':'other.txt'},'{"error":"not found"}',complete=True)
+        token=approval_context.set_current_observability_context(tool_call_id='cmd')
+        try:
+            decision=approval._auto_result('reviewer_unavailable','test','synthetic','a-stored')
+            assert decision['decision']=='deny'
+        finally:
+            approval_context.reset_current_observability_context(token)
+        j.record(r,'cmd','terminal',{'command':'cat .env'},'raw secret',complete=True)
+    editing.attach('b')
+    with editing.turn('fresh',cid='b'):
+        def view(name,**kw):
+            return j.inspect(file_state.edit_recorder.get(),dict(view=name,work_id='a',**kw))
+        calls=view('timeline')['calls']
+        assert [c['tool_call_id'] for c in calls]==['cmd','x']
+        assert calls[0]['approvals']==[{'decision':'deny','reason':'reviewer_unavailable'}]
+        assert calls[0]['result']=={'redacted':True}
+        assert calls[1]['state']=='failed'
+        page=view('messages',around_message_id=calls[0]['message_id'])
+        assert page['messages'][-1]['content']=='Later message'
+        assert page['messages'][0]['content']=='Inspect the release job'
+        assert 'secret' not in json.dumps(page) and 'hidden deliberation' not in json.dumps(page)
+        assert view('messages',around_message_id=9999)['missing']
+
+
+def test_folderless_watch_recall_never_binds_project_or_other_watch(editing):
+    from uuid import uuid4
+    from agent.inline_tool_executors import InlineToolContext, _session_search
+    from guardian_harness import work_journal as journal
+    co=editing.coordinator
+    watch=str(uuid4())
+    def attach(cid, group):
+        server._sessions[cid]={'_agrippa_conversation':cid,'session_key':cid+'-stored','cwd':str(editing.root),
+                               'history_lock':threading.Lock(),'transport':current_transport()}
+        co.store.write(lambda db:db.execute('INSERT INTO agrippa_conversations VALUES (?,?,?,?,?,?)',
+            (cid,cid+'-stored',None,co.fingerprint,str(editing.root),cid)))
+        co.open({'conversation_id':cid,'watch_id':group,'require_existing':True})
+        editing.call('list',cid=cid,error='unavailable')
+    attach('w1',watch)
+    with editing.turn('diagnosis',cid='w1'):
+        journal.append_note(file_state.edit_recorder.get(),dict(stage='finding',text='check the service status'))
+    attach('w2',watch)
+    with editing.turn('review',cid='w2'):
+        r=file_state.edit_recorder.get()
+        assert journal.inspect(r,dict(view='notes',work_id='w1'))['entries'][0]['text']=='check the service status'
+        ctx=InlineToolContext(effective_task_id='w2-stored')
+        assert json.loads(_session_search(None,dict(query='service'),ctx))['sessions'][0]['work_id']=='w1'
+        assert 'error' in json.loads(_session_search(None,dict(profile='foreign'),ctx))
+    attach('w3',str(uuid4()))
+    with editing.turn('other-watch',cid='w3'):
+        r=file_state.edit_recorder.get()
+        with pytest.raises(ValueError):
+            journal.inspect(r,dict(view='notes',work_id='w1'))
+        assert not journal.inspect(r,dict(view='sessions',query='service'))['sessions']
+
+
+def test_worker_interruption_and_unknown_effect_are_in_new_project_context(editing):
+    from guardian_harness import work_journal as j
+    with editing.turn('interrupted'):
+        r=file_state.edit_recorder.get()
+        j.append_note(r,dict(stage='finding',text='Status probe for this project'))
+        j.record(r,'first','terminal',{'command':'probe'},'{"exit_code":1}',complete=True)
+        j.append_note(r,dict(stage='failed',text='Retry only after checking the input',tool_call_id='first'))
+        j.record(r,'second','patch',{'path':'src.txt'})
+    editing.attach('b')
+    with editing.turn('replacement',cid='b'):
+        r=file_state.edit_recorder.get()
+        text=j.guidance(r.history.store,r.history.project.key,r.note_id)
+        assert 'Retry only after checking the input' in text and 'second' in text
+        assert 'unknown_effects_verify_before_retry' in text
+        assert not j.inspect(r,{'view':'experience'})['items']
+        timeline=j.inspect(r,{'view':'timeline','session_id':'a-stored'})
+        assert timeline['calls'][1]['attribution']=='unavailable'
+        assert timeline['calls'][1]['state']=='unknown'

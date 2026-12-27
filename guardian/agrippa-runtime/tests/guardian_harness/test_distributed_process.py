@@ -12,12 +12,15 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shlex
 import shutil
 import socket
 import sqlite3
+import sys
 import threading
 import time
 import urllib.request
+import zipfile
 from http.server import HTTPServer
 
 import yaml
@@ -132,6 +135,7 @@ class Gateway:
         self.number = 0
         self.tasks = set()
         self.sync_history = []
+        self.hold_publication = None
         self.reader = asyncio.create_task(self._read())
 
     async def _answer(self, frame):
@@ -145,6 +149,9 @@ class Gateway:
         except Exception as exc:
             answer = {"ok": False, "result": None, "error": str(exc)}
         self.sync_history.append((params["operation"], answer["ok"]))
+        if self.hold_publication and params['operation'] == 'session.publish' and answer['ok']:
+            if self.hold_publication(result):
+                return  # crash after Central committed the call but before tool dispatch
         await self.ws.send(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": answer}))
 
     async def _read(self):
@@ -226,7 +233,166 @@ def test_canonical_child_distributed_takeover(tmp_path, guardian_bundle):
     asyncio.run(_run_distributed_takeover(tmp_path, guardian_bundle, canonical_hatch=True))
 
 
-async def _run_distributed_takeover(tmp_path, guardian_bundle=None, *, canonical_hatch=False):
+def test_unattended_handoff_continues_pending_work(tmp_path, guardian_bundle):
+    asyncio.run(_run_distributed_takeover(tmp_path, guardian_bundle, unattended=True))
+
+
+async def _unattended(gateways, helpers, homes, workspace, runtimes):
+    from guardian_harness.blocks import canonical
+    from guardian_harness.session_adapter import export_session
+
+    cid = 'unattended'
+    ga, a = gateways[0], helpers[0]
+    peers = {helper.credentials['device_id']: (gateway, helper, home)
+             for gateway, helper, home in zip(gateways[1:], helpers[1:], homes[1:])}
+    assert len(peers) == 2
+    # A tiny offline wheel lets the receiving model install and test a missing
+    # project dependency without reaching any registry or global environment.
+    wheel = 'handoff_fixture-1.0-py3-none-any.whl'
+    (workspace / 'requirements.txt').write_text('./' + wheel + '\n')
+    with zipfile.ZipFile(workspace / wheel, 'w') as package:
+        info = 'handoff_fixture-1.0.dist-info/'
+        package.writestr('handoff_fixture.py', 'expected = "continued on server"\n')
+        package.writestr(info + 'METADATA', 'Metadata-Version: 2.1\nName: handoff-fixture\nVersion: 1.0\n')
+        package.writestr(info + 'WHEEL', 'Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n')
+        package.writestr(info + 'RECORD', 'handoff_fixture.py,,\n')
+    (workspace / 'test_project.py').write_text(
+        'import sys, pathlib\nsys.path.insert(0, ".venv")\nfrom handoff_fixture import expected\n'
+        'assert pathlib.Path("result.txt").read_text().strip() == expected\nprint("PROJECT TEST PASSED")\n')
+    await ga.call('agrippa.conversation.open', {'conversation_id': cid, 'cwd': str(workspace)})
+    await ga.call('agrippa.conversation.sync', {'conversation_id': cid, 'workspace_id': 'project',
+                                               'devices': list(peers)})
+    for _, peer, _ in peers.values():
+        assert not (await peer.command('sync', operation='key.envelopes', payload={}))['envelopes']
+    committed = asyncio.get_running_loop().create_future()
+
+    def published_tail(home, row):
+        # A watcher can publish the file before the agent's tool receipt.
+        # The current DB row alone does not prove that this revision contains it.
+        record = json.loads(next((home / 'guardian-sync').glob('*/conversation-*.json')).read_text())['session']
+        pending = record['pending_publication']
+        assert pending['encoded']['revision'] == row['revision']
+        state = export_session(home / 'state.db', pending['stored_session_id'])
+        if hashlib.sha256(canonical(state)).hexdigest() != pending['state_digest']:
+            return {}
+        return state['segments'][-1]['messages'][-1]
+
+    def after_request(row):
+        if not committed.done() and published_tail(homes[0], row).get('tool_calls'):
+            committed.set_result(row)
+            return True
+        return False
+
+    ga.hold_publication = after_request
+    LocalModel.response_queue = [_tc_resp('terminal', json.dumps({'command': 'echo check-the-project'}))]
+    await ga.call('agrippa.conversation.submit', {'conversation_id': cid, 'operation_id': 'source-turn',
+                  'text': 'Inspect the project, create result.txt, and test the change.'})
+    head = await asyncio.wait_for(committed, 40)
+    assert head['owner_device'] == a.credentials['device_id']
+    assert sorted(head['members']) == sorted([*peers, head['owner_device']])
+
+    async def standby(gateway, revision):
+        while True:
+            status = await gateway.call('guardian.status', {})
+            row = next((s for s in status['sessions'] if s['logical_session_id'] == cid), None)
+            if row and row.get('status') == 'standby' and row.get('revision') == revision:
+                return row
+            await asyncio.sleep(.2)
+    for gateway, _, home in peers.values():
+        warm = await asyncio.wait_for(standby(gateway, head['revision']), 15)
+        assert warm['active_turn'] and warm['lease_active']
+        assert list((home / 'guardian-sync').glob('*/standby/*/git/objects'))
+    assert len(LocalModel.captured_requests) == 1
+    async def renewed():
+        while ('session.heartbeat', True) not in ga.sync_history:
+            await asyncio.sleep(.1)
+        return await a.command('sync', operation='session.get', payload={'session_id': cid})
+    still_local = await asyncio.wait_for(renewed(), 14)
+    assert still_local['lease_expires_at_ms'] > head['lease_expires_at_ms']
+    assert still_local['owner_device'] == head['owner_device'] and still_local['epoch'] == head['epoch']
+    laptop = runtimes[0]
+    laptop.kill()
+    await laptop.wait()
+    await a.stop()
+    shutil.rmtree(workspace)
+    write = _tc_resp('write_file', json.dumps({'path': 'result.txt', 'content': 'continued on server'}))
+    write['choices'][0]['message']['tool_calls'][0]['id'] = 'on-server'
+    python = shlex.quote(sys.executable)
+    def command(name, text):
+        result = _tc_resp('terminal', json.dumps({'command': text}))
+        result['choices'][0]['message']['tool_calls'][0]['id'] = name
+        return result
+    test = python + ' -I test_project.py'
+    install = python + ' -I -m pip install --disable-pip-version-check --no-index --no-deps --target .venv -r requirements.txt'
+    LocalModel.response_queue = [write, command('check', test), command('install', install),
+                                 command('retry', test), _text_resp('Done on the server.')]
+    written = asyncio.get_running_loop().create_future()
+
+    def after_write(row):
+        if written.done():
+            return False
+        home = peers[row['owner_device']][2]
+        last = published_tail(home, row)
+        if last.get('role') == 'tool' and last.get('tool_call_id') == 'on-server':
+            written.set_result(row)
+            return True
+        return False
+
+    for gateway, _, _ in peers.values():
+        gateway.hold_publication = after_write
+    try:
+        second = await asyncio.wait_for(written, 60)
+        assert second['epoch'] == head['epoch'] + 1
+        first_server, first_helper, first_home = peers.pop(second['owner_device'])
+        recipient, (gb, b, server_home) = next(iter(peers.items()))
+        warm = await asyncio.wait_for(standby(gb, second['revision']), 15)
+        assert warm['active_turn'] and warm['owner_device'] == second['owner_device']
+        assert not list((server_home / 'Agrippa Workspaces').glob('*/result.txt'))
+        assert len(LocalModel.captured_requests) == 2
+        # Lose the first server after its write succeeded. The remaining
+        # server must use the saved result, including the original request ID.
+        runtime = runtimes[gateways.index(first_server)]
+        runtime.kill()
+        await runtime.wait()
+        await first_helper.stop()
+        assert list((first_home / 'Agrippa Workspaces').glob('*/result.txt'))
+        shutil.rmtree(first_home / 'Agrippa Workspaces')
+        completion = (await gb.until_event('message.complete', timeout=95))['params']['payload']
+    except asyncio.TimeoutError as exc:
+        raise AssertionError([(g.sync_history[-20:],
+                               (home / 'server.log').read_text(errors='replace')[-2000:])
+                              for g, home in zip(gateways[1:], homes[1:])]) from exc
+    assert completion['text'] == 'Done on the server.' and completion['status'] == 'complete', completion
+    receipt = await gb.call('agrippa.conversation.operation', {'operation_id': completion['agrippa']['operation_id']})
+    assert receipt['status'] == 'complete' and receipt['conversation_id'] == cid
+    with sqlite3.connect(server_home / 'state.db') as db:
+        target = Path(db.execute('SELECT cwd FROM agrippa_conversations WHERE conversation_id=?', (cid,)).fetchone()[0])
+    assert (target / 'result.txt').read_text().strip() == 'continued on server'
+    assert (target / 'sample.txt').read_text() == 'synthetic original file\n'
+    assert not workspace.exists()
+    assert len(LocalModel.captured_requests) == 6
+    results = {msg.get('tool_call_id'): msg.get('content') for msg in LocalModel.captured_requests[-1]['messages']
+               if msg['role'] == 'tool'}
+    assert 'ModuleNotFoundError' in str(results.get('check')), results
+    assert 'PROJECT TEST PASSED' in str(results.get('retry')), results
+    recovered = LocalModel.captured_requests[1]['messages']
+    assert any(m['role'] == 'tool' and m.get('tool_call_id') == 'call_1' and 'UNKNOWN' in str(m) for m in recovered)
+    assert sum('Inspect the project, create result.txt' in str(m) for m in recovered) == 1
+    assert 'lockfiles' in str(recovered) and 'hardware' in str(recovered)
+    latest = await b.command('sync', operation='session.get', payload={'session_id': cid})
+    assert latest['owner_device'] == recipient and latest['epoch'] == head['epoch'] + 2
+    assert latest['revision'] != head['revision']
+    local = json.loads(next((server_home / 'guardian-sync').glob('*/conversation-*.json')).read_text())['session']
+    assert local['logical_session_id'] == cid
+    assert len(local['resumed_from']) == 2 and local['resumed_from'][0] == 'source-turn'
+    assert not local.get('published_turn')
+    resumed_again = LocalModel.captured_requests[2]['messages']
+    assert sum('Inspect the project, create result.txt' in str(m) for m in resumed_again) == 1
+    assert any(m['role'] == 'tool' and m.get('tool_call_id') == 'on-server' and
+               'UNKNOWN' not in str(m) for m in resumed_again)
+
+
+async def _run_distributed_takeover(tmp_path, guardian_bundle=None, *, canonical_hatch=False, unattended=False):
     LocalModel.captured_requests = []
     LocalModel.response_queue = []
     provider = HTTPServer(("127.0.0.1", 0), LocalModel)
@@ -236,6 +402,8 @@ async def _run_distributed_takeover(tmp_path, guardian_bundle=None, *, canonical
     sample = source_workspace / "sample.txt"
     sample.write_text("synthetic original file\n")
     homes = [tmp_path / "home-a", tmp_path / "home-b"]
+    if unattended:
+        homes.append(tmp_path / "home-c")
     for home in homes:
         home.mkdir(mode=0o700)
         config = {"model": {"default": "synthetic-model", "provider": "custom:synthetic", "context_length": 128000},
@@ -247,7 +415,7 @@ async def _run_distributed_takeover(tmp_path, guardian_bundle=None, *, canonical
         (home / "config.yaml").write_text(yaml.safe_dump(config))
     bundle = guardian_bundle
     device = (bundle.parents[1] / 'MacOS/agrippa-device' if bundle is not None
-              else ROOT / 'target/debug/agrippa-device')
+              else os.environ.get('AGRIPPA_TEST_DEVICE') or ROOT / 'target/debug/agrippa-device')
     if not canonical_hatch:
         launcher = (checkout_launcher(tmp_path / "bundle") if bundle is None
                     else [str(bundle / "agrippa-harness")])
@@ -276,9 +444,13 @@ async def _run_distributed_takeover(tmp_path, guardian_bundle=None, *, canonical
             assert response.status == 200 and 'token' not in json.load(response)
         await a.command("login", server=server, username="synthetic", password=password, device_name="A")
         await b.command("login", server=server, username="synthetic", password=password, device_name="B")
+        if unattended:
+            c = await Helper.start(homes[2], device)
+            helpers.append(c)
+            await c.command("login", server=server, username="synthetic", password=password, device_name="C")
         assert a.credentials and b.credentials and a.credentials["account_id"] == b.credentials["account_id"]
         historical = None
-        if not canonical_hatch:
+        if not canonical_hatch and not unattended:
             historical = _legacy_archive(homes[0], tmp_path / "central.sqlite3",
                                          a.credentials["account_id"], a.credentials["device_id"])
         for home, helper in zip(homes, helpers):
@@ -304,6 +476,9 @@ async def _run_distributed_takeover(tmp_path, guardian_bundle=None, *, canonical
                 await gateway.call("guardian.configure", {"account_id": credentials["account_id"], "device_id": credentials["device_id"]})
             except AssertionError as exc:
                 raise AssertionError(f"{exc}; gateway log={log.read_text(errors='replace')[-8000:]}") from exc
+        if unattended:
+            await _unattended(gateways, helpers, homes, source_workspace, processes[1:])
+            return
         ga, gb = gateways
         await ga.call("guardian.enroll", {"device_id": b.credentials["device_id"]})
         keys = await b.command("sync", operation="key.list", payload={})
@@ -346,6 +521,29 @@ async def _run_distributed_takeover(tmp_path, guardian_bundle=None, *, canonical
                 diagnostic = homes[0] / 'fixture-errors.log'
                 raise AssertionError(f'{exc}; synthetic diagnostics={diagnostic.read_text()[-4000:] if diagnostic.exists() else "none"}') from exc
             assert adopted['logical_session_id'] == logical and adopted['revision']
+        else:
+            await ga.until_event('session.info')
+            requests = {'conversation_id': 'desktop-row', 'cwd': str(source_workspace),
+                        'sync': {'logical_session_id': logical, 'workspace_id': 'synthetic-workspace'}}
+            opened = await ga.call('agrippa.conversation.open', requests)
+            assert opened['session_id'] == created['session_id']
+            LocalModel.response_queue = [
+                _tc_resp('delegate_task', json.dumps({'goal': 'Return a test result'})),
+                _text_resp('Child done'), _text_resp('Parent used the child result'),
+            ]
+            await ga.call('agrippa.conversation.submit', {
+                'conversation_id': 'desktop-row', 'operation_id': 'synced-delegation',
+                'text': 'Ask a worker and report the result.',
+            })
+            done = await ga.until_event('message.complete')
+            assert done['params']['payload']['text'] == 'Parent used the child result'
+            panel = await ga.call('agrippa.workspace.subagents', {'conversation_id': 'desktop-row'})
+            assert len(panel['subagents']) == 1
+            transcript = await ga.call('agrippa.workspace.subagents', {
+                'conversation_id': 'desktop-row', 'subagent_id': panel['subagents'][0]['id'],
+            })
+            assert any(m['role'] == 'assistant' and m['text'] == 'Child done' for m in transcript['messages'])
+            await ga.until_event('session.info')
         baseline = await _revision(a, logical)
         sample.write_text("synthetic changed file\n")
         latest = await _revision(a, logical, baseline["revision"])

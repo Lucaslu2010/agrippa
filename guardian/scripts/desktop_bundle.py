@@ -19,7 +19,8 @@ VERSION = VERSIONS['version']
 CLI_VERSION = VERSIONS['cliVersion']
 TRIPLES = {'windows': 'x86_64-pc-windows-gnu', 'linux': 'x86_64-unknown-linux-musl'}
 HOST = ('main', 'preload', 'window', 'system-clock', 'titles', 'pasted-files', 'desktop', 'dialogs', 'errors', 'network', 'model-sync', 'transport', 'storage',
-        'companion', 'conversations', 'turn-actions', 'workspace', 'terminal', 'browser', 'tasks', 'providers', 'library', 'sync')
+        'companion', 'conversations', 'turn-actions', 'workspace', 'terminal', 'browser', 'tasks', 'providers', 'library',
+        'sync', 'sync-policy', 'handoff', 'heartbeat')
 MARK = ROOT / 'crates/agrippa-central/web/mark.png'
 
 
@@ -45,6 +46,8 @@ def install_ui(folder):
         subprocess.run(['node','--check',source], check=True)
         shutil.copyfile(source, app / 'host' / file)
     shutil.copytree(ws, app / 'node_modules/ws')
+    # Load the staged host so a missing dependency fails packaging, not first launch.
+    subprocess.run(['node', '-e', "require('./host/desktop.cjs')"], cwd=app, check=True)
     subprocess.run([sys.executable, '-I', ROOT / 'scripts/check-ui-resources.py',
                     app, '--source', DESKTOP], check=True)
 

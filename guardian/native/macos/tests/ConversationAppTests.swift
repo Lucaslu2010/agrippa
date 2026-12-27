@@ -67,9 +67,8 @@ import Foundation
 
     static func admissionFailures() throws {
         var violations = [String]()
-        for path in ["side", "legacy", "repair"] {
+        for path in ["side", "repair"] {
             var value = routedStore()
-            if path == "legacy" { value.sessions[0].logicalSessionID = "logical" }
             if path == "repair" { value.sessions[0].repairTicketID = "issue" }
             let original = try encoded(value)
             var fail = true, writes = 0, starts = 0, submits = 0, saved: DesktopStore?
@@ -105,7 +104,6 @@ import Foundation
             let durable = try encoded(saved!), live = try encoded(app.stateForTesting)
             require(durable == live && starts == 1 && writes == 2, "\(path) retry was not durable exactly once")
             let id = path == "side" ? saved!.sideTasks.first!.id : "main"
-            require(path != "legacy" || saved!.sessions[0].title == "fixture", "Legacy admission did not persist the local title")
             require(path != "repair" || saved!.sessions[0].title == "Untitled", "Repair session acquired a prompt title")
             require(saved!.runtimeStatuses[id]?.active == true, "\(path) missing recoverable status")
             require(path == "side" ? saved!.sideTasks.count == 1 : saved!.sessions[0].messages.count == 1, "\(path) duplicated retry")

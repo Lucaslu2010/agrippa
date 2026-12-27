@@ -126,7 +126,7 @@ def test_approval_resets_tally(breaker_session, monkeypatch):
 
     # Guardian approves the next command → tally resets.
     monkeypatch.setattr(approval_smart, "_smart_approve", lambda _c, _d: "approve")
-    ok = _denied_terminal("benign command")
+    ok = _denied_terminal("echo benign")
     assert ok["approved"] is True and ok.get("smart_approved") is True
 
     # Back to denials: the count restarts, so the next deny is #1, not #3.
@@ -136,12 +136,13 @@ def test_approval_resets_tally(breaker_session, monkeypatch):
     assert BREAKER_MARKER not in after["message"]
 
 
-def test_human_approval_resets_tally(breaker_session):
+def test_human_approval_resets_tally(breaker_session, monkeypatch):
     _register_resolver(breaker_session, "deny")
     _denied_terminal("dangerous one")
     _denied_terminal("dangerous two")
 
-    # User overrides the smart DENY (one-operation approval) → tally resets.
+    # A new Manual operation can reset the tally. Existing refusals stay final.
+    monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "manual")
     _register_resolver(breaker_session, "once")
     ok = _denied_terminal("dangerous but user says yes")
     assert ok["approved"] is True and ok.get("user_approved") is True

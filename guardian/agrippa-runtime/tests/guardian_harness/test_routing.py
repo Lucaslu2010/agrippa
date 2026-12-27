@@ -43,3 +43,10 @@ def test_smart_approval_rejects_incomplete_reviewer_fallback():
 
     with pytest.raises(GuardianRoutingError, match=r"fallback_chain\[0\]\.model"):
         validate_loaded_config(config)
+
+
+def test_smart_approval_accepts_empty_desktop_route_without_enabling_manual():
+    config = _smart_config()
+    config['auxiliary']['approval'] = {'provider': 'auto', 'model': '', 'fallback_chain': []}
+    validate_loaded_config(config)
+    assert config['approvals']['mode'] == 'smart'

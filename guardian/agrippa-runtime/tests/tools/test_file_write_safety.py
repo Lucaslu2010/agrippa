@@ -396,6 +396,7 @@ class TestProtectedInstructionFiles:
     @pytest.fixture(autouse=True)
     def _gate_on(self, monkeypatch):
         import tools.file_tools_write_guards as ft
+        monkeypatch.setattr("tools.approval_context._get_approval_mode", lambda: "manual")
         monkeypatch.setattr(
             ft, "_protected_instruction_config", lambda: (True, [])
         )
@@ -702,6 +703,7 @@ class TestProfileHomeExemptsAgrippaRoot:
     @pytest.fixture(autouse=True)
     def _gate_on(self, monkeypatch):
         import tools.file_tools_write_guards as ft
+        monkeypatch.setattr("tools.approval_context._get_approval_mode", lambda: "manual")
         monkeypatch.setattr(
             ft, "_protected_instruction_config", lambda: (True, [])
         )

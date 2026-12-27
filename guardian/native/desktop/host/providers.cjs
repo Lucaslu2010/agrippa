@@ -93,11 +93,11 @@ function launchConfig(data, vault) {
   if (effort !== undefined) primary.agrippa_reasoning_effort = effort;
   const proposal = {
     toolsets:['agrippa-cli'],agrippa_capabilities:data.capabilities,
-    approvals:{mode:data.preferences.autoMode && approval.length ? 'smart':'manual'},
+    approvals:{mode:data.preferences.autoMode ? 'smart':'manual'},
     model:primary,
     fallback_providers:execution.slice(1).map(item => route(item)),
     auxiliary:{title_generation:{enabled:false},approval:{...(approval.length ? route(approval[0]) : {model:'',provider:'auto'}),
-      timeout:30, fallback_chain:approval.slice(1).map(item => route(item))}},
+      timeout:15, fallback_chain:approval.slice(1).map(item => route(item))}},
   };
   return {proposal,secrets};
 }

@@ -74,7 +74,7 @@ def main():
             raise ValueError('Installer changed: ' + name)
     for item in json.loads((directory / 'releases.json').read_text())['packages']:
         name = item['file']
-        if not re.fullmatch(r'Agrippa-[a-zA-Z0-9._-]+\.(zip|tar\.gz)', name):
+        if not re.fullmatch(r'Agrippa-[a-zA-Z0-9._-]+(?:\.(?:zip|tar\.gz)|-setup\.(?:exe|sh))', name):
             raise ValueError('Invalid filename')
         if read('/downloads/' + name + '.sha256') != (directory / (name + '.sha256')).read_bytes():
             raise ValueError('Checksum document changed')

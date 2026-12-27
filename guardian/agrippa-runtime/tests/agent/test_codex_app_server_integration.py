@@ -450,7 +450,7 @@ class TestRunConversationCodexPath:
         this fix is a no-op for users who haven't opted out."""
         captured = self._capture_routing_agent(monkeypatch)
         with patch(
-            "agrippa_cli.config.load_config",
+            "agrippa_cli.config.load_config_readonly",
             return_value={"approvals": {"mode": "manual"}},
         ):
             agent = _make_codex_agent()
@@ -474,7 +474,7 @@ class TestRunConversationCodexPath:
         captured = self._capture_routing_agent(monkeypatch)
         monkeypatch.setattr(_approval, "_YOLO_MODE_FROZEN", True)
         with patch(
-            "agrippa_cli.config.load_config",
+            "agrippa_cli.config.load_config_readonly",
             return_value={"approvals": {"mode": "manual"}},
         ):
             agent = _make_codex_agent()
@@ -493,7 +493,7 @@ class TestRunConversationCodexPath:
         time, independent of the startup-time approvals config."""
         captured = self._capture_routing_agent(monkeypatch)
         with patch(
-            "agrippa_cli.config.load_config",
+            "agrippa_cli.config.load_config_readonly",
             return_value={"approvals": {"mode": "manual"}},
         ):
             agent = _make_codex_agent()

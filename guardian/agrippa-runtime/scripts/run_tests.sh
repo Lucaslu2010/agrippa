@@ -142,7 +142,7 @@ done
 # Keep this an explicit allowlist (no AGRIPPA_TEST_* glob) so the "no
 # credential can leak" property stays auditable at a glance.
 TEST_ENV=()
-for _test_var in AGRIPPA_TEST_IMAGE AGRIPPA_TEST_WORKERS AGRIPPA_TEST_PATHS \
+for _test_var in AGRIPPA_TEST_IMAGE AGRIPPA_TEST_WORKERS AGRIPPA_TEST_PATHS AGRIPPA_TEST_CENTRAL AGRIPPA_TEST_DEVICE \
   AGRIPPA_TEST_FILE_TIMEOUT AGRIPPA_TEST_FILE_RETRIES AGRIPPA_TEST_SLICE AGRIPPA_TEST_WORKSPACE_BENCHMARK; do
   if [ -n "${!_test_var:-}" ]; then
     TEST_ENV+=("$_test_var=${!_test_var}")

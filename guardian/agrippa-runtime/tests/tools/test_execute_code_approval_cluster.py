@@ -129,6 +129,7 @@ def gw_session(monkeypatch):
     session_key = "cluster-test-session"
     token = approval_context.set_current_session_key(session_key)
     with A._lock:
+        A._pending.pop(session_key, None)
         A._gateway_queues.pop(session_key, None)
         A._gateway_notify_cbs.pop(session_key, None)
         A._permanent_approved.discard("execute_code")
@@ -138,6 +139,7 @@ def gw_session(monkeypatch):
     finally:
         approval_context.reset_current_session_key(token)
         with A._lock:
+            A._pending.pop(session_key, None)
             A._gateway_queues.pop(session_key, None)
             A._gateway_notify_cbs.pop(session_key, None)
 
@@ -270,155 +272,31 @@ def test_guard_smart_mode(gw_session, monkeypatch):
     res = A.check_execute_code_guard("'inert literal'", "local")
     assert res["approved"] is True and res.get("smart_approved") is True
 
-    # Arbitrary code still needs the human even when the reviewer says APPROVE.
+    # A reviewer may not approve arbitrary code outside the deterministic scope.
     res = A.check_execute_code_guard("import os", "local")
-    assert res["approved"] is False and res["status"] == "pending_approval"
-
-    # Smart DENY on an interactive surface now asks the owner. With no bound
-    # notifier it remains pending rather than being hard-denied.
-    monkeypatch.setattr(approval_smart, "_smart_approve", lambda c, d: "deny")
-    res = A.check_execute_code_guard("import os", "local")
-    assert res["approved"] is False and res["status"] == "pending_approval"
-
-    # escalate → falls through to manual gateway approval
-    monkeypatch.setattr(approval_smart, "_smart_approve", lambda c, d: "escalate")
-    _register_resolver(gw_session, "once")
-    res = A.check_execute_code_guard("import os", "local")
-    assert res["approved"] is True
+    assert not res["approved"] and res["reason_code"] == "outside_auto_scope"
 
 
-def test_terminal_smart_deny_owner_override_is_one_operation(gw_session, monkeypatch):
-    """A human may override DENY, but a broad UI choice must not be persisted."""
-    with A._lock:
-        A._permanent_approved.discard("owner-override-test-danger")
-        A._session_approved.get(gw_session, set()).discard("owner-override-test-danger")
+@pytest.mark.parametrize("answer", ["deny", "escalate", "malformed"])
+@pytest.mark.parametrize("manual_choice", ["always", "once", "session", None])
+@pytest.mark.parametrize("guard,target", [
+    (A.check_execute_code_guard, "'literal'"),
+    (A.check_all_command_guards, "python -I -S -c 'print(3)'"),
+])
+def test_no_interactive_override_or_pending_result(gw_session, monkeypatch, answer,
+                                                   manual_choice, guard, target):
     monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "smart")
-    monkeypatch.setattr(approval_smart, "_smart_approve", lambda _command, _description: "deny")
-    monkeypatch.setattr(
-        A,
-        "detect_dangerous_command",
-        lambda command: (True, "owner-override-test-danger", f"risk:{command}"),
-    )
-    monkeypatch.setattr(
-        approval_detection,
-        "detect_dangerous_command",
-        lambda command: (True, "owner-override-test-danger", f"risk:{command}"),
-    )
-    monkeypatch.setattr(
-        "tools.tirith_security.check_command_security",
-        lambda _command: {"action": "allow", "findings": [], "summary": ""},
-        raising=False,
-    )
-
-    shown = _register_capturing_resolver(gw_session, "always")
-    result = A.check_all_command_guards("dangerous /tmp/first", "local")
-
-    assert result["approved"] is True
-    assert result["user_approved"] is True
-    assert shown["approval_data"]["smart_denied"] is True
-    assert shown["approval_data"]["allow_permanent"] is False
-    assert A.is_approved(gw_session, "owner-override-test-danger") is False
-
-    _register_resolver(gw_session, "deny")
-    changed = A.check_all_command_guards("dangerous /tmp/second", "local")
-    assert changed["approved"] is False
-    assert changed["outcome"] == "denied"
-
-
-def test_execute_code_smart_deny_owner_override_is_one_operation(gw_session, monkeypatch):
-    """Never persist the coarse execute_code key after overriding smart DENY."""
+    monkeypatch.setattr(approval_smart, "_smart_approve", lambda *_: answer)
+    monkeypatch.setattr(A, "_tirith_scan", lambda _: {"action": "allow"})
+    shown = _register_capturing_resolver(gw_session, manual_choice) if manual_choice else {}
+    result = guard(target, "local")
+    assert not result["approved"]
+    assert result["decision"] == "deny" and result["smart_denied"]
+    assert not result.get("approval_pending") and not shown
+    assert not A.is_approved(gw_session, result["pattern_key"])
+    assert not A.has_blocking_approval(gw_session)
     with A._lock:
-        A._permanent_approved.discard("execute_code")
-        A._session_approved.get(gw_session, set()).discard("execute_code")
-    monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "smart")
-    monkeypatch.setattr(approval_smart, "_smart_approve", lambda _command, _description: "deny")
-
-    shown = _register_capturing_resolver(gw_session, "session")
-    result = A.check_execute_code_guard("print('first')", "local")
-
-    assert result["approved"] is True
-    assert result["user_approved"] is True
-    assert shown["approval_data"]["smart_denied"] is True
-    assert shown["approval_data"]["allow_permanent"] is False
-    assert A.is_approved(gw_session, "execute_code") is False
-
-    _register_resolver(gw_session, "deny")
-    changed = A.check_execute_code_guard("print('second')", "local")
-    assert changed["approved"] is False
-    assert changed["outcome"] == "denied"
-
-
-def test_smart_escalate_still_persists_session_choice(gw_session, monkeypatch):
-    """The DENY restriction must not alter Smart ESCALATE's manual choices."""
-    key = "smart-escalate-persistence"
-    with A._lock:
-        A._session_approved.get(gw_session, set()).discard(key)
-    monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "smart")
-    monkeypatch.setattr(approval_smart, "_smart_approve", lambda _command, _description: "escalate")
-    monkeypatch.setattr(
-        A, "detect_dangerous_command",
-        lambda command: (True, key, f"risk:{command}"),
-    )
-    monkeypatch.setattr(
-        approval_detection, "detect_dangerous_command",
-        lambda command: (True, key, f"risk:{command}"),
-    )
-    monkeypatch.setattr(
-        "tools.tirith_security.check_command_security",
-        lambda _command: {"action": "allow", "findings": [], "summary": ""},
-        raising=False,
-    )
-
-    shown = _register_capturing_resolver(gw_session, "session")
-    result = A.check_all_command_guards("dangerous escalate", "local")
-
-    assert result["approved"] is True
-    assert shown["approval_data"]["allow_permanent"] is True
-    assert "smart_denied" not in shown["approval_data"]
-    assert A.is_approved(gw_session, key) is True
-
-
-def test_terminal_smart_deny_pending_payload_is_one_operation(gw_session, monkeypatch):
-    monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "smart")
-    monkeypatch.setattr(approval_smart, "_smart_approve", lambda _command, _description: "deny")
-    monkeypatch.setattr(
-        A, "detect_dangerous_command",
-        lambda command: (True, "pending-smart-deny", f"risk:{command}"),
-    )
-    monkeypatch.setattr(
-        approval_detection, "detect_dangerous_command",
-        lambda command: (True, "pending-smart-deny", f"risk:{command}"),
-    )
-    monkeypatch.setattr(
-        "tools.tirith_security.check_command_security",
-        lambda _command: {"action": "allow", "findings": [], "summary": ""},
-        raising=False,
-    )
-
-    result = A.check_all_command_guards("dangerous pending", "local")
-
-    assert result["status"] == "pending_approval"
-    assert result["smart_denied"] is True
-    assert result["allow_permanent"] is False
-    with A._lock:
-        pending = dict(A._pending[gw_session])
-    assert pending["smart_denied"] is True
-    assert pending["allow_permanent"] is False
-
-
-def test_execute_code_smart_deny_pending_payload_is_one_operation(gw_session, monkeypatch):
-    monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "smart")
-    monkeypatch.setattr(approval_smart, "_smart_approve", lambda _command, _description: "deny")
-
-    result = A.check_execute_code_guard("print('pending')", "local")
-
-    assert result["status"] == "pending_approval"
-    assert result["smart_denied"] is True
-    assert result["allow_permanent"] is False
-    with A._lock:
-        pending = dict(A._pending[gw_session])
-    assert pending["smart_denied"] is True
-    assert pending["allow_permanent"] is False
+        assert gw_session not in A._pending
 
 
 def test_terminal_serializes_smart_deny_pending_capabilities(monkeypatch):

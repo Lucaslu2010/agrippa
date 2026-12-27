@@ -144,6 +144,7 @@ class _ServerRequestRouting:
 
     auto_approve_exec: bool = False
     auto_approve_apply_patch: bool = False
+    bypass_still_active: Optional[Callable[[], bool]] = None
 
 
 class CodexAppServerSession:
@@ -587,7 +588,11 @@ class CodexAppServerSession:
         auto flags; the callback runs the shared gate). Do not re-read config here.
         """
         if auto_approve:
-            return "accept"
+            check = self._routing.bypass_still_active
+            try:
+                return "accept" if check is None or check() else "decline"
+            except Exception:
+                return "decline"
         if self._approval_callback is None:
             return "decline"
         command, description = prompt()

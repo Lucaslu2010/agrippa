@@ -62,6 +62,9 @@ async function sessionAction(app,action,p) {
     case 'session.delete': {
       demand(!app.turns.busy(item.id),'busy');
       demand(!h.sessions.some(row=>row.fork?.parentSessionID === item.id || row.canonicalParentID === item.id),'children');
+      await app.network.workspaces.beforeDelete(item);
+      demand(h === app.history && h.sessions.includes(item) && !app.turns.busy(item.id),'changed');
+      demand(!h.sessions.some(row=>row.fork?.parentSessionID === item.id || row.canonicalParentID === item.id),'children');
       const ids = new Set([item.id,...h.sideTasks.filter(s => s.sessionID === item.id).map(s=>s.id)]);
       closeTab(h,item.id);
       h.sideTasks = h.sideTasks.filter(t => !ids.has(t.id));

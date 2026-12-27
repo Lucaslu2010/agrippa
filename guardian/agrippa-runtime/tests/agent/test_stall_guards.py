@@ -328,6 +328,25 @@ def test_multimodal_content_never_stubbed_and_breaks_streak():
     assert c.observe_call("vision", args, _BIG, tool_call_id="c3").stub is None
 
 
+def test_repeating_vision_cycle_halts_without_discarding_images():
+    from agent.tool_guardrails import ToolCallGuardrailConfig
+
+    agent = _fake_agent()
+    config = ToolCallGuardrailConfig.from_mapping({}, platform="subagent")
+    agent._tool_guardrails = ToolCallGuardrailController(config)
+    pages = [
+        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,page{i}"}}
+        for i in range(6)
+    ]
+    for i in range(5 * len(pages)):
+        page = pages[i % len(pages)]
+        result = agent._append("vision_analyze", {"image_url": f"page{i % len(pages)}.png"},
+                               {"_multimodal": True, "content": [page]})
+        assert result["content"][0] == page
+    assert agent._tool_guardrail_halt_decision.code == "identical_cycle_halt"
+    assert "cycle" in result["content"][-1]["text"]
+
+
 def test_extract_persisted_path_round_trip():
     # The stub's spillover reference is parsed from the <persisted-output>
     # block that maybe_persist_tool_result builds — assert the round trip.

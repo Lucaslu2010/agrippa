@@ -30,6 +30,7 @@ type Config struct {
 	STUNURLs                     []string
 	SessionTTL                   time.Duration
 	TrustLoopbackProxy           bool
+	push                         *pushProvider
 }
 
 func ReadConfig() (Config, error) {
@@ -60,7 +61,8 @@ func ReadConfig() (Config, error) {
 	default:
 		return config, errors.New("AGRIPPA_TRUST_LOOPBACK_PROXY must be true or false")
 	}
-	return config, nil
+	config.push, err = configurePush()
+	return config, err
 }
 
 func env(key, fallback string) string {
@@ -105,6 +107,9 @@ type Server struct {
 	passwords sync.Mutex
 	active    map[netip.Addr]struct{}
 	rates     map[netip.Addr]rateEntry
+	stopPush  context.CancelFunc
+	pushDone  chan struct{}
+	pushWake  chan struct{}
 }
 
 func New(config Config) (*Server, error) {
@@ -115,14 +120,26 @@ func New(config Config) (*Server, error) {
 	if config.STUNURLs == nil {
 		config.STUNURLs = []string{}
 	}
-	return &Server{
+	s := &Server{
 		config: config, db: db, online: make(map[string]*connection),
 		sockets: make(chan struct{}, 1024), active: make(map[netip.Addr]struct{}),
 		rates: make(map[netip.Addr]rateEntry),
-	}, nil
+	}
+	if config.push != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		s.stopPush = cancel
+		s.pushDone = make(chan struct{})
+		s.pushWake = make(chan struct{}, 1)
+		go s.processPushes(ctx)
+	}
+	return s, nil
 }
 
 func (s *Server) Close() error {
+	if s.stopPush != nil {
+		s.stopPush()
+		<-s.pushDone
+	}
 	s.gate.Lock()
 	defer s.gate.Unlock()
 	for id, c := range s.online {
@@ -176,6 +193,10 @@ func (s *Server) Handler(assets fs.FS) http.Handler {
 	single("/v1/companion", "POST", s.companion)
 	single("/v1/ws", "GET", s.upgrade)
 	single("/v1/sync", "POST", s.syncRequest)
+	single("/v1/notices", "GET", s.notices)
+	single("/v1/notices/{id}", "GET", s.notices)
+	single("/v1/notices/{id}/read", "POST", s.markNoticeRead)
+	add("/v1/push/installations/{id}", map[string]endpoint{"PUT": s.installPush, "DELETE": s.uninstallPush})
 	for _, asset := range siteAssets {
 		single(asset.path, "GET", func(w http.ResponseWriter, _ *http.Request) (any, error) {
 			content, err := fs.ReadFile(assets, asset.name)

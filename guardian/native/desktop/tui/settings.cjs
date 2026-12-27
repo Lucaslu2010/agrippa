@@ -2,6 +2,7 @@
 const {randomUUID}=require('node:crypto');
 const {effortLevels}=require('../GuardianUI/effort.js');
 const {routes}=require('../host/providers.cjs');
+const {heartbeat}=require('./heartbeat.cjs');
 
 function settings(ctx) {
   const {act,ui,pick,menu,storage,app}=ctx;
@@ -121,9 +122,7 @@ function settings(ctx) {
     const peer=await pick('Devices',account.devices.filter(d=>d.id!==account.device_id),d=>({label:d.name,detail:d.online?'online':'offline'}));
     const device_id=peer.id;
     const actions=[
-      ['Select',()=>act('agrippa.select',{device_id})],
       ['Ping',async()=>{await act('agrippa.ping',{device_id});await ui.view('Device',account.last_result);}],
-      ['Enroll for recovery',()=>act('guardian.enroll',{device_id})],
       ['Sync models',async()=>{
         const provider_ids=await multi('Choose providers',ctx.s.providers);
         if(!provider_ids.length)return;
@@ -136,21 +135,44 @@ function settings(ctx) {
   }
   async function sync(kind){
     await act('guardian.refresh');
-    const g=ctx.connection.guardian;
+    const {guardian:g,agrippa:account}=ctx.connection;
+    const available=(g.sessions||[]).filter(s=>!s.automatic ||
+      (s.lease_active===false&&s.active_turn===false&&s.status==='standby'));
+    const name=s=>(s.automatic?'Continue here · ':'Restore snapshot · ')+s.title;
+    const open=s=>act('guardian.takeover',{logical_session_id:s.logical_session_id});
     if(kind==='takeover'){
-      const item=await pick('Take over',g.sessions,s=>s.title);
-      return act('guardian.takeover',{logical_session_id:item.logical_session_id});
+      return open(await pick('Open a conversation',available,name));
     }
     if(kind==='repair'){
       const item=await pick('Repair',g.issues,i=>i.title);
       return act('guardian.repair',{ticket_id:item.ticket_id});
     }
-    return menu('Sync · '+g.status,[
-      ['Enable sync for project',()=>act('guardian.enableSync')],
+    const policy=g.policy||{mode:'off',devices:[]};
+    const peers=(account.devices||[]).filter(d=>d.id!==account.device_id &&
+      (!Array.isArray(g.eligible_devices)||g.eligible_devices.includes(d.id)))
+      .map(d=>({id:d.id,title:(d.name||d.id)+' · '+(d.online?'online':'offline')}));
+    const choose=ids=>multi('Sync devices',peers,new Set(ids.filter(id=>peers.some(peer=>peer.id===id))));
+    const row=ctx.row;
+    const remote=row?.logicalSessionID&&(g.sessions||[]).find(s=>s.logical_session_id===row.logicalSessionID&&s.automatic);
+    const selective=policy.mode==='selective'&&row&&!row.textOnly&&!row.repairTicketID&&(!row.fork||row.canonicalBinding)&&
+      (!remote||remote.owner_device===account.device_id);
+    const devices=row?.syncDevices||[];
+    const targets=(scope,ids)=>act('guardian.targets',{sessionID:row.id,devices:ids,scope});
+    const timing=row?.syncPending?' · Sync pending':'';
+    return menu('Sync · '+({off:'Off',all:'Full sync',selective:'Selective sync'}[policy.mode]||'Off')+timing,[
+      ['Off',()=>act('guardian.policy',{mode:'off',devices:[]}),'Still receive shared chats'],
+      ['Full sync',async()=>act('guardian.policy',{mode:'all',devices:await choose(policy.devices)}),'Select devices for every work chat'],
+      ['Selective sync',()=>act('guardian.policy',{mode:'selective',devices:[]}),'Choose devices per chat or folder'],
+      selective&&['Devices for this chat',async()=>{
+        const ids=await choose(devices);
+        if(ids.length!==devices.length||ids.some(id=>!devices.includes(id)))return targets('conversation',ids);
+      },row.syncFolder&&!row.syncOverride?'Using folder default':'This chat only'],
+      selective&&row.workspacePath&&row.syncOverride&&['Save for this folder',()=>targets('folder',devices),row.workspacePath],
+      selective&&row.syncOverride&&[row.syncFolder?'Use folder default':'Reset selection',()=>targets('inherit',[])],
+      ...available.map(s=>[name(s),()=>open(s)]),
       ['Snapshot and extension status',()=>ui.view('Sync',g)],
       ['Rescan extensions',()=>act('guardian.extensions.rescan')],
-      ...g.sessions.map(s=>['Take over · '+s.title,()=>act('guardian.takeover',{logical_session_id:s.logical_session_id})]),
-      ...g.issues.map(i=>['Repair · '+i.title,()=>act('guardian.repair',{ticket_id:i.ticket_id})]),
+      ...(g.issues||[]).map(i=>['Repair · '+i.title,()=>act('guardian.repair',{ticket_id:i.ticket_id})]),
     ]);
   }
   function connection(){
@@ -166,6 +188,7 @@ function settings(ctx) {
       !local&&['Devices',devices],
       !local&&['Sync and recovery',()=>sync()],
       !local&&[c.companionEnabled?'Disable companion access':'Enable companion access',commands.companion[1]],
+      !local&&c.companionEnabled&&['Remote settings and notices',()=>heartbeat(ctx).access()],
       !local&&c.companionEnabled&&[c.agentSharing?'Disable shared agent':'Enable shared agent',commands.share[1]],
     ]);
   }
@@ -208,6 +231,11 @@ function settings(ctx) {
   }
   const commands={
     ...Object.fromEntries(Object.entries(options).map(([name,[label]])=>[name,[label,arg=>preference(name,arg)]])),
+    heartbeat:['Scheduled checks and issues · /heartbeat watch',arg=>{
+      const input=(arg||'').trim();
+      if(input&&!/^watch(?:\s|$)/.test(input))throw Error('For desktop checks use /heartbeat watch · session heartbeat stays in the agent CLI.');
+      return heartbeat(ctx).run(input.slice(5));
+    }],
     preferences:['Theme, language and behavior',preferences],
     login:['Sign in to Agrippa',login],
     logout:['Sign out and remove saved session',logout],
@@ -234,16 +262,16 @@ function settings(ctx) {
       return act('companion.setAgent',{enabled});
     }],
     'sync-models':['Transfer model access to a device',()=>devices('Sync models')],
-    enroll:['Enroll a device for recovery',()=>devices('Enroll for recovery')],
     ping:['Check a device',()=>devices('Ping')],
-    'enable-sync':['Enable project sync',()=>act('guardian.enableSync')],
-    takeover:['Recover a synced conversation',()=>sync('takeover')],
+    'enable-sync':['Choose how to sync conversations',()=>sync()],
+    takeover:['Continue an idle chat or recover a legacy snapshot',()=>sync('takeover')],
     repair:['Open a sync repair ticket',()=>sync('repair')],
     rescan:['Rescan extensions',()=>act('guardian.extensions.rescan')],
     settings:['Models, permissions and preferences',()=>menu('Settings',[
       ['Model',()=>selectModel(),'/model'],['Providers',providers,'/providers'],['Reasoning effort',commands.effort[1],'/effort'],
       ['Execution order',commands.routing[1],'/routing'],['Approval reviewers',commands.reviewers[1],'/reviewers'],
       ['Tools',commands.tools[1],'/tools'],['Preferences',preferences,'/preferences'],['Connection',connection,'/connection'],
+      ['Heartbeat',commands.heartbeat[1],'/heartbeat watch'],
       ['Credential vault',vault,'/vault'],['Memory',()=>library(false),'/memory'],['Skills',()=>library(true),'/skills'],
     ])],
     model:['Select the default model',()=>selectModel()],
@@ -259,7 +287,7 @@ function settings(ctx) {
     }],
     providers:['Configure model access',providers],
     connection:['Local or connected profile',connection],
-    sync:['Sync, takeover and recovery',()=>sync()],
+    sync:['Sync mode, devices and recovery',()=>sync()],
     devices:['Manage devices and share models',()=>devices()],
     tools:['Toggle a capability · /tools files',name=>{
       if(name){

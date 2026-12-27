@@ -27,6 +27,8 @@ CLI_NAMES = {'macos': f'Agrippa-{CLI_VERSION}-macos-arm64-cli.zip',
 NAMES = {'macos': f'Agrippa-{VERSION}-macos-arm64.zip',
          'windows': f'Agrippa-{VERSION}-windows-x64.zip',
          'linux': f'Agrippa-{VERSION}-linux-x64.tar.gz'}
+INSTALLERS = {'windows': f'Agrippa-{VERSION}-windows-x64-setup.exe',
+              'linux': f'Agrippa-{VERSION}-linux-x64-setup.sh'}
 
 
 def digest(file):
@@ -300,8 +302,21 @@ def assemble(args):
                     check_desktop(path, platform)
                 else:
                     check_archive(path, platform, kind)
+                installer = kind == 'desktop' and args.installers and platform in INSTALLERS
+                if installer:
+                    name = INSTALLERS[platform]
+                    source = args.installers / name
+                    with source.open('rb') as stream:
+                        magic = b'MZ' if platform == 'windows' else b'#!/bin/sh\n'
+                        if stream.read(len(magic)) != magic:
+                            raise ValueError('Invalid desktop installer: ' + name)
+                    path.unlink()
+                    path = target / name
+                    shutil.copyfile(source, path)
                 sha = digest(path)
-                packages.append(dict(platform=platform,kind=kind,version=CLI_VERSION if kind == "cli" else VERSION,file=name,sha256=sha,bytes=path.stat().st_size))
+                packages.append(dict(platform=platform,kind=kind,version=CLI_VERSION if kind == "cli" else VERSION,
+                                     format='installer' if installer else 'archive',
+                                     file=name,sha256=sha,bytes=path.stat().st_size))
                 (target / (name + '.sha256')).write_text(f'{sha}  {name}\n',encoding='ascii',newline='\n')
                 print(platform,kind,name,path.stat().st_size,sha,flush=True)
         if not args.platform and not args.kind:
@@ -309,7 +324,7 @@ def assemble(args):
             (target / 'releases.json').write_text(json.dumps(document,indent=2)+'\n',newline='\n')
             (target / 'SHA256SUMS').write_text(''.join(f"{p['sha256']}  {p['file']}\n" for p in packages),newline='\n')
             for installer in ('install.sh', 'install.ps1'):
-                shutil.copyfile(ROOT / 'deploy/agrippa' / installer, target / installer)
+                shutil.copyfile(ROOT / 'scripts/installer-templates' / installer, target / installer)
         if out.exists():
             out.rmdir()
         target.rename(out)
@@ -320,6 +335,7 @@ if __name__ == '__main__':
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--mac', type=Path, help='Verified Agrippa.app ZIP')
     parser.add_argument('--archives', type=Path, help='Assemble already-built CI archives')
+    parser.add_argument('--installers', type=Path, help='Replace Linux and Windows desktop downloads with built installers')
     parser.add_argument('--bundles', type=Path, help='Use staged platform/Agrippa trees')
     parser.add_argument('--platform', choices=list(NAMES), help='Package a single platform')
     parser.add_argument('--kind', choices=['desktop','cli'], help='Build only this client type')

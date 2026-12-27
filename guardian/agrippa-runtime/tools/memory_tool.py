@@ -144,6 +144,9 @@ def _background_delete_gate(action, operations, target="memory", content=None, o
         isinstance(op, dict) and op.get("action") in _BG_DELETE_ACTIONS for op in (operations or []))
     if not hit:
         return None
+    from tools.approval_context import _get_approval_mode
+    if _get_approval_mode() == "smart":
+        return tool_error("Auto denied unattended memory removal. Nothing was saved or queued.", success=False)
     payload = ({"action": "batch", "target": target, "operations": operations}
                if operations is not None else
                {"action": action, "target": target, "content": content, "old_text": old_text})

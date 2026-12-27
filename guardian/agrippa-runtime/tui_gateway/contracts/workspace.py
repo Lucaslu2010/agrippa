@@ -239,3 +239,30 @@ method('agrippa.workspace.home.stage', params=WorkspaceStageParams, result=Works
 
 method('agrippa.workspace.artifact.read', params=WorkspaceReadParams, result=WorkspaceReadResult)
 method('agrippa.workspace.artifact.stage', params=WorkspaceStageParams, result=WorkspaceStaged)
+
+
+class ExperienceParams(ConversationParams):
+    action: Literal['list', 'edit', 'disable', 'delete']
+    session_id: str | None = Field(default=None, max_length=256)
+    version: int | None = Field(default=None, ge=1)
+    text: str | None = Field(default=None, max_length=1600)
+
+
+class ExperienceItem(Result):
+    session_id: str
+    title: str
+    version: int
+    enabled: bool
+    verified: bool
+    text: str
+    verified_at_ms: int
+    operation_id: str
+    tool_call_id: str
+
+
+class ExperienceResult(WorkspaceResult):
+    items: list[ExperienceItem]
+    proposal: dict[str, str] | None = None
+
+
+method('agrippa.workspace.experience', params=ExperienceParams, result=ExperienceResult)

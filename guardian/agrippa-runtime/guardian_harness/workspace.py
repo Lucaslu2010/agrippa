@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass
+from typing import Callable
 import os
 from pathlib import Path, PurePosixPath
 import shutil
@@ -156,19 +158,48 @@ class Workspace:
             entries.append(f'{mode} {blob}\t{name}'.encode() + b'\0')
         return self._tree(entries, missing_blobs=True)
 
+    def _pointer_tree(self, files):
+        # Send only generated paths to Git. Hash all encrypted references in one
+        # process so a first checkpoint on a large project fits the lease.
+        items = sorted(files.items())
+        with tempfile.TemporaryDirectory(dir=self.git_dir) as scratch:
+            paths = []
+            for i, (_, item) in enumerate(items):
+                path = Path(scratch) / str(i)
+                path.write_bytes(canonical({'version': 2, 'chunks': item['chunks']}))
+                paths.append(path.relative_to(self.git_dir).as_posix() + '\n')
+            blobs = self._git('hash-object', '-w', '--stdin-paths', '--no-filters',
+                              data=''.join(paths).encode()).decode().splitlines()
+        entries = []
+        for (name, item), blob in zip(items, blobs, strict=True):
+            mode = '100755' if item['mode'] == 0o755 else '100644'
+            entries.append(f'{mode} {blob}\t{self.blocks.git_path(name)}'.encode() + b'\0')
+        return self._tree(entries)
+
+    @classmethod
+    def mirror(cls, descriptor, git_dir, blocks):
+        """Keep a verified private Git tree without checking out executable files."""
+        cls.validate_manifest(descriptor)
+        mirror = cls(private_dir(git_dir.parent), git_dir, blocks)
+        tree = mirror._pointer_tree(descriptor['files'])
+        if descriptor['version'] != 2 or tree != descriptor['tree']:
+            raise ValueError('standby Git tree does not match snapshot')
+        ref = 'refs/guardian/standby'
+        previous = mirror._git('for-each-ref', '--format=%(objectname) %(tree)', ref).decode().split()
+        if previous and previous[-1] == tree:
+            return
+        parents = ['-p', previous[0]] if len(previous) == 2 else []
+        commit = mirror._git('commit-tree', tree, *parents, data=b'Agrippa private checkpoint\n').strip().decode()
+        mirror._git('update-ref', ref, commit)
+
     def capture(self, previous: dict | None = None) -> dict:
         with self._lock:
             files, directories, omitted = self.inventory()
-            rows, entries, ids = {}, [], set()
+            rows, ids = {}, set()
             for name, item in sorted(files.items()):
                 chunks = self.blocks.pack(item['data'], MAX_BYTES)
                 ids.update(chunks)
-                pointer = canonical({'version': 2, 'chunks': chunks})
-                blob = self._git('hash-object', '-w', '--stdin', data=pointer).strip().decode()
-                mode = '100755' if item['mode'] == 0o755 else '100644'
-                entries.append(f'{mode} {blob}\t{self.blocks.git_path(name)}'.encode() + b'\0')
                 rows[name] = {k: v for k, v in item.items() if k != 'data'} | {'chunks': chunks}
-            tree = self._tree(entries)
             # Cross-file capture races require another complete inventory; no false clean revisions.
             expected = hashlib.sha256(canonical({'files': {p: {k: v for k, v in row.items() if k != 'data'}
                                                                          for p, row in files.items()},
@@ -176,9 +207,10 @@ class Workspace:
             if self.fingerprint() != expected:
                 raise ValueError('workspace changed across checkpoint barrier')
             previous_v2 = previous and previous.get('version') == 2
-            if previous_v2 and (previous.get('tree'), previous.get('files'), previous.get('directories'),
-                                previous.get('excluded')) == (tree, rows, directories, omitted):
+            if previous_v2 and (previous.get('files'), previous.get('directories'),
+                                previous.get('excluded')) == (rows, directories, omitted):
                 return previous
+            tree = self._pointer_tree(rows)
             parents = []
             if previous_v2 and previous.get('commit'):
                 exists = subprocess.run(['git', '--git-dir=' + str(self.git_dir), 'cat-file', '-e',
@@ -256,14 +288,30 @@ class Workspace:
                 shutil.rmtree(staging)
 
 
+@dataclass
+class _Subscription:
+    changed: Callable[[], None]
+    failed: Callable[[str], None]
+    acknowledged: str | None = None
+
+
 class WorkspaceWatcher:
     """Native events where available; reconciliation also catches overflow and missed writes."""
-    def __init__(self, workspace: Workspace, changed, failed, interval: float = 0.25):
+    def __init__(self, workspace: Workspace, changed, failed, interval: float = 0.25, *, subscriber=None):
         self.workspace, self.changed, self.failed = workspace, changed, failed
+        self._subscriptions = {subscriber: _Subscription(changed, failed)}
         self.interval = interval
         self.stop_event, self.wake = threading.Event(), threading.Event()
         self.thread = None
         self.observer = None
+
+    def subscribe(self, logical, changed, failed):
+        self._subscriptions[logical] = _Subscription(changed, failed)
+        self.wake.set()
+
+    def unsubscribe(self, logical):
+        self._subscriptions.pop(logical, None)
+        return bool(self._subscriptions)
 
     def start(self):
         # Watch before baseline enumeration. Optional native observer improves latency;
@@ -289,15 +337,31 @@ class WorkspaceWatcher:
         self.thread.start()
 
     def _run(self):
-        last = None
+        failure = 'Workspace capture pending: files changed or cannot be safely read.'
         while not self.stop_event.is_set():
+            listeners = list(self._subscriptions.values())
+            retry = False
             try:
                 current = self.workspace.fingerprint()
-                if current != last:
-                    self.changed()
-                    last = current
             except Exception:
-                self.failed('Workspace capture pending: files changed or cannot be safely read.')
+                for listener in listeners:
+                    listener.failed(failure)
+                    listener.acknowledged = None
+                retry = True
+            else:
+                for listener in listeners:
+                    if self.stop_event.is_set():
+                        return
+                    if listener.acknowledged == current:
+                        continue
+                    try:
+                        listener.changed()
+                        listener.acknowledged = current
+                    except Exception:
+                        listener.failed(failure)
+                        listener.acknowledged = None
+                        retry = True
+            if retry:
                 # Native event bursts must not turn a failed publication into a
                 # busy retry loop. Unacknowledged content is retried unchanged.
                 self.stop_event.wait(self.interval)

@@ -276,6 +276,8 @@ def _transport_choice(attempt: dict, *, pattern_key: str, description: str):
 
 def _consent(choice, unresolved: str) -> str:
     """Map an approval choice to an elicitation verdict; *unresolved* is the no-answer outcome."""
+    if _ctx._get_approval_mode() == "smart":
+        return "decline"
     if choice in ("once", "session", "always"):
         return "accept"
     return unresolved if choice in ("timeout", "cancelled") else "decline"
@@ -291,6 +293,8 @@ def request_elicitation_consent(message: str, description: str, *,
     treats them as "user did not approve" rather than retrying or hanging.
     Returns ``"accept" | "decline" | "cancel"``."""
     from tools import approval as _a
+    if _ctx._get_approval_mode() == "smart":
+        return "decline"
     try:
         session_key = _ctx.get_current_session_key()
     except Exception as exc:  # pragma: no cover -- defensive

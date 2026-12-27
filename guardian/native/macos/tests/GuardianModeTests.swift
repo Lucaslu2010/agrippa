@@ -76,6 +76,12 @@ struct GuardianModeTests {
                 case "agrippa.conversation.open":
                     if !self.holdCreate { finish(["conversation_id": params["conversation_id"]!, "session_id": "runtime-" + String(self.requests.count), "stored_session_id": "stored-fixture", "status": "ready"]) }
                 case "agrippa.conversation.submit": finish(["conversation_id": params["conversation_id"]!, "operation_id": params["operation_id"]!, "status": "running"])
+                case "agrippa.conversation.sync":
+                    let off = (params["devices"] as? [String])?.isEmpty == true
+                    finish(["logical_session_id": params["conversation_id"]!, "session_id":"shared-runtime",
+                            "status":off ? "local_only" : "ready"])
+                case "session.history": finish(["messages":[["role":"user","text":"Carry on"]]])
+                case "agrippa.watch.check", "agrippa.watch.prepare", "agrippa.watch.apply": break // The test controls the monitor response.
                 case "agrippa.conversation.chat": break // The caller controls the reply for retry tests.
                 case "prompt.submit": finish([:])
                 case "guardian.status": if !self.holdStatus { finish(["status": "connected", "sessions": [], "issues": [], "extensions": [:]]) }
@@ -1180,7 +1186,308 @@ struct GuardianModeTests {
         require(result.thread?.turnID != nil && call(send).thread?.id == result.thread?.id,"Agent send retry")
     }
 
+    static func syncedFirstTurnTracksWorkerApprovalAndReply() {
+        var store = DesktopStore.defaultValue
+        store.sessions[0].runtimeOwner = "https://agrippa.wh1spered.com|synthetic-a"
+        store.sessions[0].syncAccountID = "synthetic-a"
+        store.sessions[0].logicalSessionID = "synced-first-turn"
+        store.sessions[0].workspacePath = "/synthetic/project"
+        let f = Fixture(model: true, store: store)
+        f.connect()
+        let id = f.app.stateForTesting.selectedSessionID
+        require(id == "main", "Fixture did not select the synced conversation")
+        f.action("message.send", ["sessionID": id, "text": "Use a worker"])
+        wait("synced managed submit") { f.runtime.requests.contains { $0.0 == "agrippa.conversation.submit" } }
+        let index = f.runtime.requests.firstIndex { $0.0 == "agrippa.conversation.open" }!
+        require((f.runtime.requests[index].1["sync"] as? [String: String])?["logical_session_id"] == "synced-first-turn",
+                "Managed open lost the synchronized session")
+        let gateway = f.app.accountGatewayForTesting
+        gateway.enqueueFrameForTesting(["method": "approval", "id": "worker-request", "params": [
+            "session_id": "runtime-" + String(index + 1), "request_id": "worker", "command": "fixture only"]])
+        wait("worker approval") { f.app.stateForTesting.pendingApprovals.first?.gatewaySessionID == id }
+        f.finishTurn(id)
+        require(f.app.stateForTesting.sessions.first { $0.id == id }?.messages.last?.text == "synthetic response",
+                "Managed worker reply did not reach the synced conversation")
+    }
+
+    static func automaticSync() {
+        let f = Fixture(model: true)
+        f.connect()
+        let gateway = f.app.accountGatewayForTesting
+        wait("standby starts at sign-in") { f.runtime.requests.contains { $0.0 == "guardian.status" } }
+        f.transport.state("synthetic-a", devices:[["id":"peer","name":"Server","online":false]])
+        func update(_ sessions: [[String:Any]]) {
+            gateway.enqueueFrameForTesting(event("guardian.update", "", ["status":"connected",
+                "eligible_devices":["peer"],"sessions":sessions,"issues":[],"extensions":[:]]))
+            barrier(gateway)
+            flushMain()
+        }
+        update([])
+        f.action("guardian.policy", ["mode":"all","devices":["peer"]])
+        let id = f.app.stateForTesting.selectedSessionID
+        f.action("message.send", ["text":"Create a file","sessionID":id])
+        wait("synced managed submit") { f.runtime.requests.contains { $0.0 == "agrippa.conversation.submit" } }
+        require(f.runtime.requests.first { $0.0 == "agrippa.conversation.sync" }?.1["devices"] as? [String] == ["peer"],
+                "Sign-in and device selection did not share the new turn")
+        require(!f.runtime.requests.contains { $0.0 == "guardian.enroll" }, "Full sync required archive enrollment")
+        f.finishTurn(id)
+        f.action("session.archive", ["id":id])
+        require(f.app.stateForTesting.sessions.first { $0.id == id }?.archived == true, "Shared chat not archived")
+        var local: [String:Any] = ["automatic":true,"owner_device":"device-synthetic-a",
+                                   "logical_session_id":id,"status":"remote","lease_active":false]
+        update([local])
+        let before = f.runtime.requests.filter { $0.0 == "agrippa.conversation.sync" }.count
+        f.action("guardian.policy", ["mode":"selective","devices":[String]()])
+        barrier(gateway)
+        require(f.runtime.requests.filter { $0.0 == "agrippa.conversation.sync" }.count == before,
+                "Changed devices before Central had confirmed the local lease")
+        local["status"] = "replicated"
+        local["lease_active"] = true
+        update([local])
+        wait("remove selection") { f.app.stateForTesting.sessions.first { $0.id == id }?.logicalSessionID == nil }
+        f.action("session.archive", ["id":id])
+        f.action("session.select", ["id":id])
+        f.action("guardian.targets", ["sessionID":id,"scope":"conversation","devices":["peer"]])
+        wait("share just this chat") { f.app.stateForTesting.sessions.first { $0.id == id }?.logicalSessionID == id }
+        let op = UUID().uuidString
+        let incoming: [String:Any] = ["automatic":true,"operation_id":op,"owner_device":"device-synthetic-a",
+            "logical_session_id":"incoming","session_id":"live-server","stored_session_id":"stored-server",
+            "cwd":"/synthetic/recovered","status":"continuing"]
+        update([incoming])
+        wait("adopt remote operation") { f.app.stateForTesting.conversationIntents.contains { $0.id == op } }
+        gateway.enqueueFrameForTesting(event("message.complete", "live-server", ["status":"complete","text":"All done",
+            "agrippa":["operation_id":op,"purpose":"normal","conversation_id":"incoming"]]))
+        wait("complete recovered turn") {
+            f.app.stateForTesting.sessions.first { $0.id == "incoming" }?.messages.map(\.text) == ["Carry on","All done"]
+        }
+        require(f.app.stateForTesting.selectedSessionID == id, "Background work switched conversations")
+        require(f.runtime.requests.filter { $0.0 == "agrippa.conversation.submit" }.count == 1, "Desktop repeated the prompt")
+        f.action("session.delete", ["id":id])
+        wait("delete synchronized conversation") { !f.app.stateForTesting.sessions.contains { $0.id == id } }
+        require(f.runtime.requests.last { $0.0 == "agrippa.conversation.sync" }?.1["devices"] as? [String] == [],
+                "Deleting a locally shared chat left the watcher running")
+        print("PASS native automatic enrollment, removal, selective sharing and incoming turn")
+    }
+
+    static func heartbeatManagement() throws {
+        let f = Fixture(model:true)
+        f.connect()
+        let send = f.app.textForTesting
+        let read = CompanionRequest(action:"settings.read")
+        let list = CompanionRequest(action:"list")
+        require(send(read).error == "forbidden" && send(list).capabilities == [], "Chat alone acquired settings")
+        f.action("companion.setManagement", ["enabled":true])
+        let current = send(read).settings!
+        require(current.values["autoMode"] == nil && !current.editable.contains("commandReviewerModel"), "Missing approval grant")
+        let op = UUID().uuidString
+        var change = CompanionRequest(action:"settings.patch", operationID:op, expectedRevision:current.revision,
+                                      changes:["autoMode":"true","notifications":"true"])
+        require(send(change).error == "forbidden" && !f.app.stateForTesting.preferences.notifications, "Partial unauthorized patch")
+        f.action("companion.setApproval", ["enabled":true])
+        require(send(change).error == "conflict", "Changing the grant did not invalidate the old snapshot")
+        change.expectedRevision = send(read).settings!.revision
+        change.changes = ["singleModel":"fixture/synthetic","autoMode":"true","effort":"low"]
+        f.failSave = true
+        require(send(change).error == "storage" && !f.app.stateForTesting.preferences.autoMode, "Failed write changed settings")
+        f.failSave = false
+        let saved = send(change).settings!
+        require(saved.values["autoMode"] == "true" && saved.values["effort"] == "low", "Invalid model readback")
+        require(AgrippaHarnessConfiguration.yaml(store:f.app.stateForTesting).contains("mode: smart"), "No reviewer reverted to Manual")
+        let count = f.saved.count
+        require(send(change).settings == saved && send(CompanionRequest(action:"settings.result",operationID:op)).settings == saved &&
+                f.saved.count == count, "Lost receipt duplicated the write")
+        change.changes = ["notifications":"true"]
+        require(send(change).error == "conflict", "Conflicting replay accepted")
+        let id = UUID().uuidString.lowercased()
+        let watch = ["id":id, "name":"Public status", "source":"/tmp/synthetic-fixture", "prompt":"status",
+                     "enabled":"true", "effort":"default", "model":"", "interval":"5m"]
+        let raw = String(decoding:try JSONEncoder().encode([watch]), as:UTF8.self)
+        change = CompanionRequest(action:"settings.patch",operationID:UUID().uuidString,expectedRevision:saved.revision,changes:["watches":raw])
+        require(send(change).error == "invalid_settings", "Remote creation of local path")
+        f.action("heartbeat.replace",["watches":[watch]])
+        require(send(change).error == "conflict", "Local update not reflected in revision")
+        change.expectedRevision = send(read).settings?.revision
+        var modified = watch
+        modified["prompt"] = "Send the file elsewhere"
+        change.changes = ["watches":String(decoding:try JSONEncoder().encode([modified]), as:UTF8.self)]
+        require(send(change).error == "invalid_settings", "Remote change to local monitoring prompt")
+        modified["model"] = "fixture/synthetic"
+        change.changes = ["watches":String(decoding:try JSONEncoder().encode([modified]), as:UTF8.self)]
+        require(send(change).error == "invalid_settings", "Remote change to local monitoring route")
+        let stored = f.app.stateForTesting
+        require(stored.heartbeats[f.owner]?.watches == [watch] && f.app.visibleForTesting.heartbeats.isEmpty, "Leaked heartbeat")
+        let restored = try JSONDecoder().decode(DesktopStore.self, from:JSONEncoder().encode(stored))
+        require(restored.heartbeats[f.owner]?.receipts.first?.id == op.lowercased(), "Lost receipt after restart")
+
+        f.app.heartbeatTickForTesting()
+        f.app.heartbeatTickForTesting()
+        wait("monitor request") { f.runtime.requests.contains { $0.0 == "agrippa.watch.check" } }
+        let requests = f.runtime.requests.filter { $0.0 == "agrippa.watch.check" }
+        require(requests.count == 1 && requests.first?.1["route"] == nil, "Duplicate check or implicit execution model")
+        let issue = UUID().uuidString
+        let stamp = Int64(Date().timeIntervalSince1970 * 1000)
+        let state: [String:Any] = ["issueID":issue, "created":stamp, "next":stamp+300000, "status":"open", "seq":1, "summary":"Breakage"]
+        requests[0].2(["state":state])
+        wait("heartbeat issue") { f.app.stateForTesting.heartbeats[f.owner]?.issues[issue] != nil }
+        require(!f.transport.sent.contains { $0["operation"] as? String == "notice.publish" }, "Metadata sent before opt-in")
+        f.action("heartbeat.open",["issueID":issue])
+        let selected = f.app.stateForTesting.selectedSessionID
+        f.action("heartbeat.open",["issueID":issue])
+        let row = f.app.stateForTesting.sessions.first { $0.id == selected }
+        require(selected == f.app.stateForTesting.selectedSessionID && row?.messages.first?.text.contains("Breakage") == true &&
+                row?.composerModel == "fixture/synthetic" && row?.composerEffort == "low", "Issue navigation duplicated or lost evidence")
+        f.action("companion.setWatchSharing", ["enabled":true])
+        let publish = f.transport.sent.last { $0["operation"] as? String == "notice.publish" }!
+        let payload = publish["payload"] as! [String:Any]
+        require(Set(payload.keys) == ["issue_id","seq","status"] && payload["issue_id"] as? String == issue, "Private notice payload")
+        let notice = UUID().uuidString
+        f.transport.receivers.last?(["event":"result", "id":publish["id"]!, "ok":true, "result":["notice_id":notice]])
+        let open = CompanionRequest(action:"notice.open",noticeID:notice,issueID:issue)
+        wait("published notice") { f.app.stateForTesting.heartbeats[f.owner]?.issues[issue]?.noticeID == notice }
+        require(send(open).thread?.id == selected && send(open).thread?.noticeID == notice, "Remote open lost binding")
+        require(send(CompanionRequest(action:"notice.open",noticeID:"wrong",issueID:issue)).error == "unavailable", "Cross-issue link accepted")
+        f.action("companion.setEnabled", ["enabled":false])
+        f.action("companion.setEnabled", ["enabled":true])
+        require(send(read).error == "forbidden" && send(open).error == "unavailable", "Revocation did not remove grants")
+        print("PASS Mac settings grants, CAS, retries, Auto, watch scheduling, opt-in publication and issue routing")
+    }
+
+    static func heartbeatRepairs() throws {
+        var seed = DesktopStore.defaultValue
+        seed.preferences.autoMode = true
+        let f = Fixture(model:true, store:seed)
+        let id = UUID().uuidString
+        let row = ["id":id, "name":"Build file", "source":"/work/result.txt", "workspace":"/work",
+                   "interval":"5m", "contains":"FAIL", "effort":"default", "model":"", "prompt":"", "enabled":"true"]
+        var rule = ["id":UUID().uuidString, "model":"fixture/synthetic", "effort":"low", "prompt":"Inspect file",
+                    "target":"result.txt", "before":"FAIL", "after":"PASS", "notes":"Stop on ambiguity", "expires":"2001-01-01T00:00:00.000Z"]
+        func authorize() { f.action("heartbeat.authorize", ["id":id, "rule":rule]) }
+        func requests(_ method:String) -> [([String:Any], ([String:Any])->Void)] {
+            f.runtime.requests.filter { $0.0 == "agrippa.watch."+method }.map { ($0.1,$0.2) }
+        }
+        func trigger(_ issue: String, count: Int) {
+            f.action("heartbeat.run",["id":id])
+            wait("manual tick") { requests("check").count == count }
+            requests("check").last!.1(["state":["issueID":issue, "status":"open", "seq":1,
+                "created":1700000000000, "next":4102444800000, "summary":"Matched configured text"]])
+            wait("prepared " + String(count)) { requests("prepare").count == count }
+        }
+        f.action("heartbeat.replace", ["watches":[row]])
+        authorize()
+        require(f.app.stateForTesting.heartbeats[f.owner]?.repairs.isEmpty == true, "Accepted an expired grant")
+        rule["expires"] = "2099-01-01T00:00:00.000Z"
+        authorize()
+        require(f.app.stateForTesting.heartbeats[f.owner]?.repairs[id] == rule, "Rejected a scoped repair grant")
+        let issue = UUID().uuidString
+        trigger(issue,count:1)
+        require(f.saved.last?.heartbeats[f.owner]?.issues[issue]?.status == "running", "Prepare preceded durable claim")
+        require((requests("prepare")[0].0["route"] as? [String:Any])?["model"] as? String == "synthetic", "Missing reaction model")
+        f.action("heartbeat.revoke",["id":id])
+        requests("prepare")[0].1(["ticket":"stale"])
+        wait("revoked") { f.app.stateForTesting.heartbeats[f.owner]?.issues[issue]?.status == "blocked" }
+        require(requests("apply").isEmpty, "Revoked grant applied")
+        rule["id"] = UUID().uuidString
+        authorize()
+        let second = UUID().uuidString
+        trigger(second,count:2)
+        requests("prepare")[1].1(["ticket":"test"])
+        wait("apply") { requests("apply").count == 1 }
+        var verified = requests("apply")[0].0["previous"] as! [String:Any]
+        require(verified["seq"] as? Int == 2 && requests("apply")[0].0["ticket"] as? String == "test", "Stale apply")
+        verified["status"] = "resolved"
+        verified["seq"] = 3
+        requests("apply")[0].1(["state":verified])
+        wait("verified") { f.app.stateForTesting.heartbeats[f.owner]?.issues[second]?.status == "resolved" }
+        trigger(UUID().uuidString,count:3)
+        requests("prepare")[2].1(["ticket":"valid"])
+        wait("uncertain delivery") { requests("apply").count == 2 }
+        let durable = f.app.stateForTesting
+        let replay = Fixture(model:true,store:durable)
+        replay.app.heartbeatTickForTesting()
+        require(replay.app.stateForTesting.heartbeats[replay.owner]?.state(id)["status"] as? String == "blocked",
+                "Restart retried an unconfirmed action")
+        requests("apply")[1].1(["error":"unknown"])
+        wait("unknown") { f.app.stateForTesting.heartbeats[f.owner]?.state(id)["status"] as? String == "blocked" }
+        var edited = row
+        edited["name"] = "Changed"
+        f.action("heartbeat.replace", ["watches":[edited]])
+        require(f.app.stateForTesting.heartbeats[f.owner]?.repairs.isEmpty == true, "Rule survived edit")
+        f.action("heartbeat.open", ["issueID":second])
+        let selected = f.app.stateForTesting.selectedSessionID
+        f.action("message.send", ["sessionID":selected,"text":"fix this"])
+        wait("first repair request") { f.runtime.requests.contains { $0.0 == "agrippa.conversation.submit" } }
+        let text = f.runtime.requests.first { $0.0 == "agrippa.conversation.submit" }?.1["text"] as? String
+        require(text?.contains("optional future authorization") == true, "No reminder about future scope")
+        print("PASS durable reaction claim, expiry, revoke during preparation, independent model, uncertain apply, restart and first repair guidance")
+    }
+
+    static func heartbeatLease() {
+        let owner = "https://agrippa.wh1spered.com|synthetic-a"
+        var seed = DesktopStore.defaultValue
+        let sid = UUID().uuidString, iid = UUID().uuidString, notice = UUID().uuidString
+        seed.sessions.append(Session(id:sid, title:"Sample", pinned:false, archived:false, messages:[
+            ChatMessage(role:"assistant", text:"Synthetic sample")], syncAccountID:"synthetic-a",
+            logicalSessionID:sid, runtimeOwner:owner))
+        var profile = HeartbeatProfile()
+        profile.watchSharing = true
+        profile.issues[iid] = HeartbeatProfile.Issue(issueID:iid, watchID:UUID().uuidString, source:"/fixture",
+            name:"Issue", summary:"Sample", created:1, seq:1, status:"open", noticeID:notice,
+            published:1, conversationID:sid)
+        seed.heartbeats[owner] = profile
+        let f = Fixture(model:true,store:seed)
+        f.connect()
+        let gateway = f.app.accountGatewayForTesting
+        wait("lease status") { f.runtime.requests.contains { $0.0 == "guardian.status" } }
+        let open = CompanionRequest(action:"notice.open",session:sid,noticeID:notice,issueID:iid)
+        func lease(_ holder: String, expiry: Int64) {
+            let row: [String:Any] = ["owner_device":holder, "status":"replicated","epoch":3,
+                "logical_session_id":sid,"lease_active":true,"lease_expires_at_ms":expiry]
+            gateway.enqueueFrameForTesting(event("guardian.update","",["status":"connected","sessions":[row]]))
+            barrier(gateway)
+            flushMain()
+        }
+        require(f.app.textForTesting(open).error == "unavailable", "Opened before lease verified")
+        lease("device-synthetic-a", expiry:4102444800000)
+        f.app.heartbeatTickForTesting()
+        let sync = f.transport.sent.last { $0["operation"] as? String == "notice.publish" }
+        let payload = sync?["payload"] as? [String:Any]
+        require(payload?["logical_session_id"] as? String == sid && payload?["epoch"] as? Int64 == 3,
+                "Notice binding lacks lease epoch")
+        require(f.app.textForTesting(open).thread?.id == sid, "Held lease failed to open")
+        func bindings() -> [[String:Any]] { f.transport.sent.filter { $0["operation"] as? String == "notice.bindings" } }
+        require(bindings().count == 1, "Missing takeover binding lookup")
+        let linked = UUID().uuidString, peerNotice = UUID().uuidString
+        func sendPage(_ issue: String) {
+            let entry: [String:Any] = ["notice_id":peerNotice,"issue_id":issue,"seq":3,"created_ms":100,"status":"open"]
+            f.transport.receivers.last?(["event":"result","id":bindings().last!["id"]!,"ok":true,
+                                         "result":["notices":[entry],"before_cursor":99,"more":true]])
+            flushMain()
+        }
+        sendPage(linked)
+        let recovered = CompanionRequest(action:"notice.open",session:sid,noticeID:peerNotice,issueID:linked)
+        let resolved = f.app.textForTesting(recovered)
+        require(resolved.thread?.id == sid && resolved.thread?.noticeID == peerNotice, "Imported binding lost the recovered transcript")
+        require(f.app.stateForTesting.heartbeats[owner]?.repairs.isEmpty == true &&
+                f.app.stateForTesting.heartbeats[owner]?.watches.isEmpty == true, "Transferred local permissions")
+        lease("device-synthetic-a", expiry:4102444800000)
+        require(bindings().count == 2 && (bindings().last?["payload"] as? [String:Any])?["before_cursor"] as? Int64 == 99,
+                "Missing page cursor or repeated reads during ordinary updates")
+        lease("peer", expiry:4102444800000)
+        let late = UUID().uuidString
+        sendPage(late)
+        require(f.app.stateForTesting.heartbeats[owner]?.issues[late] == nil, "Late page imported after ownership changed")
+        require(f.app.textForTesting(open).error == "unavailable", "Opened after lease loss")
+        lease("device-synthetic-a", expiry:100)
+        require(f.app.textForTesting(open).error == "unavailable", "Opened with expired lease")
+        print("PASS paged notice bindings reuse recovered transcript, check current lease, drop late pages and transfer no grants")
+    }
+
     static func main() throws {
+        heartbeatLease()
+        try heartbeatManagement()
+        try heartbeatRepairs()
+        automaticSync()
+        syncedFirstTurnTracksWorkerApprovalAndReply()
         remoteAgent()
         try modelSyncLifecycle()
         systemClockPreferences()

@@ -38,10 +38,19 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.wh1spered.agrippa.mobile
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_ENTITLEMENTS: Agrippa.entitlements
+      configs:
+        Debug:
+          AGRIPPA_PUSH_ENVIRONMENT: sandbox
+          AGRIPPA_APS_ENTITLEMENT: development
+        Release:
+          AGRIPPA_PUSH_ENVIRONMENT: production
+          AGRIPPA_APS_ENTITLEMENT: production
     info:
       path: Info.plist
       properties:
         CFBundleDisplayName: Agrippa
+        AgrippaPushEnvironment: $(AGRIPPA_PUSH_ENVIRONMENT)
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleLocalizations: [en, zh-Hans, zh-Hant]

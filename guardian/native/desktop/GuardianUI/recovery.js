@@ -148,6 +148,41 @@ function rewindMarkup() {
     uiButton(dialog.pending?localText('Saving…','保存中…'):title,'commitRevision',[],'primary',disabled?'disabled':'');
   return dialogMarkup(revisionTitle('rewind'),body,buttons);
 }
+function showExperience() {
+  if (!bench()?.root || !state.capabilities?.memory) return;
+  rememberFocus();
+  const dialog=projectDialog={kind:'experience',sessionID:active().id};
+  dialogCall(dialog,'experience',{action:'list'},reply=>{dialog.items=reply.items;});
+}
+function changeExperience(action,index) {
+  const d=projectDialog, item=d?.items?.[index];
+  if (d?.kind!=='experience' || d.loading || !item || !state.capabilities?.memory) return;
+  if (action==='delete' && d.confirm!==index) { d.confirm=index; render(); return; }
+  const params={action,session_id:item.session_id,version:item.version};
+  if (action==='edit') params.text=d.drafts?.[index]??item.text;
+  dialogCall(d,'experience',params,reply=>{d.items=reply.items; d.drafts={}; delete d.confirm;},true);
+}
+document.addEventListener('input',event=>{
+  if (projectDialog?.kind==='experience' && event.target.dataset?.experience!==undefined)
+    (projectDialog.drafts??={})[event.target.dataset.experience]=event.target.value;
+});
+function experiencePanel(d) {
+  const l=localText;
+  if (!state.capabilities?.memory) return panelHint(l('Memory is disabled.','记忆已关闭。'));
+  if (!d.items) return '';
+  if (!d.items.length) return panelHint(l('No notes linked to a successful check yet.','暂无关联成功验证记录的经验。'));
+  return `<div class="revision-dialog" data-scroll-key="experience">${d.items.map((x,i)=>{
+    const act=(a,label)=>uiButton(label,'changeExperience',[a,i],'secondary',d.loading?'disabled':'');
+    const stateLabel=!x.enabled?l('Disabled','已停用'):x.verified?
+      l('Check passed','验证命令通过')+' · '+new Date(x.verified_at_ms).toLocaleString():l('Needs a new check','需重新验证');
+    return `<section class="heartbeat-panel"><strong>${esc(x.title)}</strong> · v${x.version}
+      <p>${stateLabel}</p><p class="caption">${esc(x.session_id)} · ${esc(x.operation_id)} · ${esc(x.tool_call_id)}</p>
+      <div class="heartbeat-grid"><label class="full">${l('Notes · edits require rechecking','经验笔记 · 修改后须重新验证')}
+      <textarea id="experience-${i}" data-experience="${i}" maxlength="1600">${esc(d.drafts?.[i]??x.text)}</textarea></label></div>
+      <div class="row-actions">${act('edit',tr('Save'))}${x.enabled?act('disable',l('Disable','停用')):''}
+      ${act('delete',d.confirm===i?l('Confirm deletion','确认删除'):tr('Delete'))}</div></section>`;
+  }).join('')}</div>`;
+}
 function showRecoveryHistory() {
   if (!bench()?.root) return;
   rememberFocus();
@@ -193,6 +228,7 @@ function projectModalMarkup() {
   const close=uiButton(tr('Close'),'closeDialog',[],'secondary',dialog.writing?'disabled':'');
   const status=dialog.error ? `<p role="alert" class="disabled-reason">${esc(dialog.error)}</p>` :
     working?`<p role="status">${localText('Checking…','正在核对…')}</p>`:'';
+  if (dialog.kind==='experience') return dialogMarkup(localText('Project experience','项目处理经验'),experiencePanel(dialog)+status,close);
   if (dialog.kind==='worktree') {
     const source=dialog.source;
     const info=source?.git && source.commit ? `<div class="revision-folder">${icon('branch')}${esc(source.branch || 'HEAD')} · ${esc(source.commit.slice(0,9))}</div>
@@ -215,4 +251,4 @@ function projectModalMarkup() {
   return dialogMarkup(localText('Recovery history','恢复记录'),description+status,clear+close+undo);
 }
 const recoveryHandlers={rewindChat:()=>restoreChoice('chat'),rewindFiles:()=>restoreChoice('files'),rewindBoth:()=>restoreChoice('both'),
-  selectRestorePath,undoFileRestore,showRecoveryHistory,clearFileHistory,prepareWorktree,makeWorktree};
+  selectRestorePath,undoFileRestore,showRecoveryHistory,clearFileHistory,prepareWorktree,makeWorktree,showExperience,changeExperience};

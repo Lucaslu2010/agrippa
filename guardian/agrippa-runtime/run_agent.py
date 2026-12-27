@@ -1230,16 +1230,17 @@ class AIAgent(
             "different approach."
         )
 
-    def _append_guardrail_observation(self, tool_name: str, function_args: dict, function_result: str, *,
-                                      failed: bool, tool_call_id: str = "") -> str:
-        decision = self._tool_guardrails.after_call(tool_name, function_args, function_result, failed=failed)
+    def _append_guardrail_observation(self, tool_name: str, function_args: dict, function_result: str | dict, *,
+                                      failed: bool, tool_call_id: str = "") -> str | dict:
+        text_result = function_result if isinstance(function_result, str) else None
+        decision = self._tool_guardrails.after_call(tool_name, function_args, text_result, failed=failed)
         # Identical-call stall guards observe the RAW result (before the per-call loop suffix) and are applied
         # at result construction so tool results stay append-only / cache-safe.
         stall_notice = result_stub = None
         if self._stall_guards_enabled():
             try:
                 observation = self._tool_guardrails.observe_call(
-                    tool_name, function_args, function_result if isinstance(function_result, str) else None,
+                    tool_name, function_args, function_result,
                     tool_call_id=tool_call_id, failed=failed,
                 )
                 stall_notice, result_stub = observation.notice, observation.stub
@@ -1249,18 +1250,30 @@ class AIAgent(
         # context as a short stub. Not a cache — the tool ran; only plain-string results are stubbed.
         if result_stub and isinstance(function_result, str):
             function_result = result_stub
+        guidance = []
         if decision.action in {"warn", "halt"}:
-            function_result = append_toolguard_guidance(function_result, decision)
+            guidance.append(append_toolguard_guidance("", decision).strip())
         if decision.should_halt:
             self._set_tool_guardrail_halt(decision)
         else:
             # observe_call may have raised the identical-call streak or batch-cycle halt (hard_stop_enabled, tool-agnostic).
             streak_halt = self._tool_guardrails.halt_decision
             if streak_halt is not None and streak_halt.code in ("identical_call_streak_halt", "identical_cycle_halt"):
-                function_result = append_toolguard_guidance(function_result, streak_halt)
+                guidance.append(append_toolguard_guidance("", streak_halt).strip())
                 self._set_tool_guardrail_halt(streak_halt)
         if stall_notice:
-            function_result = (function_result or "") + "\n\n" + stall_notice
+            guidance.append(stall_notice)
+        if guidance:
+            suffix = "\n\n".join(guidance)
+            if isinstance(function_result, str):
+                function_result += "\n\n" + suffix
+            elif (isinstance(function_result, dict) and function_result.get("_multimodal") is True
+                  and isinstance(function_result.get("content"), list)):
+                function_result = {**function_result, "content": [
+                    *function_result["content"], {"type": "text", "text": suffix}
+                ]}
+                if isinstance(summary := function_result.get("text_summary"), str):
+                    function_result["text_summary"] = summary + "\n\n" + suffix
         return function_result
 
     def _stall_guards_enabled(self) -> bool:

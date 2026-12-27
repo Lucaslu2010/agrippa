@@ -269,4 +269,226 @@ final class ChatTests: XCTestCase {
         XCTAssertFalse(Inbox.showsBoth(width: 932, height: 430, compact: true, accessibility: false))
         XCTAssertFalse(Inbox.showsBoth(width: 580, height: 885, compact: false, accessibility: false))
     }
+
+    func testIdenticalNamesKeepDraftsReceiptsAndLateRepliesSeparate() async throws {
+        let a = PreviewDesktop(), b = PreviewDesktop()
+        await a.addPeer(b)
+        await a.addDevice(MobileDevice(id: "off", name: "Studio", online: false, chat_available: false,
+                                       chat_public_key: nil, platform: "Linux", last_seen_ms: 1000))
+        let model = ChatModel(transport: a, storage: PreviewStorage())
+        await model.start()
+        await model.login("studio", password: "example")
+        let computers = model.devices
+        XCTAssertEqual(computers.count, 3)
+        XCTAssertNotEqual(model.deviceLabel(computers[0]), model.deviceLabel(computers[1]))
+        await model.connect(computers[2])
+        XCTAssertNil(model.host)
+        await model.connect(computers[0])
+        await model.select(nil)
+        model.draft = "A only"
+        await a.dropReply()
+        await model.send()
+        XCTAssertTrue(model.retry)
+        await a.slowRead()
+        let pending = Task { await model.select(model.threads.first) }
+        try await Task.sleep(for: .milliseconds(15))
+        model.switchTab(.devices)
+        await model.connect(computers[1])
+        await model.select(nil)
+        XCTAssertEqual(model.draft, "")
+        XCTAssertFalse(model.retry)
+        model.draft = "B only"
+        await pending.value
+        XCTAssertTrue(model.lines.isEmpty)
+        XCTAssertEqual(model.host?.id, "other")
+        await model.send()
+        let bHistory = await b.history
+        XCTAssertEqual(bHistory.filter { $0.text == "B only" }.count, 1)
+        XCTAssertFalse(bHistory.contains { $0.text == "A only" })
+        model.switchTab(.devices)
+        await model.connect(computers[0])
+        await model.select(nil)
+        XCTAssertEqual(model.draft, "A only")
+        XCTAssertTrue(model.retry)
+        await model.send()
+        let ids = await a.repeatedIDs
+        XCTAssertEqual(ids.count, 2)
+        XCTAssertEqual(Set(ids).count, 1)
+    }
+
+    func testDirectoryRenameAndRemovalDoNotRetargetChat() async throws {
+        let a = PreviewDesktop(), b = PreviewDesktop()
+        await a.addPeer(b)
+        let model = ChatModel(transport: a, storage: PreviewStorage())
+        await model.start()
+        await model.login("studio", password: "example")
+        let device = try XCTUnwrap(model.devices.last)
+        await model.connect(device)
+        model.draft = "private"
+        model.switchTab(.devices)
+        await model.manage(device, newName: "Renamed")
+        XCTAssertEqual(model.host?.id, "other")
+        XCTAssertEqual(model.host?.name, "Renamed")
+        await model.manage(try XCTUnwrap(model.host), newName: nil)
+        XCTAssertNil(model.host)
+        XCTAssertEqual(model.devices.map(\.id), ["desktop"])
+        await model.connect(device)
+        XCTAssertNil(model.host)
+        XCTAssertTrue(model.draft.isEmpty)
+    }
+
+    func testSettingsReadAfterLostReplyConflictAndRevokedCapability() async throws {
+        let a = PreviewDesktop(), b = PreviewDesktop()
+        await a.addPeer(b)
+        let config = CompanionSettings(revision: "1", values: ["autoMode":"false"], models: [:], editable: ["autoMode"])
+        await a.configure(config)
+        await b.configure(config)
+        let model = ChatModel(transport: a, storage: PreviewStorage())
+        await model.start()
+        await model.login("studio", password: "example")
+        let device = try XCTUnwrap(model.devices.first)
+        let original = try await model.loadSettings(on: device)
+        await a.dropSettingsReceipt()
+        let updated = try await model.saveSettings(on: device, current: original, changes: ["autoMode":"true"])
+        XCTAssertEqual(updated.values["autoMode"], "true")
+        XCTAssertEqual(updated.revision, "updated")
+        let other = try await model.loadSettings(on: model.devices[1])
+        XCTAssertEqual(other.values["autoMode"], "false")
+        do {
+            _ = try await model.saveSettings(on: device, current: original, changes: ["autoMode":"false"])
+            XCTFail("stale settings should fail")
+        } catch { XCTAssertEqual(error as? ServiceIssue, ServiceIssue("conflict")) }
+        do {
+            _ = try await model.saveSettings(on: device, current: updated, changes: ["secret":"hidden"])
+            XCTFail("unsupported setting should fail")
+        } catch { XCTAssertEqual(error as? ServiceIssue, ServiceIssue("forbidden")) }
+        let writes = await a.writes
+        XCTAssertEqual(writes, 1)
+        await model.manage(device, newName: nil)
+        do {
+            _ = try await model.loadSettings(on: device)
+            XCTFail("removed device should fail")
+        } catch { XCTAssertEqual(error as? ServiceIssue, ServiceIssue("offline")) }
+    }
+
+    private func alert(_ seq: Int64 = 1, holder: String = "other") -> MobileNotice {
+        MobileNotice(notice_id: "id", issue_id: "issue", origin_device_id: "desktop", origin_name: "Studio",
+                     device_code: "DESK", executor_device_id: holder, logical_session_id: "logical", epoch: 2,
+                     status: "open", seq: seq, created_at_ms: 1, updated_at_ms: seq, read_at_ms: 0, online: !holder.isEmpty)
+    }
+
+    func testNotificationOpensCurrentOwnerAndNeverCopiesThread() async throws {
+        let a = PreviewDesktop(), b = PreviewDesktop()
+        await a.addPeer(b)
+        await a.setNotices([alert()])
+        let model = ChatModel(transport: a, storage: PreviewStorage())
+        await model.receiveNotice("id")
+        await model.start()
+        await model.login("studio", password: "example")
+        XCTAssertEqual(model.stage, .inbox)
+        XCTAssertEqual(model.host?.id, "other")
+        XCTAssertEqual(model.current?.id, "demo")
+        XCTAssertTrue(model.isNotice)
+        XCTAssertFalse(model.lines.isEmpty)
+        model.draft = "never make a copy"
+        XCTAssertFalse(model.canSend)
+        await model.send()
+        let attempts = await b.repeatedIDs
+        XCTAssertTrue(attempts.isEmpty)
+        await b.setAgentAccess(true)
+        await model.refresh()
+        XCTAssertTrue(model.agentMode)
+        await b.setAgentAccess(false)
+        await model.refresh()
+        XCTAssertFalse(model.canSend)
+        await model.receiveNotice("id")
+        XCTAssertEqual(model.current?.id, "demo")
+        await model.refreshNotices()
+        XCTAssertEqual(model.notices.first?.unread, false)
+        await a.setNotices([alert(2, holder: "")])
+        await model.receiveNotice("id")
+        XCTAssertEqual(model.stage, .alerts)
+        XCTAssertNotNil(model.warning)
+        await a.setNotices([])
+        await model.receiveNotice("id")
+        XCTAssertTrue(model.notices.isEmpty)
+        XCTAssertFalse(model.canSend)
+    }
+
+    func testAlertMergeAndInstallationUpdate() async throws {
+        let desktop = PreviewDesktop()
+        let model = await setupModel(desktop)
+        await desktop.setNotices([alert(3), alert(1), alert(2)])
+        await model.refreshNotices()
+        XCTAssertEqual(model.notices.map(\.seq), [3])
+        var preferences = PushPreferences()
+        preferences.enabled = true
+        preferences.muted = ["B"]
+        preferences.criticalOnly = true
+        preferences.aliases = ["A":"Test"]
+        preferences.quietHours = true
+        let id = UUID().uuidString
+        for token in ["one", "two"] {
+            let registration = PushRegistration(token: token, environment: "sandbox", preferences: preferences)
+            try await model.updatePush(id, registration: registration)
+            let received = await desktop.pushRegistration
+            XCTAssertEqual(received?.token, token)
+            XCTAssertEqual(received?.muted_device_ids, ["B"])
+            XCTAssertEqual(received?.aliases["A"], "Test")
+            XCTAssertEqual(received?.quiet_start, 22 * 60)
+        }
+        try await model.updatePush(id, registration: nil)
+        let removed = await desktop.pushRegistration
+        XCTAssertNil(removed)
+    }
+    func testSnoozeIgnoreAndSignOutClearPersonalData() async throws {
+        let peer = PreviewDesktop()
+        var event = alert(1, holder: "desktop")
+        event.ignored = false
+        event.snoozed_until_ms = 0
+        await peer.setNotices([event])
+        let model = await setupModel(peer)
+        await model.refreshNotices()
+        await model.markRead(event, action: .snooze)
+        let snoozed = try XCTUnwrap(model.notices.first)
+        XCTAssertGreaterThan(snoozed.snoozed_until_ms ?? 0, Int64(Date().timeIntervalSince1970 * 1000))
+        XCTAssertFalse(snoozed.unread)
+        await model.markRead(snoozed, action: .ignore)
+        XCTAssertEqual(model.notices.first?.ignored, true)
+        XCTAssertEqual(model.notices.first?.status, "open")
+        try await model.updatePush(UUID().uuidString, registration: PushRegistration(token: "fixture",
+            environment: "sandbox", preferences: PushPreferences()))
+        await model.logout()
+        let registration = await peer.pushRegistration
+        XCTAssertNil(registration)
+        XCTAssertTrue(model.notices.isEmpty)
+        XCTAssertNil(model.host)
+        XCTAssertTrue(model.devices.isEmpty)
+        XCTAssertEqual(model.stage, .login)
+    }
+
+    func testSettingsUnsupportedAndStaleAfterSwitch() async throws {
+        let peer = PreviewDesktop()
+        let model = await setupModel(peer)
+        let device = try XCTUnwrap(model.host)
+        do {
+            _ = try await model.loadSettings(on: device)
+            XCTFail("Chat access alone must not grant settings")
+        } catch { XCTAssertEqual(error as? ServiceIssue, ServiceIssue("unsupported")) }
+        await peer.configure(CompanionSettings(revision: "1", values: ["notifications":"true"], models: [:],
+                                               editable: ["notifications"]))
+        var displayUpdate = device
+        displayUpdate.last_seen_ms = 1234
+        let canRead = try await model.settingsAvailable(on: displayUpdate)
+        XCTAssertTrue(canRead)
+        let old = try await model.loadSettings(on: displayUpdate)
+        await peer.setSharing(false)
+        await model.refresh()
+        do {
+            _ = try await model.saveSettings(on: device, current: old, changes: ["notifications":"false"])
+            XCTFail("Cannot save after sharing is off")
+        } catch { XCTAssertEqual(error as? ServiceIssue, ServiceIssue("forbidden")) }
+        let writes = await peer.writes
+        XCTAssertEqual(writes, 0)
+    }
 }

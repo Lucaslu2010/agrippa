@@ -234,10 +234,12 @@ def _on_tool_start(sid: str, tool_call_id: str, name: str, args: dict):
         return
     session = _sessions.get(sid)
     if session is not None:
-        if session.get('_agrippa_project'):
+        if session.get('_agrippa_project') or session.get('_agrippa_watch'):
             from tools.file_state import edit_recorder
             if recorder := edit_recorder.get():
                 recorder.tool(name)
+                from guardian_harness.work_journal import record
+                record(recorder, tool_call_id, name, args)
         with contextlib.suppress(Exception):
             from agent.display import capture_local_edit_snapshot
             snapshot = capture_local_edit_snapshot(name, args)
@@ -261,6 +263,11 @@ def _on_tool_complete(sid: str, tool_call_id: str, name: str, args: dict, result
         return
     payload = {"tool_id": tool_call_id, "name": name, "args": args}
     session = _sessions.get(sid)
+    if session and (session.get('_agrippa_project') or session.get('_agrippa_watch')):
+        from tools.file_state import edit_recorder
+        if recorder := edit_recorder.get():
+            from guardian_harness.work_journal import record
+            record(recorder, tool_call_id, name, args, result, complete=True)
     snapshot = session.setdefault("edit_snapshots", {}).pop(tool_call_id, None) if session is not None else None
     started_at = session.setdefault("tool_started_at", {}).pop(tool_call_id, None) if session is not None else None
     duration_s = time.time() - started_at if started_at else None

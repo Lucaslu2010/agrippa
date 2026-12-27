@@ -26,6 +26,7 @@ def _isolate_approval_state(monkeypatch):
         tools_approval_context, "get_current_session_key",
         lambda default="default": "test-session",
     )
+    monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "manual")
     # Empty session + permanent approval stores so nothing pre-approves.
     monkeypatch.setattr(approval, "is_approved", lambda sk, pk: False)
     # Not a yolo session (the shared gate checks this first).

@@ -18,15 +18,17 @@ const (
 	leaseMS            = 30_000
 	syncWindowMS       = 300_000
 	maxNoncesPerDevice = 32768
-	maxSessions        = 32
-	maxEvents          = 10_000
-	maxBlocks          = 256
-	blobBytes          = 12 * 1024
-	blobQuota          = 128 * 1024 * 1024
-	maxBlobs           = 20_000
-	manifestBytes      = 16 * 1024
-	manifestQuota      = 16 * 1024 * 1024
-	maxManifests       = 10_000
+	// Leave room for one staged replacement per chat even when every
+	// registered peer receives a grant. Storage quotas remain per account.
+	maxSessions   = maxShares / 32
+	maxEvents     = 10_000
+	maxBlocks     = 256
+	blobBytes     = 12 * 1024
+	blobQuota     = 128 * 1024 * 1024
+	maxBlobs      = 20_000
+	manifestBytes = 16 * 1024
+	manifestQuota = 16 * 1024 * 1024
+	maxManifests  = 10_000
 )
 
 func conflict(message string) error { return apiError{409, "sync_conflict", message} }
@@ -221,28 +223,52 @@ func (s *Server) syncRequest(_ http.ResponseWriter, r *http.Request) (any, error
 	if err != nil {
 		return nil, err
 	}
+	if operationErr == nil && input.Operation == "notice.publish" {
+		select {
+		case s.pushWake <- struct{}{}:
+		default:
+		}
+	}
 	return output, operationErr
 }
 
 type sessionMetadata struct {
-	SessionID      string  `json:"session_id"`
-	WorkspaceID    string  `json:"workspace_id"`
-	Executor       string  `json:"executor"`
-	RuntimeVersion string  `json:"runtime_version"`
-	Owner          *string `json:"owner_device"`
-	Epoch          uint64  `json:"epoch"`
-	Expires        int64   `json:"lease_expires_at_ms"`
-	Revision       *string `json:"revision"`
+	SessionID      string   `json:"session_id"`
+	WorkspaceID    string   `json:"workspace_id"`
+	Executor       string   `json:"executor"`
+	RuntimeVersion string   `json:"runtime_version"`
+	Owner          *string  `json:"owner_device"`
+	Epoch          uint64   `json:"epoch"`
+	Expires        int64    `json:"lease_expires_at_ms"`
+	Revision       *string  `json:"revision"`
+	Members        []string `json:"members,omitempty"`
+	LeaseActive    *bool    `json:"lease_active,omitempty"`
+	scopeKey       *string
 }
 
-func metadata(tx *sql.Tx, account, id string) (sessionMetadata, error) {
+// NULL membership preserves account-wide legacy sessions. All session reads
+// and lease mutations, including the event projection, use the same predicate.
+const visibleSession = `(s.members IS NULL OR ?2 IN (SELECT value FROM json_each(s.members)))`
+const readSessions = `SELECT session_id,workspace_id,executor,runtime_version,owner_device,epoch,lease_expires_at_ms,revision,members,scope_key
+	FROM sync_sessions s WHERE s.account_id=?1 AND ` + visibleSession
+
+func scanSession(row scanning, now int64) (sessionMetadata, error) {
 	var m sessionMetadata
-	err := tx.QueryRow("SELECT session_id,workspace_id,executor,runtime_version,owner_device,epoch,lease_expires_at_ms,revision FROM sync_sessions WHERE account_id=?1 AND session_id=?2", account, id).
-		Scan(&m.SessionID, &m.WorkspaceID, &m.Executor, &m.RuntimeVersion, &m.Owner, &m.Epoch, &m.Expires, &m.Revision)
+	var members *string
+	err := row.Scan(&m.SessionID, &m.WorkspaceID, &m.Executor, &m.RuntimeVersion, &m.Owner, &m.Epoch, &m.Expires, &m.Revision, &members, &m.scopeKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = absent()
 	}
+	if err == nil && members != nil {
+		err = json.Unmarshal([]byte(*members), &m.Members)
+		active := m.Owner != nil && m.Expires > now
+		m.LeaseActive = &active
+	}
 	return m, err
+}
+
+func metadata(tx *sql.Tx, account, device, id string, now int64) (sessionMetadata, error) {
+	return scanSession(tx.QueryRow(readSessions+" AND session_id=?3", account, device, id), now)
 }
 
 func (m sessionMetadata) owned(device string, epoch uint64, now int64) error {
@@ -253,6 +279,7 @@ func (m sessionMetadata) owned(device string, epoch uint64, now int64) error {
 }
 
 type createSessionInput struct {
+	Scoped         *bool  `json:"scoped"`
 	SessionID      string `json:"session_id"`
 	WorkspaceID    string `json:"workspace_id"`
 	Executor       string `json:"executor"`
@@ -263,14 +290,20 @@ type sessionInput struct {
 	SessionID string `json:"session_id"`
 }
 
+type sessionPageInput struct {
+	After *string `json:"after"`
+}
+
 type claimInput struct {
-	SessionID string  `json:"session_id"`
-	Expected  *string `json:"expected_revision"`
+	SessionID     string  `json:"session_id"`
+	Expected      *string `json:"expected_revision"`
+	ExpectedEpoch *uint64 `json:"expected_epoch"`
 }
 
 type leaseInput struct {
 	SessionID string `json:"session_id"`
 	Epoch     uint64 `json:"epoch"`
+	Detach    *bool  `json:"detach"`
 }
 
 type manifestInput struct {
@@ -281,8 +314,9 @@ type manifestInput struct {
 }
 
 type publishSessionInput struct {
-	SessionID string `json:"session_id"`
-	Epoch     uint64 `json:"epoch"`
+	SessionID string   `json:"session_id"`
+	Epoch     uint64   `json:"epoch"`
+	Members   []string `json:"members"`
 	manifestInput
 }
 
@@ -311,8 +345,16 @@ type eventsInput struct {
 
 func dispatchSync(tx *sql.Tx, owner, device, operation string, input json.RawMessage, now int64) (any, error) {
 	switch operation {
+	case "notice.bindings":
+		return noticeBindings(tx, owner, device, input, now)
+	case "notice.publish":
+		return publishNotice(tx, owner, device, input, now)
 	case "session.create":
-		return createSession(tx, owner, input)
+		return createSession(tx, owner, device, input, now)
+	case "session.grant":
+		return grantSession(tx, owner, device, input, now)
+	case "session.heartbeat":
+		return renewSessionLeases(tx, owner, device, input, now)
 	case "session.get":
 		value, err := payload[sessionInput](input, "session_id")
 		if err != nil {
@@ -321,12 +363,9 @@ func dispatchSync(tx *sql.Tx, owner, device, operation string, input json.RawMes
 		if err := identifier(value.SessionID); err != nil {
 			return nil, err
 		}
-		return metadata(tx, owner, value.SessionID)
+		return metadata(tx, owner, device, value.SessionID, now)
 	case "session.list":
-		if _, err := payload[struct{}](input); err != nil {
-			return nil, err
-		}
-		return listSessions(tx, owner)
+		return listSessions(tx, owner, device, input, now)
 	case "session.claim":
 		return claimSession(tx, owner, device, input, now)
 	case "session.renew", "session.release":
@@ -334,13 +373,13 @@ func dispatchSync(tx *sql.Tx, owner, device, operation string, input json.RawMes
 	case "session.publish":
 		return publishSession(tx, owner, device, input, now)
 	case "snapshot.get":
-		return snapshot(tx, owner, input)
+		return snapshot(tx, owner, device, input, now)
 	case "blob.put":
 		return putBlob(tx, owner, input)
 	case "blob.get":
 		return getBlob(tx, owner, input)
 	case "events.poll":
-		return events(tx, owner, input)
+		return events(tx, owner, device, input)
 	case "extension.publish":
 		return publishExtension(tx, owner, input)
 	case "extension.get":
@@ -363,7 +402,7 @@ func dispatchSync(tx *sql.Tx, owner, device, operation string, input json.RawMes
 	}
 }
 
-func createSession(tx *sql.Tx, owner string, input json.RawMessage) (any, error) {
+func createSession(tx *sql.Tx, owner, device string, input json.RawMessage, now int64) (any, error) {
 	m, err := payload[createSessionInput](input, "session_id", "workspace_id", "executor", "runtime_version")
 	if err != nil {
 		return nil, err
@@ -373,8 +412,14 @@ func createSession(tx *sql.Tx, owner string, input json.RawMessage) (any, error)
 			return nil, err
 		}
 	}
-	existing, err := metadata(tx, owner, m.SessionID)
+	if m.Scoped == nil && present(input, "scoped") {
+		return nil, bad("Invalid session scope")
+	}
+	existing, err := metadata(tx, owner, device, m.SessionID, now)
 	if err == nil {
+		if m.Scoped != nil && *m.Scoped != (existing.Members != nil) {
+			return nil, conflict("Session scope differs")
+		}
 		if existing.WorkspaceID == m.WorkspaceID && existing.Executor == m.Executor && existing.RuntimeVersion == m.RuntimeVersion {
 			return existing, nil
 		}
@@ -386,27 +431,53 @@ func createSession(tx *sql.Tx, owner string, input json.RawMessage) (any, error)
 	if err := limitCount(tx, maxSessions, "SELECT count(*) FROM sync_sessions WHERE account_id=?1", owner); err != nil {
 		return nil, err
 	}
-	if err := execute(tx, "INSERT INTO sync_sessions(account_id,session_id,workspace_id,executor,runtime_version) VALUES(?1,?2,?3,?4,?5)",
-		owner, m.SessionID, m.WorkspaceID, m.Executor, m.RuntimeVersion); err != nil {
+	if err := executeOne(tx, absent(), `INSERT OR IGNORE INTO sync_sessions(account_id,session_id,workspace_id,executor,runtime_version,members)
+		VALUES(?1,?2,?3,?4,?5,CASE WHEN ?6 THEN json_array(?7) END)`,
+		owner, m.SessionID, m.WorkspaceID, m.Executor, m.RuntimeVersion, m.Scoped != nil && *m.Scoped, device); err != nil {
 		return nil, err
 	}
 	if err := event(tx, owner, "session.create", m.SessionID, nil); err != nil {
 		return nil, err
 	}
-	return metadata(tx, owner, m.SessionID)
+	return metadata(tx, owner, device, m.SessionID, now)
 }
 
-func listSessions(tx *sql.Tx, owner string) (any, error) {
-	rows, err := tx.Query("SELECT session_id,workspace_id,executor,runtime_version,owner_device,epoch,lease_expires_at_ms,revision FROM sync_sessions WHERE account_id=?1 ORDER BY session_id", owner)
+func listSessions(tx *sql.Tx, owner, device string, input json.RawMessage, now int64) (any, error) {
+	page, err := payload[sessionPageInput](input)
+	if err != nil {
+		return nil, err
+	}
+	after := ""
+	if page.After != nil {
+		if err := identifier(*page.After); err != nil {
+			return nil, err
+		}
+		after = *page.After
+	}
+	rows, err := tx.Query(readSessions+" AND session_id>?3 ORDER BY session_id", owner, device, after)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	sessions := []sessionMetadata{}
+	// Include the next cursor (at most 128 bytes before escaping) and framing
+	// inside the harness's 48 KiB limit, even at the device and session caps.
+	remaining := 47 * 1024
 	for rows.Next() {
-		var m sessionMetadata
-		if err := rows.Scan(&m.SessionID, &m.WorkspaceID, &m.Executor, &m.RuntimeVersion, &m.Owner, &m.Epoch, &m.Expires, &m.Revision); err != nil {
+		m, err := scanSession(rows, now)
+		if err != nil {
 			return nil, err
+		}
+		encoded, err := json.Marshal(m)
+		if err != nil {
+			return nil, err
+		}
+		remaining -= len(encoded) + 1
+		if remaining < 0 {
+			if len(sessions) == 0 {
+				return nil, conflict("Session metadata exceeds the frame limit")
+			}
+			return fields{"sessions": sessions, "next": sessions[len(sessions)-1].SessionID}, nil
 		}
 		sessions = append(sessions, m)
 	}
@@ -427,15 +498,21 @@ func claimSession(tx *sql.Tx, owner, device string, input json.RawMessage, now i
 	if err := revision(value.Expected); err != nil {
 		return nil, err
 	}
-	m, err := metadata(tx, owner, value.SessionID)
+	m, err := metadata(tx, owner, device, value.SessionID, now)
 	if err != nil {
 		return nil, err
 	}
 	if !sameString(m.Revision, value.Expected) {
 		return nil, conflict("Revision changed")
 	}
+	if value.ExpectedEpoch == nil && present(input, "expected_epoch") {
+		return nil, bad("Invalid expected epoch")
+	}
+	if value.ExpectedEpoch != nil && *value.ExpectedEpoch != m.Epoch {
+		return nil, conflict("Execution epoch changed")
+	}
 	if m.Owner != nil && m.Expires > now {
-		if *m.Owner == device {
+		if *m.Owner == device && value.ExpectedEpoch == nil {
 			return m, nil
 		}
 		return nil, conflict("Lease held")
@@ -449,7 +526,7 @@ func claimSession(tx *sql.Tx, owner, device string, input json.RawMessage, now i
 	if err := event(tx, owner, "session.claim", value.SessionID, m.Revision); err != nil {
 		return nil, err
 	}
-	return metadata(tx, owner, value.SessionID)
+	return metadata(tx, owner, device, value.SessionID, now)
 }
 
 func updateLease(tx *sql.Tx, owner, device, operation string, input json.RawMessage, now int64) (any, error) {
@@ -460,7 +537,10 @@ func updateLease(tx *sql.Tx, owner, device, operation string, input json.RawMess
 	if err := identifier(value.SessionID); err != nil {
 		return nil, err
 	}
-	m, err := metadata(tx, owner, value.SessionID)
+	if present(input, "detach") && (value.Detach == nil || operation != "session.release") {
+		return nil, bad("Invalid detach request")
+	}
+	m, err := metadata(tx, owner, device, value.SessionID, now)
 	if err != nil {
 		return nil, err
 	}
@@ -470,7 +550,10 @@ func updateLease(tx *sql.Tx, owner, device, operation string, input json.RawMess
 	if operation == "session.renew" {
 		err = execute(tx, "UPDATE sync_sessions SET lease_expires_at_ms=?1 WHERE account_id=?2 AND session_id=?3", now+leaseMS, owner, value.SessionID)
 	} else {
-		err = execute(tx, "UPDATE sync_sessions SET owner_device=NULL,lease_expires_at_ms=0 WHERE account_id=?1 AND session_id=?2", owner, value.SessionID)
+		err = execute(tx, `UPDATE sync_sessions SET owner_device=NULL,lease_expires_at_ms=0,
+			scope_key=CASE WHEN ?3 THEN NULL ELSE scope_key END,
+			members=CASE WHEN ?3 THEN json_array(?4) ELSE members END WHERE account_id=?1 AND session_id=?2`,
+			owner, value.SessionID, value.Detach != nil && *value.Detach, device)
 		if err == nil {
 			err = event(tx, owner, "session.release", value.SessionID, m.Revision)
 		}
@@ -478,7 +561,7 @@ func updateLease(tx *sql.Tx, owner, device, operation string, input json.RawMess
 	if err != nil {
 		return nil, err
 	}
-	return metadata(tx, owner, value.SessionID)
+	return metadata(tx, owner, device, value.SessionID, now)
 }
 
 func publishSession(tx *sql.Tx, owner, device string, input json.RawMessage, now int64) (any, error) {
@@ -495,7 +578,7 @@ func publishSession(tx *sql.Tx, owner, device string, input json.RawMessage, now
 	if err := revision(value.Expected); err != nil {
 		return nil, err
 	}
-	m, err := metadata(tx, owner, value.SessionID)
+	m, err := metadata(tx, owner, device, value.SessionID, now)
 	if err != nil {
 		return nil, err
 	}
@@ -508,6 +591,14 @@ func publishSession(tx *sql.Tx, owner, device string, input json.RawMessage, now
 	if sameString(m.Revision, &value.Revision) {
 		return nil, conflict("Revision must advance")
 	}
+	if value.Members == nil && present(input, "members") {
+		return nil, bad("Invalid session membership")
+	}
+	if m.Members != nil || value.Members != nil {
+		if err := publishScope(tx, owner, device, m, value); err != nil {
+			return nil, err
+		}
+	}
 	if err := saveManifest(tx, owner, "session", value.SessionID, value.manifestInput); err != nil {
 		return nil, err
 	}
@@ -517,10 +608,10 @@ func publishSession(tx *sql.Tx, owner, device string, input json.RawMessage, now
 	if err := event(tx, owner, "session.publish", value.SessionID, &value.Revision); err != nil {
 		return nil, err
 	}
-	return metadata(tx, owner, value.SessionID)
+	return metadata(tx, owner, device, value.SessionID, now)
 }
 
-func snapshot(tx *sql.Tx, owner string, input json.RawMessage) (any, error) {
+func snapshot(tx *sql.Tx, owner, device string, input json.RawMessage, now int64) (any, error) {
 	value, err := payload[snapshotInput](input, "session_id")
 	if err != nil {
 		return nil, err
@@ -531,7 +622,7 @@ func snapshot(tx *sql.Tx, owner string, input json.RawMessage) (any, error) {
 	if err := revision(value.Revision); err != nil {
 		return nil, err
 	}
-	m, err := metadata(tx, owner, value.SessionID)
+	m, err := metadata(tx, owner, device, value.SessionID, now)
 	if err != nil {
 		return nil, err
 	}
@@ -541,5 +632,5 @@ func snapshot(tx *sql.Tx, owner string, input json.RawMessage) (any, error) {
 	if value.Revision == nil {
 		return nil, absent()
 	}
-	return readManifest(tx, owner, "session", value.SessionID, *value.Revision)
+	return readManifest(tx, owner, "session", value.SessionID, *value.Revision, device)
 }

@@ -103,7 +103,7 @@
         {
           "name": "params",
           "schema": {
-            "$ref": "#/components/schemas/OperationParams"
+            "$ref": "#/components/schemas/OperationLookup"
           }
         }
       ],
@@ -147,6 +147,24 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/OperationResult"
+        }
+      }
+    },
+    {
+      "name": "agrippa.conversation.route",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/RouteParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/RouteResult"
         }
       }
     },
@@ -241,6 +259,96 @@
       }
     },
     {
+      "name": "agrippa.watch.apply",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/WatchApply"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WatchResult"
+        }
+      }
+    },
+    {
+      "name": "agrippa.watch.check",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/WatchCheck"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WatchResult"
+        }
+      }
+    },
+    {
+      "name": "agrippa.watch.prepare",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/WatchPrepare"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WatchTicket"
+        }
+      }
+    },
+    {
+      "name": "agrippa.workspace.artifact.read",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/WorkspaceReadParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkspaceReadResult"
+        }
+      }
+    },
+    {
+      "name": "agrippa.workspace.artifact.stage",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/WorkspaceStageParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkspaceStaged"
+        }
+      }
+    },
+    {
       "name": "agrippa.workspace.changes",
       "summary": "",
       "params": [
@@ -255,6 +363,24 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/WorkspaceChangesResult"
+        }
+      }
+    },
+    {
+      "name": "agrippa.workspace.experience",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/ExperienceParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ExperienceResult"
         }
       }
     },
@@ -291,6 +417,78 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/WorkspaceHistoryResult"
+        }
+      }
+    },
+    {
+      "name": "agrippa.workspace.home.list",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/WorkspaceListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkspaceEntries"
+        }
+      }
+    },
+    {
+      "name": "agrippa.workspace.home.read",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/WorkspaceReadParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkspaceReadResult"
+        }
+      }
+    },
+    {
+      "name": "agrippa.workspace.home.search",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/WorkspaceSearchParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkspaceEntries"
+        }
+      }
+    },
+    {
+      "name": "agrippa.workspace.home.stage",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/WorkspaceStageParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkspaceStaged"
         }
       }
     },
@@ -435,6 +633,42 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/WorkspaceEntries"
+        }
+      }
+    },
+    {
+      "name": "agrippa.workspace.stage",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/WorkspaceStageParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkspaceStaged"
+        }
+      }
+    },
+    {
+      "name": "agrippa.workspace.subagents",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/SubagentTranscriptParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SubagentTranscripts"
         }
       }
     },
@@ -9864,6 +10098,107 @@
         "title": "ConversationParams",
         "type": "object"
       },
+      "ConversationRoute": {
+        "additionalProperties": false,
+        "properties": {
+          "revision": {
+            "default": 0,
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Model"
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "enum": [
+                  "openai-codex",
+                  "custom"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Provider"
+          },
+          "base_url": {
+            "anyOf": [
+              {
+                "maxLength": 2048,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Base Url"
+          },
+          "api_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "anthropic_messages",
+                  "chat_completions"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Api Mode"
+          },
+          "api_key": {
+            "anyOf": [
+              {
+                "maxLength": 131072,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Api Key"
+          },
+          "effort": {
+            "default": "default",
+            "enum": [
+              "default",
+              "none",
+              "minimal",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "title": "Effort",
+            "type": "string"
+          }
+        },
+        "title": "ConversationRoute",
+        "type": "object"
+      },
       "CorrectionStatus": {
         "enum": [
           "queued",
@@ -11100,6 +11435,163 @@
           "retryable"
         ],
         "title": "ErrorSurface",
+        "type": "object"
+      },
+      "ExperienceItem": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "verified": {
+            "title": "Verified",
+            "type": "boolean"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "verified_at_ms": {
+            "title": "Verified At Ms",
+            "type": "integer"
+          },
+          "operation_id": {
+            "title": "Operation Id",
+            "type": "string"
+          },
+          "tool_call_id": {
+            "title": "Tool Call Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "title",
+          "version",
+          "enabled",
+          "verified",
+          "text",
+          "verified_at_ms",
+          "operation_id",
+          "tool_call_id"
+        ],
+        "title": "ExperienceItem",
+        "type": "object"
+      },
+      "ExperienceParams": {
+        "additionalProperties": false,
+        "properties": {
+          "conversation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "action": {
+            "enum": [
+              "list",
+              "edit",
+              "disable",
+              "delete"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Id"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Version"
+          },
+          "text": {
+            "anyOf": [
+              {
+                "maxLength": 1600,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Text"
+          }
+        },
+        "required": [
+          "conversation_id",
+          "action"
+        ],
+        "title": "ExperienceParams",
+        "type": "object"
+      },
+      "ExperienceResult": {
+        "additionalProperties": false,
+        "properties": {
+          "conversation_id": {
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ExperienceItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "proposal": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Proposal"
+          }
+        },
+        "required": [
+          "conversation_id",
+          "items"
+        ],
+        "title": "ExperienceResult",
         "type": "object"
       },
       "FileAttachParams": {
@@ -13306,6 +13798,30 @@
             ],
             "default": null,
             "title": "Parent Conversation Id"
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cwd"
+          },
+          "stored_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stored Session Id"
           }
         },
         "required": [
@@ -13350,6 +13866,21 @@
           },
           "extensions": {
             "title": "Extensions"
+          },
+          "eligible_devices": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Eligible Devices"
           }
         },
         "required": [
@@ -13432,8 +13963,16 @@
             "type": "string"
           },
           "cwd": {
-            "title": "Cwd",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cwd"
           },
           "expected_revision": {
             "anyOf": [
@@ -13449,8 +13988,7 @@
           }
         },
         "required": [
-          "logical_session_id",
-          "cwd"
+          "logical_session_id"
         ],
         "title": "GuardianTakeoverParams",
         "type": "object"
@@ -13474,6 +14012,21 @@
           },
           "extensions": {
             "title": "Extensions"
+          },
+          "eligible_devices": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Eligible Devices"
           }
         },
         "required": [
@@ -16371,6 +16924,29 @@
         "title": "MessageReactionPayload",
         "type": "object"
       },
+      "MissingBranch": {
+        "additionalProperties": false,
+        "properties": {
+          "parent_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Parent Id",
+            "type": "string"
+          },
+          "child_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Child Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "parent_id",
+          "child_id"
+        ],
+        "title": "MissingBranch",
+        "type": "object"
+      },
       "MoaAggregatingPayload": {
         "additionalProperties": false,
         "properties": {
@@ -17261,6 +17837,20 @@
             "title": "Conversation Id",
             "type": "string"
           },
+          "watch_id": {
+            "anyOf": [
+              {
+                "maxLength": 36,
+                "minLength": 36,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Watch Id"
+          },
           "title": {
             "default": "",
             "maxLength": 200,
@@ -17305,6 +17895,17 @@
             "maxItems": 10000,
             "title": "Messages",
             "type": "array"
+          },
+          "sync": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SyncedConversation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "required": [
@@ -17415,7 +18016,7 @@
         "title": "OpenResult",
         "type": "object"
       },
-      "OperationParams": {
+      "OperationLookup": {
         "additionalProperties": false,
         "properties": {
           "operation_id": {
@@ -17423,12 +18024,23 @@
             "minLength": 1,
             "title": "Operation Id",
             "type": "string"
+          },
+          "close_missing_branch": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MissingBranch"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "required": [
           "operation_id"
         ],
-        "title": "OperationParams",
+        "title": "OperationLookup",
         "type": "object"
       },
       "OperationResult": {
@@ -25523,6 +26135,45 @@
         "title": "RoomTombstone",
         "type": "object"
       },
+      "RouteParams": {
+        "additionalProperties": false,
+        "properties": {
+          "conversation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "route": {
+            "$ref": "#/components/schemas/ConversationRoute"
+          }
+        },
+        "required": [
+          "conversation_id",
+          "route"
+        ],
+        "title": "RouteParams",
+        "type": "object"
+      },
+      "RouteResult": {
+        "additionalProperties": false,
+        "properties": {
+          "conversation_id": {
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "accepted": {
+            "title": "Accepted",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "conversation_id",
+          "accepted"
+        ],
+        "title": "RouteResult",
+        "type": "object"
+      },
       "SecretRequestParams": {
         "additionalProperties": false,
         "properties": {
@@ -28139,7 +28790,6 @@
       },
       "SessionResumeParams": {
         "additionalProperties": false,
-        "description": "``session_id`` is the STORED id (or an exact title); the reply's ``session_id`` is the runtime id.",
         "properties": {
           "session_id": {
             "title": "Session Id",
@@ -28156,6 +28806,11 @@
             ],
             "default": null,
             "title": "Profile"
+          },
+          "desktop_use_config": {
+            "default": false,
+            "title": "Desktop Use Config",
+            "type": "boolean"
           },
           "cols": {
             "anyOf": [
@@ -30977,6 +31632,29 @@
         "title": "SubagentListResult",
         "type": "object"
       },
+      "SubagentMessage": {
+        "additionalProperties": false,
+        "properties": {
+          "role": {
+            "enum": [
+              "user",
+              "assistant"
+            ],
+            "title": "Role",
+            "type": "string"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "text"
+        ],
+        "title": "SubagentMessage",
+        "type": "object"
+      },
       "SubagentOutputTailEntry": {
         "additionalProperties": false,
         "description": "``tools/delegate_tool_results.py::_extract_output_tail`` row.",
@@ -31000,6 +31678,59 @@
           "is_error"
         ],
         "title": "SubagentOutputTailEntry",
+        "type": "object"
+      },
+      "SubagentRow": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "parent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Id"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "running",
+              "finished",
+              "stopped"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "parent_id",
+          "model",
+          "title",
+          "status"
+        ],
+        "title": "SubagentRow",
         "type": "object"
       },
       "SubagentSnapshot": {
@@ -31240,6 +31971,71 @@
         "title": "SubagentTailResult",
         "type": "object"
       },
+      "SubagentTranscriptParams": {
+        "additionalProperties": false,
+        "properties": {
+          "conversation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "subagent_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Subagent Id"
+          }
+        },
+        "required": [
+          "conversation_id"
+        ],
+        "title": "SubagentTranscriptParams",
+        "type": "object"
+      },
+      "SubagentTranscripts": {
+        "additionalProperties": false,
+        "properties": {
+          "conversation_id": {
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "subagents": {
+            "items": {
+              "$ref": "#/components/schemas/SubagentRow"
+            },
+            "title": "Subagents",
+            "type": "array"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/SubagentMessage"
+            },
+            "title": "Messages",
+            "type": "array"
+          },
+          "truncated": {
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "conversation_id",
+          "subagents",
+          "messages",
+          "truncated"
+        ],
+        "title": "SubagentTranscripts",
+        "type": "object"
+      },
       "SubmitParams": {
         "additionalProperties": false,
         "properties": {
@@ -31254,6 +32050,17 @@
             "minLength": 1,
             "title": "Conversation Id",
             "type": "string"
+          },
+          "desktop_route": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConversationRoute"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "message_id": {
             "anyOf": [
@@ -32143,12 +32950,59 @@
             ],
             "default": null,
             "title": "Display Title"
+          },
+          "devices": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 31,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Devices"
           }
         },
         "required": [
           "conversation_id"
         ],
         "title": "SyncParams",
+        "type": "object"
+      },
+      "SyncedConversation": {
+        "additionalProperties": false,
+        "properties": {
+          "logical_session_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Logical Session Id",
+            "type": "string"
+          },
+          "workspace_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Workspace Id"
+          }
+        },
+        "required": [
+          "logical_session_id"
+        ],
+        "title": "SyncedConversation",
         "type": "object"
       },
       "SystemBatteryParams": {
@@ -35591,6 +36445,147 @@
         "title": "WakeStopResult",
         "type": "object"
       },
+      "WatchApply": {
+        "additionalProperties": false,
+        "properties": {
+          "watch": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Watch",
+            "type": "object"
+          },
+          "rule": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Rule",
+            "type": "object"
+          },
+          "previous": {
+            "additionalProperties": true,
+            "title": "Previous",
+            "type": "object"
+          },
+          "ticket": {
+            "title": "Ticket",
+            "type": "string"
+          }
+        },
+        "required": [
+          "watch",
+          "rule",
+          "previous",
+          "ticket"
+        ],
+        "title": "WatchApply",
+        "type": "object"
+      },
+      "WatchCheck": {
+        "additionalProperties": false,
+        "properties": {
+          "watch": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Watch",
+            "type": "object"
+          },
+          "previous": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Previous"
+          },
+          "route": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConversationRoute"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "watch"
+        ],
+        "title": "WatchCheck",
+        "type": "object"
+      },
+      "WatchPrepare": {
+        "additionalProperties": false,
+        "properties": {
+          "watch": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Watch",
+            "type": "object"
+          },
+          "rule": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Rule",
+            "type": "object"
+          },
+          "previous": {
+            "additionalProperties": true,
+            "title": "Previous",
+            "type": "object"
+          },
+          "route": {
+            "$ref": "#/components/schemas/ConversationRoute"
+          }
+        },
+        "required": [
+          "watch",
+          "rule",
+          "previous",
+          "route"
+        ],
+        "title": "WatchPrepare",
+        "type": "object"
+      },
+      "WatchResult": {
+        "additionalProperties": false,
+        "properties": {
+          "state": {
+            "additionalProperties": true,
+            "title": "State",
+            "type": "object"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "title": "WatchResult",
+        "type": "object"
+      },
+      "WatchTicket": {
+        "additionalProperties": false,
+        "properties": {
+          "ticket": {
+            "title": "Ticket",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket"
+        ],
+        "title": "WatchTicket",
+        "type": "object"
+      },
       "WorkspaceApplyParams": {
         "additionalProperties": false,
         "properties": {
@@ -36462,8 +37457,16 @@
             "type": "integer"
           },
           "version": {
-            "title": "Version",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Version"
           },
           "kind": {
             "enum": [
@@ -36532,7 +37535,6 @@
           "conversation_id",
           "path",
           "size",
-          "version",
           "kind"
         ],
         "title": "WorkspaceReadResult",
@@ -36653,6 +37655,71 @@
           "query"
         ],
         "title": "WorkspaceSearchParams",
+        "type": "object"
+      },
+      "WorkspaceStageParams": {
+        "additionalProperties": false,
+        "properties": {
+          "conversation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "path": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Version"
+          }
+        },
+        "required": [
+          "conversation_id",
+          "path"
+        ],
+        "title": "WorkspaceStageParams",
+        "type": "object"
+      },
+      "WorkspaceStaged": {
+        "additionalProperties": false,
+        "properties": {
+          "conversation_id": {
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "staged_file": {
+            "title": "Staged File",
+            "type": "string"
+          },
+          "size": {
+            "title": "Size",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "conversation_id",
+          "path",
+          "staged_file",
+          "size"
+        ],
+        "title": "WorkspaceStaged",
         "type": "object"
       },
       "WorkspaceUndoParams": {

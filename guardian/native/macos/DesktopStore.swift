@@ -241,6 +241,59 @@ struct ModelProcessStep: Codable, Identifiable {
     var subject: String? = nil
 }
 
+/// Device-local data. Never project settings grants or other owners' checks
+/// into conversation archives or model synchronization packages.
+struct HeartbeatProfile: Codable {
+    typealias Watch = [String:String]
+    struct Receipt: Codable {
+        let id: String
+        let fingerprint: String
+    }
+    struct Issue: Codable {
+        let issueID: String
+        let watchID: String
+        let source: String
+        var name: String
+        var summary: String
+        var workspace: String?
+        var created: Int64
+        var seq: Int
+        var status: String
+        var noticeID: String?
+        var published = 0
+        var conversationID: String?
+        var logicalSessionID: String?
+    }
+    var repairs: [String:Watch] = [:]
+    var watchSharing = false
+    var management = false
+    var approval = false
+    var generation = UUID().uuidString
+    var receipts: [Receipt] = []
+    var watches: [Watch] = []
+    // Keep the runtime's opaque JSON, including digest and budget counters.
+    var states: [String:Data] = [:]
+    var issues: [String:Issue] = [:]
+
+    func state(_ id: String) -> [String:Any] {
+        guard let data = states[id], let value = try? JSONSerialization.jsonObject(with:data) as? [String:Any] else { return [:] }
+        return value
+    }
+    var projection: [String:Any] {
+        var output: [String:Any] = ["watches":watches, "repairs":repairs, "states":Dictionary(uniqueKeysWithValues:states.keys.map { ($0, state($0)) })]
+        if let data = try? JSONEncoder().encode(issues) { output["issues"] = try? JSONSerialization.jsonObject(with:data) }
+        return output
+    }
+
+    mutating func setGrant(management: Bool? = nil, approval: Bool? = nil) {
+        if let management { self.management = management }
+        if let approval { self.approval = approval }
+        if !self.management { self.approval = false }
+        generation = UUID().uuidString
+        receipts.removeAll()
+    }
+}
+
 struct DesktopStore: Codable {
     var sessions: [Session]
     var selectedSessionID: String
@@ -258,10 +311,12 @@ struct DesktopStore: Codable {
     var runtimeStatuses: [String: ModelRuntimeStatus]
     var hatchReceipts: [HatchReceipt] = []
     var conversationIntents: [ConversationIntent] = []
+    var syncPolicies: [String: ConversationSyncPolicy] = [:]
+    var heartbeats: [String:HeartbeatProfile] = [:]
     private(set) var needsConversationMigration = false
 
     var conversationArchive: ConversationArchive { ConversationArchive(sessions: sessions, hatchReceipts: hatchReceipts) }
-    private enum CodingKeys: String, CodingKey { case selectedSessionID, openSessionIDs, sideTasks, selectedSideTaskID, providers, modelHierarchy, preferences, memories, skills, capabilities, activities, pendingApprovals, runtimeStatuses, conversationIntents }
+    private enum CodingKeys: String, CodingKey { case selectedSessionID, openSessionIDs, sideTasks, selectedSideTaskID, providers, modelHierarchy, preferences, memories, skills, capabilities, activities, pendingApprovals, runtimeStatuses, conversationIntents, syncPolicies, heartbeats }
     init(sessions: [Session], selectedSessionID: String, openSessionIDs: [String], sideTasks: [SideTask], selectedSideTaskID: String?, providers: [ProviderConfig], modelHierarchy: [String], preferences: AppPreferences, memories: [AgentMemory] = [], skills: [AgentSkill] = [], capabilities: AgentCapabilities = AgentCapabilities(), activities: [AgentActivity] = [], pendingApprovals: [PendingCommandApproval] = [], runtimeStatuses: [String: ModelRuntimeStatus] = [:]) {
         self.sessions = sessions; self.selectedSessionID = selectedSessionID; self.openSessionIDs = openSessionIDs; self.sideTasks = sideTasks; self.selectedSideTaskID = selectedSideTaskID; self.providers = providers; self.modelHierarchy = modelHierarchy; self.preferences = preferences; self.memories = memories; self.skills = skills; self.capabilities = capabilities; self.activities = activities; self.pendingApprovals = pendingApprovals; self.runtimeStatuses = runtimeStatuses
     }
@@ -272,6 +327,8 @@ struct DesktopStore: Codable {
         sessions = decodedSessions; hatchReceipts = archive.hatchReceipts
         needsConversationMigration = archive.needsMigration
         conversationIntents = try values.decodeIfPresent([ConversationIntent].self, forKey: .conversationIntents) ?? []
+        heartbeats = try values.decodeIfPresent([String:HeartbeatProfile].self, forKey: .heartbeats) ?? [:]
+        syncPolicies = try values.decodeIfPresent([String: ConversationSyncPolicy].self, forKey: .syncPolicies) ?? [:]
         guard conversationIntents.count <= 4096,
               Set(conversationIntents.map { [$0.owner, $0.id] }).count == conversationIntents.count,
               conversationIntents.allSatisfy({ !$0.id.isEmpty && !$0.owner.isEmpty && !$0.conversationID.isEmpty }) else { throw ConversationStoreError.invalidData }
@@ -330,6 +387,8 @@ struct DesktopStore: Codable {
         try c.encode(activities, forKey: .activities); try c.encode(pendingApprovals, forKey: .pendingApprovals)
         try c.encode(runtimeStatuses, forKey: .runtimeStatuses)
         try c.encode(conversationIntents, forKey: .conversationIntents)
+        if !heartbeats.isEmpty { try c.encode(heartbeats, forKey: .heartbeats) }
+        if !syncPolicies.isEmpty { try c.encode(syncPolicies, forKey: .syncPolicies) }
     }
 
     /// IDs assigned to legacy messages are not publishable until this candidate
@@ -409,6 +468,7 @@ struct DesktopStore: Codable {
         if archive.hatchReceipts == hatchReceipts { return id } // read-only replay
         var candidate = self
         candidate.sessions = archive.sessions; candidate.hatchReceipts = archive.hatchReceipts
+        candidate.syncPolicies[owner]?.overrides[id] = nil
         try persist(candidate)
         self = candidate
         return id

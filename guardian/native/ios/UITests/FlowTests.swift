@@ -101,4 +101,47 @@ final class FlowTests: XCTestCase {
         tap("connect")
         _ = visible("thread-demo")
     }
+    func testDeviceSettingsAndAlertRoute() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-agrippa-test-fixture", "-multi-device", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        func item(_ id: String, file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
+            let result = app.descendants(matching: .any).matching(identifier: id).firstMatch
+            XCTAssertTrue(result.waitForExistence(timeout: 10), "Missing " + id, file: file, line: line)
+            return result
+        }
+        func capture(_ name: String) {
+            let attachment = XCTAttachment(screenshot: app.screenshot())
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        let username = item("username")
+        username.tap()
+        username.typeText("studio")
+        let password = item("password")
+        password.tap()
+        password.typeText("example")
+        if app.keyboards.count > 0 { app.staticTexts["Agrippa"].firstMatch.tap() }
+        item("sign-in").tap()
+        _ = item("connect-desktop")
+        _ = item("connect-other")
+        _ = item("no-settings-other")
+        XCTAssertFalse(app.buttons["settings-other"].exists)
+        capture("09-device-directory")
+        item("settings-desktop").tap()
+        _ = item("save-device-settings")
+        capture("10-device-settings")
+        app.buttons["Close"].firstMatch.tap()
+        item("connect-other").tap()
+        _ = item("thread-demo")
+        app.buttons["Alerts"].firstMatch.tap()
+        let notice = item("notice-example")
+        capture("11-notice-inbox")
+        notice.tap()
+        _ = item("message-time-a")
+        XCTAssertFalse(item("send").isEnabled)
+        XCTAssertTrue(app.staticTexts["Studio · DESK"].firstMatch.exists)
+        capture("12-notice-chat")
+    }
 }

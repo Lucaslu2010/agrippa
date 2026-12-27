@@ -315,6 +315,99 @@ test('a Finder paste identifies its selection by name without trusting a rendere
   assert.equal(field.value,'Draft');
 });
 
+function syncApplication() {
+  const app = application();
+  const devices = [{id:'me',name:'Laptop',online:true},{id:'server',name:'Build <box>',online:false},{id:'phone',name:'Phone',online:true}];
+  const sessions = [
+    {automatic:true,title:'Running',logical_session_id:'work',status:'remote',owner_device:'server'},
+    {title:'Legacy',logical_session_id:'old',executor:'agrippa',runtime_version:'agrippa-snapshot-2',revision:7}
+  ];
+  const update = (policy,fields={},extra={}) => app.receive([{id:'chat',title:'Test',messages:[],...fields}],['p/m'],extra,{
+    mode:'connected',runtimeOwner:'a',agrippa:{account:{id:'a',username:'test'},status:'online',device_id:'me',devices},
+    guardian:{policy,eligible_devices:['server','me'],sessions}
+  });
+  const options = () => app.document.querySelectorAll('[data-change="workspace-device"]');
+  const toggle = checked => {
+    const target = options()[0];
+    assert.equal(target.disabled,false);
+    target.checked = checked;
+    app.document.emit('change',{target});
+  };
+  return {...app,update,options,toggle};
+}
+
+test('full sync checks eligible peers directly, including offline peers, and only legacy snapshots offer restore', () => {
+  const {document,actions,update,options,toggle} = syncApplication();
+  update({mode:'off',devices:[]});
+  document.querySelector('.connection-summary').click();
+  const modes = () => document.querySelectorAll('[data-action="guardian.policy"]');
+  assert.deepEqual(modes().map(node=>JSON.parse(node.dataset.payload).mode),['off','all','selective']);
+  assert.equal(document.querySelector('[data-action="guardian.enroll"]'),null);
+  assert.equal(document.querySelectorAll('[data-action="guardian.takeover"]').length,1);
+  assert.deepEqual(JSON.parse(document.querySelector('[data-action="guardian.takeover"]').dataset.payload),{logical_session_id:'old'});
+  assert.match(document.querySelector('.automatic-sync').textContent,/Build <box>/);
+  modes()[1].click();
+  assert.deepEqual(actions.pop(),{action:'guardian.policy',payload:{mode:'all',devices:[]}});
+  update({mode:'all',devices:[]});
+  assert.deepEqual(options().map(node=>node.value),['server']);
+  toggle(true);
+  assert.deepEqual(actions.pop(),{action:'guardian.policy',payload:{mode:'all',devices:['server']}});
+  update({mode:'all',devices:['server']});
+  assert.equal(options()[0].hasAttribute('checked'),true);
+  toggle(false);
+  assert.deepEqual(actions.pop(),{action:'guardian.policy',payload:{mode:'all',devices:[]}});
+  assert.deepEqual(actions,[]);
+});
+
+test('selective sync changes during work, with folder inheritance and explicit chat exclusions', () => {
+  const {document,actions,update,toggle} = syncApplication();
+  const show = fields => update({mode:'selective',devices:[]},fields,{preferences:{language:'Chinese'},runtimeStatuses:{chat:{active:true}}});
+  const control = scope => document.querySelectorAll('[data-action="guardian.targets"]').find(node=>JSON.parse(node.dataset.payload).scope===scope);
+  const sent = (scope,devices) => assert.deepEqual(actions.pop(),{action:'guardian.targets',payload:{sessionID:'chat',devices,scope}});
+  show({syncDevices:[]});
+  assert.match(document.querySelector('.sync-panel').textContent,/本轮/);
+  assert.equal(control('folder'),undefined);
+  toggle(true);
+  sent('conversation',['server']);
+  const workspacePath = '/work/one';
+  show({workspacePath,syncDevices:['server'],syncOverride:true});
+  control('folder').click();
+  sent('folder',['server']);
+  show({workspacePath,syncDevices:['server'],syncFolder:true});
+  toggle(false);
+  sent('conversation',[]);
+  show({workspacePath,syncDevices:[],syncFolder:true,syncOverride:true});
+  control('inherit').click();
+  sent('inherit',[]);
+  assert.deepEqual(actions,[]);
+});
+
+test('only an idle synced conversation allows a local continuation without preview', () => {
+  const {document,receive,actions} = application();
+  const update = fields => receive([{id:'chat',logicalSessionID:'sid',messages:[],title:'Work'}],['p/m'],{},{
+    mode:'connected',runtimeOwner:'a',agrippa:{account:{id:'a'},status:'online',device_id:'me'},
+    guardian:{policy:{mode:'off',devices:[]},sessions:[{automatic:true,logical_session_id:'sid',title:'Work',owner_device:'server',...fields}]}
+  });
+  const go = () => document.querySelector('[data-action="guardian.takeover"]');
+  for (const fields of [
+    {status:'standby',lease_active:true},
+    {status:'remote',lease_active:true,active_turn:true},
+    {status:'standby',lease_active:false,active_turn:true},
+    {status:'recovering',lease_active:false},
+    {status:'blocked',lease_active:false,reason:'model_route'},
+    {status:'remote',lease_active:false},
+  ]) {
+    update(fields);
+    assert.equal(document.querySelector('.send').disabled,true);
+    assert.equal(go(),null);
+  }
+  update({status:'standby',lease_active:false,active_turn:false});
+  assert.equal(document.querySelector('.send').disabled,true);
+  assert.equal(go().textContent,'Continue here');
+  go().click();
+  assert.deepEqual(actions,[{action:'guardian.takeover',payload:{logical_session_id:'sid'}}]);
+});
+
 test('a signed-in desktop explains an older Central and restores sync after reconnecting', () => {
   const { document, receive, actions } = application();
   const session = { id: 'local-work', title: 'Draft', messages: [] };
@@ -329,7 +422,8 @@ test('a signed-in desktop explains an older Central and restores sync after reco
   const prompt = document.getElementById('prompt');
   prompt.value = '本机草稿';
   assert.equal(document.querySelector('.send').disabled, false);
-  assert.equal(document.querySelector('[data-action="guardian.enableSync"]').disabled, true);
+  assert.equal(document.querySelector('[data-change="workspace-device"]'),null);
+  assert.match(document.querySelector('.sync-panel').textContent,/请升级 Central/);
   update(true, { ...session, id: 'synced', syncAccountID: account.id, logicalSessionID: 'synced' });
   assert.equal(document.querySelector('.send').disabled, true);
   update(true);

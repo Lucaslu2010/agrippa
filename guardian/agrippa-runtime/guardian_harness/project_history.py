@@ -23,6 +23,7 @@ _log = logging.getLogger(__name__)
 
 
 def _tables(db):
+    from .work_journal import install
     db.execute("""CREATE TABLE IF NOT EXISTS agrippa_worktree_sources (
         project TEXT PRIMARY KEY, branch TEXT NOT NULL, source_key TEXT NOT NULL,
         source_path TEXT NOT NULL, source_branch TEXT NOT NULL)""")
@@ -39,6 +40,7 @@ def _tables(db):
         id TEXT PRIMARY KEY, project TEXT NOT NULL, conversation_id TEXT NOT NULL,
         preview_id TEXT UNIQUE NOT NULL, items TEXT NOT NULL, status TEXT NOT NULL)''')
 
+    install(db)
 
 def _state(snap):
     return canonical([snap.version, snap.digest, snap.mode]).decode()
@@ -125,6 +127,9 @@ class History:
                 (oid, path, old_path, _state(before), size, time.time_ns() // 1_000_000)).lastrowid
             db.execute('UPDATE agrippa_file_edits SET before_data=? WHERE seq=?',
                        (self._seal(seq, 'before', before), seq))
+            from tools.approval_context import _approval_tool_call_id
+            if call := _approval_tool_call_id.get():
+                db.execute('INSERT INTO agrippa_work_files VALUES (?,?,?)', (seq, oid, call))
             return seq
 
         return self.store.write(reserve)
@@ -294,6 +299,14 @@ class History:
                 raise WorkspaceError('busy')
             db.execute('DELETE FROM agrippa_file_previews WHERE project=? AND conversation_id=?', scope)
             db.execute('DELETE FROM agrippa_file_restores WHERE project=? AND conversation_id=?', scope)
+            db.execute('''DELETE FROM agrippa_work_approvals WHERE operation_id IN
+                (SELECT operation_id FROM agrippa_operations WHERE conversation_id=?)''', (self.cid,))
+            db.execute('''DELETE FROM agrippa_work_calls WHERE operation_id IN
+                (SELECT operation_id FROM agrippa_operations WHERE conversation_id=?)''', (self.cid,))
+            db.execute("DELETE FROM agrippa_experience WHERE project=? AND session_id IN "
+                       "(SELECT stored_id FROM agrippa_conversations WHERE conversation_id=?)", scope)
+            db.execute("DELETE FROM state_meta WHERE key IN (SELECT 'work_note:' || stored_id "
+                       "FROM agrippa_conversations WHERE conversation_id=?)", (self.cid,))
             db.execute('''DELETE FROM agrippa_file_edits WHERE operation_id IN (
                 SELECT t.operation_id FROM agrippa_file_turns t JOIN agrippa_operations o USING(operation_id)
                 WHERE project=? AND conversation_id=?)''', scope)
@@ -304,9 +317,19 @@ class History:
         return self.info()
 
 
+@dataclass(frozen=True)
+class WatchScope:
+    """Journal grouping only. A folderless monitor has no file authority."""
+    key: str
+
+    def refresh(self):
+        return self
+
+
 class TurnRecorder:
     def __init__(self, history, oid, owner):
         self.history, self.oid, self.owner = history, oid, owner
+        self.note_id = history.store.conversation(history.cid)['stored_id']
         self.partial = False
         self.active = True
         history.store.write(lambda db: db.execute('INSERT INTO agrippa_file_turns VALUES (?,?,1)',
@@ -314,12 +337,12 @@ class TurnRecorder:
 
     def tool(self, name):
         if name not in {'write_file', 'patch', 'read_file', 'search_files', 'todo', 'todo_list', 'clarify',
-                        'web_search', 'web_extract', 'vision_analyze'}:
+                        'web_search', 'web_extract', 'vision_analyze', 'session_inspect', 'work_note'}:
             self.partial = True
 
     def before(self, env, path, content, moved_to):
         from tools.environments.local import LocalEnvironment
-        if not self.active or not isinstance(env, LocalEnvironment):
+        if not self.active or isinstance(self.history.project,WatchScope) or not isinstance(env, LocalEnvironment):
             self.partial = True
             return None
         try:
@@ -374,7 +397,8 @@ def record_turn(session):
     try:
         coordinator = manager(server)
         cid = session['_agrippa_conversation']
-        project = project_for(coordinator, cid)
+        project = (WatchScope(session['_agrippa_watch']) if session.get('_agrippa_watch')
+                   else project_for(coordinator, cid))
         recorder = TurnRecorder(History(coordinator.store, project, cid), session['_agrippa_operation'],
                                 session['session_key'])
     except Exception as exc:

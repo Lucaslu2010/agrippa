@@ -214,3 +214,26 @@ def test_pending_call_is_exposed_without_replaying(tmp_path):
         assert [item["id"] for item in export_session(tmp_path / "state.db", imported)["pending_tool_calls"]] == ["uncertain-1"]
     finally:
         db.close()
+
+
+def test_work_notes_cross_profile_import_remaps_session_without_grant(tmp_path):
+    source = SessionDB(db_path=tmp_path / 'notes-a.db')
+    source.create_session('notes', source='guardian', model='test')
+    entry = {'stage':'next','text':'Verify the target first','operation_id':'op','call_id':'call','time_ms':1}
+    source.set_meta('work_note:notes',json.dumps({'entries':[entry],'version':1}))
+    source.set_meta('repair_grant:notes','sensitive-local-rule')
+    source.close()
+    saved=export_session(tmp_path / 'notes-a.db','notes')
+    assert 'sensitive-local-rule' not in json.dumps(saved)
+    target=SessionDB(db_path=tmp_path / 'notes-b.db')
+    try:
+        tip=import_session(target,saved,tmp_path)
+        restored=export_session(tmp_path / 'notes-b.db',tip)
+        control=next(c for c in restored['controls'] if c['kind']=='work_note')
+        assert control['session_id']==tip
+        assert json.loads(control['value'])=={'entries':[entry],'version':1}
+        saved['controls'][0]['value']=json.dumps({'entries':[dict(entry,grant=True)],'version':1})
+        with pytest.raises(ValueError):
+            import_session(target,saved,tmp_path)
+    finally:
+        target.close()

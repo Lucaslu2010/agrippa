@@ -120,6 +120,25 @@ function project(ctx){
       const copy=await pick('Matching copies',copies.files,f=>f.path);
       return file(copy.path,copy.version);
     }],
+    experience:['Review project notes and evidence',async()=>{
+      const owner=ctx.connection.runtimeOwner,id=ctx.s.selectedSessionID;
+      if(!ctx.s.capabilities.memory||!ctx.row?.workspacePath)throw Error('Open a project with memory enabled.');
+      const {items}=await workspace('experience',{action:'list'});
+      if(!items.length)return ui.status('No saved experience for this project.');
+      const item=await pick('Project experience',items,i=>({label:i.title||i.session_id,
+        detail:!i.enabled?'disabled':i.verified?'verified':'needs verification'}));
+      const action=await pick(item.title||'Project experience',['View','Edit','Disable','Delete']);
+      if(action==='View')return ui.view('Experience and source references',item);
+      const params={session_id:item.session_id,version:item.version,action:action.toLowerCase()};
+      if(action==='Edit'){
+        params.text=await ui.ask('Edit note · requires fresh verification',item.text);
+        if(!params.text.trim()||[...params.text].length>1600)throw Error('Enter 1 to 1600 characters.');
+      }else await ui.confirm(action+' this experience?');
+      if(ctx.connection.runtimeOwner!==owner||ctx.s.selectedSessionID!==id||!ctx.s.capabilities.memory)
+        throw Error('Project or permission changed. Reopen /experience.');
+      await workspace('experience',params);
+      ui.status('Project experience updated');
+    }],
     history:['File recovery and undo',async()=>{
       const info=await workspace('history');
       return menu('Recovery history',[

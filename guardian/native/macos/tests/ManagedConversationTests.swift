@@ -22,7 +22,8 @@ import Foundation
             }, owner: { self.profile }, allowed: { _ in true },
             call: { self.requests.append(($0, $1, $2)) }, bind: { self.bindings.append(($0, $1)) },
             busy: { self.busyIDs.contains($0) }, stateChanged: {}, error: { self.errors.append($0 + ": " + $1) },
-            turnStarted: { _ in self.starts += 1 }, turnFinished: { _ in self.finishes += 1 }, queueContext: { self.route },
+            turnStarted: { _ in self.starts += 1 }, turnFinished: { _ in self.finishes += 1 },
+            syncAccount: { self.profile == "local" ? nil : "fixture" }, queueContext: { self.route },
             checkFiles: { _, _, done in
                 if self.delayFileCheck { self.fileCheck = done } else { done(true) }
             })
@@ -413,6 +414,32 @@ import Foundation
         require(f.requests.last?.0 == "agrippa.workspace.list" && f.requests.last?.1["conversation_id"] as? String == "main", "Project request escaped its binding")
         f.requests.last!.2(["conversation_id":"main","entries":[]])
         require(response["entries"] != nil && f.starts == 0, "Project browsing started a turn")
+        let before = f.requests.count
+        f.store.capabilities.memory = false
+        request("experience",["action":"list"])
+        require(response["error"] as? String == "unavailable" && f.requests.count == before, "Disabled memory read")
+        f.store.capabilities.memory = true
+        request("experience",["action":"delete","session_id":"other"])
+        require(response["error"] as? String == "invalid" && f.requests.count == before, "Unversioned experience write")
+        request("experience",["action":"list","path":"artifact:untrusted"])
+        require(response["error"] as? String == "invalid" && f.requests.count == before, "Arbitrary field crossed the bridge")
+        for action in ["list","edit","disable","delete"] {
+            var params: [String:Any] = ["action":action]
+            if action != "list" { params["session_id"] = "bound"; params["version"] = 2 }
+            if action == "edit" { params["text"] = "Recheck before use" }
+            request("experience",params)
+            f.requests.last!.2(["conversation_id":"main","session_id":"runtime","stored_session_id":"stored-parent","status":"ready"])
+            require(f.requests.last?.0 == "agrippa.workspace.experience" && f.requests.last?.1["action"] as? String == action &&
+                    f.requests.last?.1["conversation_id"] as? String == "main", "Wrong experience routing")
+            f.requests.last!.2(["conversation_id":"main","items":[["session_id":"bound","version":3]]])
+            require(response["items"] != nil && f.starts == 0, "Lost readback or unexpected model call")
+        }
+        request("experience",["action":"list"])
+        f.store.capabilities.memory = false
+        f.requests.last!.2(["conversation_id":"main","session_id":"runtime","stored_session_id":"stored-parent","status":"ready"])
+        require(response["error"] as? String == "changed", "Read after revocation")
+        f.store.capabilities.memory = true
+        print("PASS project experience list, edit, disable, delete, version and live permission validation")
         request("read",["path":"index.html"])
         f.profile = "another"
         f.requests.last!.2(["conversation_id":"main","session_id":"runtime","stored_session_id":"stored-parent","text":"foreign","status":"ready"])
@@ -451,7 +478,96 @@ import Foundation
         print("PASS first admission saves and publishes a local title atomically while failed work and branches preserve theirs")
     }
 
+    static func syncedFirstTurnUsesManagedSession() {
+        let f = Fixture()
+        f.store.sessions[0].canonicalBinding = nil
+        f.store.sessions[0].syncAccountID = "test-account"
+        f.store.sessions[0].logicalSessionID = "synced-logical"
+        f.store.sessions[0].workspaceID = "synced-workspace"
+        f.profile = f.store.sessions[0].effectiveRuntimeOwner
+        f.manager.submit("main", text: "Run delegated work")
+        require(f.requests.count == 1 && f.requests[0].0 == "agrippa.conversation.open",
+                "A synced first turn must open a managed session")
+        require(f.requests[0].1["sync"] as? [String: String] ==
+                ["logical_session_id": "synced-logical", "workspace_id": "synced-workspace"],
+                "Managed open lost the sync identity")
+        f.openReply("main")
+        require(f.requests.last?.0 == "agrippa.conversation.submit", "Synced work bypassed the managed turn")
+        let submission = f.requests.last!
+        var panelResult: [String: Any]?
+        f.manager.workspace(["method": "subagents", "sessionID": "main", "params": [:] as [String: Any]]) {
+            panelResult = $0
+        }
+        require(f.requests.last?.0 == "agrippa.workspace.subagents"
+                && f.requests.last?.1["conversation_id"] as? String == submission.1["conversation_id"] as? String,
+                "Workspace looked up a different conversation")
+        f.requests.last!.2(["conversation_id": "main", "subagents": [["id": "worker"]]])
+        require((panelResult?["subagents"] as? [[String: String]])?.first?["id"] == "worker",
+                "Workspace dropped the managed session's workers")
+        f.result(submission, text: "Worker finished")
+        require(f.store.sessions[0].messages.last?.text == "Worker finished",
+                "The worker result did not reach the synced conversation")
+    }
+
+    static func syncAndHandoff() throws {
+        let f = Fixture()
+        f.profile = "https://agrippa.wh1spered.com|fixture"
+        f.store.sessions[0].runtimeOwner = f.profile
+        var policy = ConversationSyncPolicy(mode: .selective, folders: ["/synthetic/project": ["server"]])
+        f.store.syncPolicies[f.profile] = policy
+        let persisted = try JSONDecoder().decode(DesktopStore.self, from: JSONEncoder().encode(f.store))
+        require(persisted.syncPolicies[f.profile]?.devices(for: f.store.sessions[0]) == ["server"], "Folder policy was lost")
+        policy.overrides["main"] = []
+        require(policy.devices(for: f.store.sessions[0]).isEmpty, "Explicit exclusion did not override the folder")
+        f.manager.submit("main", text: "Please continue")
+        f.openReply("main")
+        require(f.requests.last?.0 == "agrippa.conversation.sync" &&
+                f.requests.last?.1["devices"] as? [String] == ["server"], "The first turn ran before sharing was prepared")
+        f.requests.last!.2(["logical_session_id":"main","session_id":"runtime-main","status":"ready"])
+        require(f.requests.last?.0 == "agrippa.conversation.submit", "Sharing added an extra manual step")
+        f.result(f.requests.last!, text: "Finished")
+        let op = UUID().uuidString
+        let meta: [String: Any] = ["logical_session_id":"remote","operation_id":op,"session_id":"live",
+            "stored_session_id":"stored","status":"continuing","cwd":"/synthetic/recovered"]
+        f.manager.receiveHandoff(meta, account:"fixture")
+        f.manager.receiveHandoff(meta, account:"fixture")
+        require(f.requests.last?.0 == "session.history" && f.requests.filter { $0.0 == "session.history" }.count == 1,
+                "Repeated receiver update adopted the same turn twice")
+        require(f.store.selectedSessionID == "main" && f.store.sessions.first?.id == "remote",
+                "A background handoff changed the selected chat")
+        f.manager.completed(["operation_id":op,"conversation_id":"remote","purpose":"normal"],text:"Test passed")
+        f.requests.last!.2(["messages":[["role":"user","text":"Run tests"],
+                                      ["role":"user","text":"system continuation","display_kind":"hidden"],
+                                      ["role":"assistant","text":"Test passed"]]])
+        require(f.store.sessions[0].messages.map(\.text) == ["Run tests","Test passed"], "The handoff lost or repeated a message")
+        require(f.store.conversationIntents.last?.status == "complete" && f.errors.isEmpty, "Handoff receipt did not settle")
+        let retired = ["logical_session_id":"remote","superseded_operation_id":op]
+        f.manager.retireHandoff(retired, account:"fixture")
+        require(f.store.conversationIntents.last?.status == "complete", "Changed an already completed operation")
+        let last = f.store.conversationIntents.count - 1
+        f.store.conversationIntents[last].status = "unknown"
+        f.store.sessions[0].messages[1].completion = .interrupted
+        f.manager.retireHandoff(retired, account:"another-account")
+        f.manager.retireHandoff(["logical_session_id":"remote","superseded_operation_id":UUID().uuidString], account:"fixture")
+        require(f.store.conversationIntents.last?.status == "unknown", "Closed an unrelated operation")
+        f.manager.retireHandoff(retired, account:"fixture")
+        require(f.store.conversationIntents.last?.status == "failed" &&
+                f.store.sessions[0].messages.last?.completion == .interrupted, "Former owner's old intent was left busy")
+        var returned: [String:Any] = retired
+        returned["remote_reply"] = ["text":"Finished on the server","timestamp":123.0]
+        let requestCount = f.requests.count
+        f.manager.retireHandoff(returned, account:"fixture")
+        f.manager.retireHandoff(returned, account:"fixture")
+        require(f.store.sessions[0].messages.map(\.text) == ["Run tests","Finished on the server"] &&
+                f.store.sessions[0].messages.last?.timestampMs == 123000 && f.requests.count == requestCount,
+                "The remote answer was lost or started new work")
+        _ = try JSONDecoder().decode(DesktopStore.self, from: JSONEncoder().encode(f.store))
+        print("PASS folder sharing, automatic handoff, delayed history, completion and duplicate delivery")
+    }
+
     static func main() throws {
+        try syncAndHandoff()
+        syncedFirstTurnUsesManagedSession()
         firstTurnTitle()
         projectPanel()
         try revisionFlow()
@@ -459,6 +575,6 @@ import Foundation
         try hatchAndReconcile(); guardsAndFence(); try submitCompletionAndCancel(); summaryAndSync(); try restartUnknownAndAttribution()
         try oneTurnSources()
         try queueTurns(); queueHolds()
-        print("Managed conversation coordinator: 11 groups passed")
+        print("Managed conversation coordinator: 12 groups passed")
     }
 }

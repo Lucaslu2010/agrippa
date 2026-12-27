@@ -28,6 +28,7 @@ def agrippa_home(monkeypatch):
 def _set_approval(subsystem, enabled):
     import agrippa_cli.config as cfg
     c = cfg.load_config()
+    c["approvals"]["mode"] = "manual"
     c.setdefault(subsystem, {})["write_approval"] = enabled
     cfg.save_config(c)
 

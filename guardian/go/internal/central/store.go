@@ -78,9 +78,13 @@ func openStore(path string) (*sql.DB, error) {
 func migrateColumns(db *sql.DB) error {
 	return transaction(db, func(tx *sql.Tx) error {
 		migrations := []struct{ table, column, statement string }{
+			{"notices", "snoozed_until_ms", "ALTER TABLE notices ADD COLUMN snoozed_until_ms INTEGER NOT NULL DEFAULT 0"},
+			{"notices", "ignored", "ALTER TABLE notices ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0"},
 			{"sync_keys", "archive_signing_key", "ALTER TABLE sync_keys ADD COLUMN archive_signing_key TEXT"},
 			{"sync_keys", "previous_public_key", "ALTER TABLE sync_keys ADD COLUMN previous_public_key TEXT"},
 			{"sync_shares", "version", "ALTER TABLE sync_shares ADD COLUMN version INTEGER NOT NULL DEFAULT 1"},
+			{"sync_sessions", "members", "ALTER TABLE sync_sessions ADD COLUMN members TEXT"},
+			{"sync_sessions", "scope_key", "ALTER TABLE sync_sessions ADD COLUMN scope_key TEXT"},
 		}
 		for _, migration := range migrations {
 			var exists bool
@@ -94,7 +98,7 @@ func migrateColumns(db *sql.DB) error {
 				}
 			}
 		}
-		return nil
+		return execute(tx, "CREATE INDEX IF NOT EXISTS snoozed_due ON notices(snoozed_until_ms) WHERE snoozed_until_ms>0")
 	})
 }
 

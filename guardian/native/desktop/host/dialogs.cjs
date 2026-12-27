@@ -64,10 +64,15 @@ function dialogs(win,t) {
         properties:['showOverwriteConfirmation']});
       if (!result.canceled && result.filePath) await writeFile(result.filePath,body,{mode:0o600});
     },
-    notify(text) {
+    notify(text,onClick) {
       if (Notification.isSupported() && !win.isFocused()) {
         const notice = new Notification({title:'Agrippa',body:text});
-        notice.on('click',()=>{ if (!win.isDestroyed()) { win.show(); win.focus(); } });
+        notice.on('click',()=>{
+          if (win.isDestroyed()) return;
+          win.show();
+          win.focus();
+          if (onClick?.()?.thread) win.webContents.executeJavaScript("openView('chat')").catch(()=>{});
+        });
         notice.show();
       }
     },

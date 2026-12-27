@@ -12,10 +12,24 @@ struct MobileAccount: Codable, Equatable {
 }
 struct MobileDevice: Codable, Identifiable, Equatable {
     let id: String
-    let name: String
+    var name: String
     let online: Bool
     let chat_available: Bool
     let chat_public_key: String?
+    var platform: String?
+    var last_seen_ms: Int64?
+
+    var status: String {
+        if !online {
+            if let ms = last_seen_ms, ms > 0 {
+                let last = Date(timeIntervalSince1970: Double(ms) / 1000)
+                return words("上次在线 ", "Last seen ") + last.formatted(date: .abbreviated, time: .shortened)
+            }
+            return words("离线", "Offline")
+        }
+        if !chat_available { return words("在线 · 未共享", "Online · Sharing off") }
+        return peer == nil ? words("在线 · 不可连接", "Online · Unavailable") : words("可对话", "Chat available")
+    }
 
     var peer: CompanionPeer? {
         guard online, chat_available, let chat_public_key else { return nil }
@@ -77,6 +91,12 @@ protocol MobileTransport {
     func account(_ token: String) async throws -> MobileAccount
     func logout(_ token: String) async throws
     func devices(_ token: String) async throws -> [MobileDevice]
+    func renameDevice(_ id: String, name: String, token: String) async throws
+    func removeDevice(_ id: String, token: String) async throws
+    func notices(cursor: Int64, token: String) async throws -> NoticePage
+    func notice(_ id: String, token: String) async throws -> MobileNotice
+    func readNotice(_ notice: MobileNotice, action: NoticeAction?, token: String) async throws
+    func updatePush(_ id: String, registration: PushRegistration?, token: String) async throws
     func relay(_ envelope: CompanionEnvelope, token: String) async throws -> String
 }
 
@@ -119,12 +139,15 @@ final class AccountClient: MobileTransport {
     }
     deinit { http.invalidateAndCancel() }
 
-    private func request(_ path: String, token: String? = nil, body: Data? = nil) async throws -> Data {
-        var request = URLRequest(url: root.appending(path: "v1/" + path))
+    private func request(_ path: String, token: String? = nil, body: Data? = nil,
+                         method: String? = nil, cursor: Int64? = nil) async throws -> Data {
+        var url = root.appending(path: "v1/" + path)
+        if let cursor { url.append(queryItems: [URLQueryItem(name: "cursor", value: String(cursor))]) }
+        var request = URLRequest(url: url)
+        request.httpMethod = method ?? (body == nil ? "GET" : "POST")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let token { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
         if let body {
-            request.httpMethod = "POST"
             request.httpBody = body
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
@@ -155,6 +178,36 @@ final class AccountClient: MobileTransport {
     func devices(_ token: String) async throws -> [MobileDevice] {
         struct Listing: Decodable { let devices: [MobileDevice] }
         return try JSONDecoder().decode(Listing.self, from: await request("devices", token: token)).devices
+    }
+    func renameDevice(_ id: String, name: String, token: String) async throws {
+        guard UUID(uuidString: id) != nil else { throw ServiceIssue("unavailable") }
+        _ = try await request("devices/" + id, token: token, body: JSONEncoder().encode(["name": name]), method: "PATCH")
+    }
+    func removeDevice(_ id: String, token: String) async throws {
+        guard UUID(uuidString: id) != nil else { throw ServiceIssue("unavailable") }
+        _ = try await request("devices/" + id, token: token, method: "DELETE")
+    }
+    func notices(cursor: Int64, token: String) async throws -> NoticePage {
+        try JSONDecoder().decode(NoticePage.self, from: await request("notices", token: token, cursor: cursor))
+    }
+    func notice(_ id: String, token: String) async throws -> MobileNotice {
+        guard MobileNotice.validID(id) else { throw ServiceIssue("unavailable") }
+        return try JSONDecoder().decode(MobileNotice.self, from: await request("notices/" + id, token: token))
+    }
+    func readNotice(_ notice: MobileNotice, action: NoticeAction?, token: String) async throws {
+        guard MobileNotice.validID(notice.id) else { throw ServiceIssue("unavailable") }
+        struct Body: Encodable {
+            let seq: Int64
+            let action: NoticeAction?
+        }
+        _ = try await request("notices/" + notice.id + "/read", token: token,
+                              body: JSONEncoder().encode(Body(seq: notice.seq, action: action)))
+    }
+    func updatePush(_ id: String, registration: PushRegistration?, token: String) async throws {
+        guard UUID(uuidString: id) != nil else { throw ServiceIssue("unavailable") }
+        _ = try await request("push/installations/" + id, token: token,
+                              body: registration.map { try JSONEncoder().encode($0) },
+                              method: registration == nil ? "DELETE" : "PUT")
     }
     func relay(_ envelope: CompanionEnvelope, token: String) async throws -> String {
         struct Response: Decodable { let payload: String }

@@ -60,7 +60,7 @@ struct AgrippaHarnessConfiguration {
             "  memory: \(store.capabilities.memory)",
             "  skills: \(store.capabilities.skills)",
             "approvals:",
-            "  mode: \(store.preferences.autoMode && !approval.isEmpty ? "smart" : "manual")",
+            "  mode: \(store.preferences.autoMode ? "smart" : "manual")",
             "model:"
         ]
         appendRoute(execution.first, into: &lines, indent: "  ", modelField: "default")
@@ -80,7 +80,7 @@ struct AgrippaHarnessConfiguration {
         // `default`. Using `default` here leaves Smart Approval with no
         // reviewer even though the UI displays a selected route.
         appendRoute(approval.first, into: &lines, indent: "    ", modelField: "model")
-        lines.append("    timeout: 30")
+        lines.append("    timeout: 15")
         let approvalFallbacks = Array(approval.dropFirst())
         if approvalFallbacks.isEmpty { lines.append("    fallback_chain: []") }
         else {

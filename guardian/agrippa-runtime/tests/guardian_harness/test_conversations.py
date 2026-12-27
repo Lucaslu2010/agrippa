@@ -2,6 +2,7 @@
 import copy
 import json
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +14,9 @@ from agrippa_state import SessionDB
 
 
 @pytest.fixture
-def context(tmp_path):
+def context(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path)
+    monkeypatch.setenv('AGRIPPA_HOME', str(tmp_path))
     db = SessionDB(db_path=tmp_path / 'state.db')
     db.create_session('parent-stored', source='guardian', model='synthetic', system_prompt='frozen system',
                       model_config={'provider': 'custom', 'model': 'synthetic', 'base_url': 'http://127.0.0.1:9/v1'})
@@ -167,6 +170,25 @@ def test_summary_requires_completed_exact_child_and_is_delivered_once_on_next_pa
     co.store.finish('parent-next', 'complete'); record.pop('_agrippa_operation')
     co.submit({'conversation_id': 'parent', 'operation_id': 'parent-after', 'text': 'after'})
     assert calls[-1][1]['text'] == 'after'
+
+
+def test_bulk_sharing_and_revocation_do_not_start_agents_for_closed_chats(context):
+    co, _, server, calls = context
+    shared = []
+
+    def adopt(cid, stored, cwd, title, workspace, **kwargs):
+        shared.append((cid, stored, kwargs['devices'], kwargs['runtime_session_id']))
+        return {'status': 'ready'}
+
+    def detach(cid, stored, runtime, **kwargs):
+        shared.append((cid, stored, [], runtime))
+        return {'status': 'local_only'}
+
+    service = SimpleNamespace(adopt=adopt, detach=detach)
+    for peers in (['desktop'], []):
+        co.sync({'conversation_id': 'parent', 'devices': peers}, service)
+        assert shared[-1] == ('parent', 'parent-stored', peers, '')
+    assert not server._sessions and not calls
 
 
 def test_sync_uncertain_enrollment_remains_fenced(context):

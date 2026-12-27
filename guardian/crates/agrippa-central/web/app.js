@@ -16,7 +16,7 @@ const byteLength = text => new TextEncoder().encode(text).length;
 const label = () => ({
   home: t('介绍', 'Overview'), download: t('下载', 'Download'), chat: t('对话', 'Chat'),
   login: t('登录', 'Sign in'), register: t('注册', 'Sign up'), account: t('账户', 'Account'),
-  devices: t('设备', 'Devices')
+  devices: t('设备', 'Devices'), inbox:t('提醒','Alerts')
 });
 let account = null;
 let generation = 0;
@@ -24,7 +24,8 @@ let current = '';
 let afterLogin = 'chat';
 let toastTimer, chat, registration = false, started = false;
 let requestScope = new AbortController();
-const protectedPages = new Set(['account', 'devices', 'chat']);
+const protectedPages = new Set(['account', 'devices', 'chat', 'inbox']);
+const pendingSaves = new Map();
 const path = () => Object.hasOwn(label(), location.hash.slice(1)) ? location.hash.slice(1) : 'home';
 
 function notice(message) {
@@ -41,7 +42,8 @@ function goto(name, replace = false) {
 function resetAccount() {
   account = null;
   registration = false;
-  preferredDevice = undefined;
+  preferredDevice = pendingNotice = undefined;
+  pendingSaves.clear();
   chat?.destroy();
   chat = null;
   requestScope.abort();
@@ -98,7 +100,7 @@ function navigation() {
     : `<a href="#login" class="signin">${label().login}</a><a href="#register" class="button small">${label().register}</a>`;
   el('top').innerHTML = `<div class="nav-wrap">
     <a class="wordmark" href="#home"><img src="/mark.png" width="35" height="35" alt="">Agrippa</a>
-    <nav aria-label="${t('主导航','Main navigation')}">${item('home')}${item('download')}${item('chat')}${account ? item('devices') : ''}</nav>
+    <nav aria-label="${t('主导航','Main navigation')}">${item('home')}${item('download')}${item('chat')}${account ? item('devices') + item('inbox') : ''}</nav>
     <div class="nav-actions"><button class="language" id="language" type="button" aria-label="${t('切换至英文','切换至中文')}">${t('EN','中')}</button>${auth}</div>
   </div>`;
   el('language').onclick = () => {
@@ -223,7 +225,12 @@ async function downloadPage() {
       if (!['desktop','cli'].includes(kind)) continue;
       const arch = platform === 'macos' ? 'arm64' : 'x64';
       const suffix = kind === 'cli' && !legacy ? '-cli' : '';
-      const file = `Agrippa-${packageVersion}-${platform}-${arch}${suffix}.${platform === 'linux' ? 'tar.gz' : 'zip'}`;
+      const installer = entry.format === 'installer';
+      if (installer && (kind !== 'desktop' || platform === 'macos')) continue;
+      if (entry.format && !['archive','installer'].includes(entry.format)) continue;
+      const extension = installer ? (platform === 'linux' ? '-setup.sh' : '-setup.exe') :
+        (platform === 'linux' ? '.tar.gz' : '.zip');
+      const file = `Agrippa-${packageVersion}-${platform}-${arch}${suffix}${extension}`;
       if (file !== entry.file || found.has(file)) continue;
       found.add(file);
       groups[kind].push({...entry,version:packageVersion});
@@ -239,6 +246,10 @@ async function downloadPage() {
         linux:t('x64 · 解压后打开 agrippa，或在目录中运行 ./agrippa。需要图形桌面。','x64 · Extract and open agrippa or run ./agrippa in the folder. Requires a graphical desktop.'),
         macos:t('Apple 芯片 · 解压后将 Agrippa 拖入「应用程序」。预览版未经 Apple 公证，macOS 可能会阻止打开。','Apple silicon · Move Agrippa to Applications. This preview is not notarized and macOS may block it.')
       };
+      if (p.format === 'installer' && platform === 'windows') descriptions.windows =
+        t('x64 · 下载并运行安装程序。此预览版尚无发布者签名。','x64 · Download and run Setup. This preview is unsigned.');
+      if (p.format === 'installer' && platform === 'linux') descriptions.linux =
+        t('x64 · 在终端用 sh 运行下载的安装程序，安装后从应用菜单打开。需要图形桌面。','x64 · Run the downloaded installer with sh in a terminal, then open Agrippa from the applications menu. Requires a graphical desktop.');
       const cli = platform === 'windows' ? '.\\Agrippa.exe' : './agrippa';
       const architecture = platform === 'macos' ? t('Apple 芯片','Apple silicon') : 'x64';
       const description = desktop ? descriptions[platform] : architecture + t(' · 解压后在终端运行',' · Extract and run') + ' <code>' +
@@ -385,7 +396,7 @@ function authPage(signup) {
 function accountLayout(title, html) {
   page.innerHTML = `<div class="wrap content settings">
     <aside><strong class="user">${esc(account.username)}</strong><nav aria-label="${t('账户设置','Account settings')}">
-      ${['account','devices','chat'].map(key => `<a href="#${key}" ${key === current ? 'aria-current="page"' : ''}>${label()[key]}</a>`).join('')}
+      ${['account','devices','chat','inbox'].map(key => `<a href="#${key}" ${key === current ? 'aria-current="page"' : ''}>${label()[key]}</a>`).join('')}
       <button id="logout" type="button">${t('退出登录','Sign out')}</button></nav>
     </aside><section class="account-view"><h1>${title}</h1>${html}</section></div>`;
   el('logout').onclick = async event => {
@@ -403,6 +414,7 @@ function accountLayout(title, html) {
   };
 }
 function modal(title, detail, confirm, onConfirm, input = null) {
+  dialog.classList.remove('remote-settings');
   dialog.innerHTML = `<form id="confirm">
     <h2 id="dialog-title">${esc(title)}</h2><p>${esc(detail)}</p>
     ${input !== null ? `<label for="new-name">${t('设备名称','Device name')}</label><input id="new-name" maxlength="128" required>` : ''}
@@ -515,16 +527,20 @@ function devicesPage() {
         const status = device.online ? available ? t('可对话','Chat available') : t('在线','Online')
           : t(`上次在线 ${when}`,`Last seen ${when}`);
         return `<article class="device">
-          <div><h2>${esc(device.name)}</h2><p>${esc(device.platform)} · <span class="${device.online ? 'online' : ''}">${esc(status)}</span></p>
+          <div><h2><bdi>${esc(device.name)}</bdi> <small class="device-code">${esc(deviceCode(device,devices))}</small></h2><p>${esc(device.platform)} · <span class="${device.online ? 'online' : ''}">${esc(status)}</span></p>
           <details><summary>${t('设备编号','Device ID')}</summary><code>${esc(device.id)}</code></details></div>
-          <div class="row">${available ? `<a href="#chat" data-open-chat="${i}">${t('打开对话','Open chat')}</a>` : ''}
+          <div class="row">${available ? `<a href="#chat" data-open-chat="${i}">${t('打开对话','Open chat')}</a><button class="link" data-device-settings="${i}">${t('设备设置','Settings')}</button>` : ''}
           <button class="link" data-rename="${i}">${t('改名','Rename')}</button>
           <button class="link remove" data-remove="${i}">${t('移除','Remove')}</button></div></article>`;
       }).join('');
       for (const [i, device] of devices.entries()) {
         const url = '/v1/devices/' + encodeURIComponent(device.id);
         const openChat = container.querySelector(`[data-open-chat="${i}"]`);
-        if (openChat) openChat.onclick = () => { preferredDevice = device.id; };
+        if (openChat) {
+          openChat.onclick = () => { preferredDevice = device.id; };
+          container.querySelector(`[data-device-settings="${i}"]`).onclick = () =>
+            remoteSettings(device,deviceCode(device,devices));
+        }
         container.querySelector(`[data-rename="${i}"]`).onclick = () => modal(t('重命名设备','Rename device'),
           device.name, t('保存','Save'), async name => {
             await api(url,'PATCH',{name});
@@ -535,7 +551,8 @@ function devicesPage() {
           t('设备将立即断开连接。设备上的本地文件不会被删除。','The device will disconnect now. Its local files will be preserved.'),
           t('移除设备','Remove device'), async () => {
             await api(url,'DELETE');
-            if (chat?.deviceID === device.id) { chat.destroy(); chat = null; }
+            chat?.forget(device.id);
+            pendingSaves.delete(device.id);
             notice(t('设备已移除。','Device removed.'));
             await refresh();
           });
@@ -551,11 +568,330 @@ function devicesPage() {
   refresh();
 }
 
-let preferredDevice;
+function inboxPage() {
+  accountLayout(t('Heartbeat 提醒','Heartbeat alerts'),`
+    <div class="device-intro">
+      <p class="muted" id="inbox-count" aria-live="polite"></p>
+      <button class="button small secondary" id="reload-inbox">${t('刷新','Refresh')}</button>
+    </div>
+    <p id="inbox-error" class="error" role="alert"></p><div id="inbox-list"></div>`);
+  const count = el('inbox-count'), list = el('inbox-list'), refresh = el('reload-inbox');
+  const labels = {
+    open:t('发现问题','Issue found'), running:t('正在修复','Fixing'), verifying:t('正在验证','Verifying'),
+    blocked:t('需要关注','Needs attention'), resolved:t('已解决','Resolved')
+  };
+  let timer;
+  const signal = requestScope.signal;
+  signal.addEventListener('abort',()=>clearTimeout(timer),{once:true});
+  async function load() {
+    if (!list.isConnected || refresh.disabled) return;
+    clearTimeout(timer);
+    refresh.disabled = true;
+    el('inbox-error').textContent = '';
+    try {
+      const {devices} = await api('/v1/devices');
+      const rows = new Map();
+      let cursor = 0;
+      for (;;) {
+        const batch = await api('/v1/notices?cursor='+cursor);
+        if (!list.isConnected) return;
+        for (const row of batch.notices) {
+          if (devices.some(d=>d.id===row.origin_device_id)) rows.set(row.notice_id,row);
+        }
+        if (!batch.more) break;
+        if (!Number.isSafeInteger(batch.cursor) || batch.cursor<=cursor) throw new Error('invalid_request');
+        cursor = batch.cursor;
+      }
+      const alerts = [...rows.values()].sort((a,b)=>b.updated_at_ms-a.updated_at_ms);
+      const unread = alerts.filter(n=>!n.read_at_ms).length;
+      count.textContent = t(`${alerts.length} 条提醒，${unread} 条未读`,`${alerts.length} ${alerts.length===1?'alert':'alerts'} · ${unread} unread`);
+      const activeKey = list.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+      list.innerHTML = alerts.map((n,i)=>{
+        const owner = devices.find(d=>d.id===n.executor_device_id);
+        const changed = owner && owner.id!==n.origin_device_id;
+        const when = ts=>new Date(ts).toLocaleString(zh?'zh-CN':'en',{dateStyle:'medium',timeStyle:'short'});
+        const canMute=n.status!=='resolved' && !n.ignored;
+        const unavailable = !owner || !n.online || !AgrippaCompanion.available(owner);
+        return `<article class="device heartbeat-notice ${n.read_at_ms ? '' : 'unread'}">
+          <div><small>${n.read_at_ms ? '' : t('未读 · ','Unread · ')}${t('最近更新','Updated')} · ${esc(when(n.updated_at_ms))}</small>
+          <h2>${n.severity==='critical'?t('紧急 · ','Critical · '):''}${esc(labels[n.status] || t('状态更新','Updated'))}</h2>
+          ${n.created_at_ms!==n.updated_at_ms ? `<small>${t('首次发现','First seen')} · ${esc(when(n.created_at_ms))}</small>` : ''}
+          <p>${t('来源','Source')} · <bdi>${esc(n.origin_name)}</bdi> · ${esc(n.device_code)}</p>
+          ${n.ignored ? `<small>${t('已忽略本次','Ignored this occurrence')}</small>` :
+            n.snoozed_until_ms ? `<small>${t('稍后提醒至','Snoozed until')} ${esc(when(n.snoozed_until_ms))}</small>` : ''}
+          ${changed ? `<p>${t('执行设备','Executor')} · <bdi>${esc(owner.name)}</bdi> · ${esc(deviceCode(owner,devices))}</p>` : ''}
+          ${unavailable ? `<small>${t('当前执行设备不可用，请稍后重试。','The current executor is unavailable. Try again later.')}</small>` : ''}</div>
+          <div class="row">
+          <button data-key="open-${esc(n.notice_id)}" data-open-notice="${i}" class="button small" ${unavailable?'disabled':''}>${t('打开对话','Open chat')}</button>
+          ${n.read_at_ms ? '' : `<button data-key="read-${esc(n.notice_id)}" data-read-notice="${i}" class="link">${t('标为已读','Mark as read')}</button>`}
+          ${canMute && !n.snoozed_until_ms ? `<button data-key="snooze-${esc(n.notice_id)}" data-read-notice="${i}" data-action="snooze" class="link">${t('一小时后提醒','Snooze 1h')}</button>` : ''}
+          ${canMute ? `<button data-key="ignore-${esc(n.notice_id)}" data-read-notice="${i}" data-action="ignore" class="link">${t('忽略本次','Ignore this occurrence')}</button>` : ''}</div>
+        </article>`;
+      }).join('') || `<div class="onboard">${t('还没有提醒。可先在设备设置中配置巡检。','No alerts yet. Create a check in your computer settings.')} <a href="#devices">${label().devices}</a></div>`;
+      if (activeKey) [...list.querySelectorAll('[data-key]')].find(b=>b.dataset.key===activeKey)?.focus({preventScroll:true});
+      list.querySelectorAll('[data-open-notice]').forEach(b=>{ b.onclick=()=>{
+        pendingNotice = alerts[Number(b.dataset.openNotice)].notice_id;
+        goto('chat');
+      }; });
+      list.querySelectorAll('[data-read-notice]').forEach(b=>{ b.onclick=async()=>{
+        b.closest('.row').querySelectorAll('[data-read-notice]').forEach(other=>other.disabled=true);
+        const row=alerts[Number(b.dataset.readNotice)];
+        try {
+          await api('/v1/notices/'+encodeURIComponent(row.notice_id)+'/read','POST',{seq:row.seq,action:b.dataset.action});
+          await load();
+        } catch (error) {
+          if (list.isConnected && error.name!=='AbortError') {
+            b.closest('.row').querySelectorAll('[data-read-notice]').forEach(other=>other.disabled=false);
+            el('inbox-error').textContent=errorMessage(error);
+          }
+        }
+      }; });
+    } catch (error) {
+      if (list.isConnected && error.name!=='AbortError') {
+        el('inbox-error').textContent=errorMessage(error);
+        list.replaceChildren();
+        count.textContent='';
+      }
+    } finally {
+      refresh.disabled=false;
+      if (!signal.aborted && !document.hidden) timer=setTimeout(load,30000);
+    }
+  }
+  refresh.onclick=load;
+  load();
+}
+
+function remoteSettings(device,code) {
+  const targetID = device.id;
+  dialog.classList.add('remote-settings');
+  dialog.innerHTML=`<div class="remote-heading"><div><small>${t('设备设置','Computer settings')}</small>
+    <h2 id="dialog-title"><bdi>${esc(device.name)}</bdi> · ${esc(code)}</h2></div>
+    <button type="button" class="link" id="settings-close">${t('关闭','Close')}</button></div>
+    <form id="remote-form"><div id="remote-fields"></div>
+    <footer><p role="status" id="remote-status"></p><div class="row">
+    <button type="button" id="remote-current" class="link" hidden>${t('读取当前设置','Read current settings')}</button>
+    <button type="button" id="remote-read" class="link">${t('重新读取','Reload')}</button>
+    <button id="remote-save" type="submit" class="button" disabled>${t('保存到此电脑','Save to computer')}</button></div></footer></form>`;
+  const form=el('remote-form'), fields=el('remote-fields'), info=el('remote-status');
+  const reload=el('remote-read'), save=el('remote-save'), current=el('remote-current');
+  let settings, editable, capabilities, busy=false;
+  const active=()=>dialog.open && form.isConnected;
+  const block=loading=>{
+    busy=loading;
+    fields.inert=loading;
+    save.disabled=loading || !editable?.length || pendingSaves.has(targetID);
+    reload.disabled=loading;
+    current.hidden=loading || !pendingSaves.has(targetID);
+    reload.textContent=pendingSaves.has(targetID)?t('查询保存结果','Check save result'):t('重新读取','Reload');
+  };
+  const message=err=>({
+    unsupported:t('此电脑尚未开放远程管理，请在电脑上检查权限和版本。','Check remote management permissions and the app version on this computer.'),
+    conflict:t('设置已在其他端更改。请重新读取后再编辑。','Settings changed elsewhere. Reload before editing.'),
+    changed:t('设置已更新。请重新读取。','Settings changed. Reload to continue.'),
+    forbidden:t('此电脑未授权该操作。','This computer has not authorized this action.'),
+    invalid:t('无法保存。请检查巡检地址、间隔和模型。','Could not save. Check the source, schedule and model.'),
+    model:t('请选择可用的模型和推理强度。','Choose a supported model and effort level.'),
+    busy:t('请等待当前任务完成。','Wait for the current task to finish.'),
+    invalid_settings:t('请检查模型、巡检地址和时间设置。','Check the model, source and schedule.'),
+    unknown:t('保存结果未知。请查询结果，勿重复提交。','The save result is unknown. Check before resubmitting.'),
+    offline:t('电脑已离线，未安排自动重试。','The computer is offline. No retry is scheduled.')
+  })[err.message] || errorMessage(err);
+  function showError(err) {
+    if (!active()) return;
+    if (['forbidden','unsupported'].includes(err.message)) fields.replaceChildren();
+    if (['conflict','changed','forbidden','unsupported'].includes(err.message)) editable=[];
+    info.className='error';
+    info.textContent=message(err);
+  }
+  async function connect(action) {
+    const {devices}=await api('/v1/devices');
+    const latest=devices.find(d=>d.id===targetID);
+    if (!latest || !AgrippaCompanion.available(latest)) throw new Error('offline');
+    if (!active()) throw new DOMException('Closed','AbortError');
+    const client=await AgrippaCompanion.connect(latest,api);
+    const list=await client.call({action:'list'},requestScope.signal);
+    if (!active()) throw new DOMException('Closed','AbortError');
+    capabilities=list.capabilities||[];
+    if (!capabilities.includes(action)) throw new Error('unsupported');
+    return client;
+  }
+  function display(result) {
+    if (!active()) return;
+    if (!result?.settings?.revision || !result.settings.values) throw new Error('unknown');
+    settings=result.settings;
+    pendingSaves.delete(targetID);
+    editable=capabilities.includes('settings.patch') ? settings.editable||[] : [];
+    renderRemoteValues(fields,settings,editable);
+    info.className='muted';
+    info.textContent=t('已读取版本 ','Loaded version ')+settings.revision.slice(0,12)+' · '+new Date().toLocaleTimeString();
+  }
+  async function read() {
+    if (busy) return;
+    block(true);
+    const operationID=pendingSaves.get(targetID);
+    info.className='muted';
+    info.textContent=t('正在连接…','Connecting…');
+    try {
+      const client=await connect('settings.read');
+      const request=operationID?{action:'settings.result',operationID}:{action:'settings.read'};
+      display(await client.call(request,requestScope.signal));
+    } catch(err) {
+      if (err.name!=='AbortError') showError(err);
+    } finally { block(false); }
+  }
+  reload.onclick=read;
+  current.onclick=()=>{
+    if (busy || !active() || !confirm(t('上次保存结果仍未知。放弃查询该回执并重新读取当前配置？不会重发更改。','The last save is unconfirmed. Stop checking that receipt and load the current settings? No changes will be resent.'))) return;
+    pendingSaves.delete(targetID);
+    read();
+  };
+  form.onsubmit=async event=>{
+    event.preventDefault();
+    if (!active() || busy || !settings || pendingSaves.has(targetID)) return;
+    block(true);
+    try {
+      const changes=changedRemoteValues(fields,settings,editable);
+      if (!Object.keys(changes).length) {info.textContent=t('没有更改。','No changes.');return;}
+      if (('autoMode' in changes || 'commandReviewerModel' in changes) &&
+          !confirm(t(`确认修改「${device.name} · ${code}」的命令审批设置？`,`Change command approval settings on ${device.name} · ${code}?`))) return;
+      const client=await connect('settings.patch');
+      if (!active()) return;
+      const operationID=crypto.randomUUID();
+      pendingSaves.set(targetID,operationID);
+      let result;
+      try {
+        result=await client.call({action:'settings.patch',operationID,expectedRevision:settings.revision,changes},requestScope.signal);
+      } catch(err) {
+        if (['forbidden','unsupported','invalid_text','invalid_settings','conflict','changed','invalid','model','busy','storage'].includes(err.message)) {
+          if (pendingSaves.get(targetID)===operationID) pendingSaves.delete(targetID);
+          throw err;
+        }
+        if (!active() || err.name==='AbortError') throw err;
+        result=await client.call({action:'settings.result',operationID},requestScope.signal);
+      }
+      display(result);
+    } catch(err) {
+      if (err.name!=='AbortError') showError(pendingSaves.has(targetID) ? new Error('unknown') : err);
+    } finally { block(false); }
+  };
+  el('settings-close').onclick=()=>dialog.close();
+  dialog.showModal();
+  read();
+}
+
+
+function renderRemoteValues(fields,settings,editable) {
+  const {values,models={},efforts=['default','low','medium','high']}=settings;
+  function select(name,title,value,options,allowed=true) {
+    const rows=Object.entries(options);
+    if (value && !Object.hasOwn(options,value)) rows.push([value,value]);
+    return `<label>${title}<select name="${name}" ${allowed?'':'disabled'}>
+      ${rows.map(([key,label])=>`<option value="${esc(key)}" ${key===value?'selected':''}>${esc(label)}</option>`).join('')}
+    </select></label>`;
+  }
+  const strengths=Object.fromEntries(['default',...efforts].map(e=>[e,e]));
+  const keys=[
+    ['singleModel',t('默认模型','Default model'),values.singleModel ? models : {'':t('使用已有顺序','Use configured order'),...models}],
+    ['effort',t('推理强度','Reasoning effort'),strengths],
+    ['commandReviewerModel',t('审批模型','Approval model'),{'':t('无','None'),...models}],
+    ['autoMode',t('审批模式','Approval mode'),{'true':t('自动同意或拒绝','Auto approve or deny'),'false':t('人工审核','Manual review')}],
+    ['notifications',t('桌面通知','Desktop alerts'),{'true':t('开启','On'),'false':t('关闭','Off')}]
+  ];
+  fields.innerHTML=`<p class="muted">${editable.length ? t('只会更新这台电脑。灰色项目未开放远程修改。','Only this computer will change. Disabled fields are read-only.') :
+    t('只读。请在电脑上配置远程管理权限。','Read only. Manage permissions on this computer.')}</p>
+    <div class="remote-grid" id="remote-general">${keys.filter(([key])=>Object.hasOwn(values,key)).map(([key,title,options])=>
+      select(key,title,values[key],options,editable.includes(key))).join('')}</div>`;
+  if (!Object.hasOwn(values,'watches')) return;
+  const allowed=editable.includes('watches');
+  const area=document.createElement('section');
+  area.id='remote-watches';
+  area.innerHTML=`<div class="remote-heading"><h3>Heartbeat</h3>
+    <button type="button" class="link" id="remote-add" ${allowed?'':'hidden'}>＋ ${t('添加巡检','Add check')}</button></div>`;
+  fields.append(area);
+  let watches;
+  try {
+    watches=JSON.parse(values.watches);
+    if (!Array.isArray(watches) || watches.some(w=>!w?.id || typeof w!=='object')) throw new Error();
+  } catch {
+    area.textContent=t('此版本的巡检不支持编辑，已保留原值。','Checks from another version are preserved.');
+    return;
+  }
+  const text=(name,title,value,extra='')=>`<label>${title}<input name="${name}" value="${esc(value)}" ${extra}></label>`;
+  function addWatch(watch,fresh=false) {
+    const row=document.createElement('details');
+    row.open=fresh;
+    row.original=watch;
+    const locked=watch.source && !watch.source.startsWith('https://');
+    row.innerHTML=`<summary>${esc(watch.name || t('新巡检','New check'))}</summary>
+      <fieldset ${allowed?'':'disabled'}>
+        <div class="remote-grid">
+          ${text('name',t('名称','Name'),watch.name,'required maxlength="100"')}
+          ${select('enabled',t('状态','Status'),watch.enabled??'true',{'true':t('已启用','Active'),'false':t('已暂停','Paused')})}
+        </div>
+        ${text('source',locked?t('本机路径','Local path'):'HTTPS URL',watch.source,locked?'disabled':'type="url" required placeholder="https://"')}
+        <div class="remote-grid">
+          ${text('interval',t('间隔或时刻，如 15m、09:00','Interval or time, e.g. 15m or 09:00'),watch.interval,'required')}
+          ${text('timezone',t('时区','Time zone'),watch.timezone,'placeholder="Asia/Singapore"')}
+          ${select('model',t('巡检模型','Monitor model'),watch.model,{'':t('仅检测变化','Detect changes only'),...models},!locked)}
+          ${select('effort',t('推理强度','Reasoning effort'),watch.effort??'default',strengths)}
+          ${text('field',t('关注字段','Field'),watch.field)}
+          ${text('contains',t('检测关键词','Keyword'),watch.contains)}
+          ${text('budget',t('每日调用预算','Daily call limit'),watch.budget,'type="number" min="1" max="288"')}
+          ${text('deadline',t('截止时间','Deadline'),watch.deadline,'placeholder="2027-01-01T10:00:00+08:00"')}
+        </div>
+        <label>${t('检查指令','Instructions')}<textarea name="prompt" rows="3">${esc(watch.prompt)}</textarea></label>
+        <button class="link remove" type="button">${t('删除巡检','Delete check')}</button>
+      </fieldset>`;
+    row.querySelector('button').onclick=()=>{
+      if (fresh || confirm(t('保存设置后会删除此巡检。继续？','Delete this check when settings are saved?'))) {
+        row.remove();
+        area.dataset.edited='yes';
+      }
+    };
+    area.append(row);
+  }
+  watches.forEach(w=>addWatch(w));
+  area.oninput=area.onchange=()=>{area.dataset.edited='yes';};
+  area.querySelector('#remote-add').onclick=()=>{
+    area.dataset.edited='yes';
+    addWatch({id:crypto.randomUUID(),interval:'15m',model:'',effort:'default',prompt:'',enabled:'true'},true);
+    area.lastElementChild.querySelector('input').focus();
+  };
+}
+
+function changedRemoteValues(fields,settings,editable) {
+  const changes={};
+  for (const el of fields.querySelectorAll('#remote-general select')) {
+    if (editable.includes(el.name) && el.value!==settings.values[el.name]) changes[el.name]=el.value;
+  }
+  const area=fields.querySelector('#remote-watches');
+  if (editable.includes('watches') && area?.dataset.edited==='yes') {
+    const watches=[...area.querySelectorAll('details')].map(row=>{
+      const watch={...row.original};
+      for (const el of row.querySelectorAll('[name]')) {
+        if (el.disabled) continue;
+        const value=el.value.trim();
+        if (el.name==='source') {
+          let url;
+          try { url=new URL(value); } catch { throw new Error('invalid_settings'); }
+          if (!value.startsWith('https://') || url.username || url.password || url.port || url.hash) throw new Error('invalid_settings');
+        }
+        if (value || ['model','prompt'].includes(el.name)) watch[el.name]=value;
+        else delete watch[el.name];
+      }
+      if (!watch.name || !watch.source || !watch.interval) throw new Error('invalid_settings');
+      return watch;
+    });
+    changes.watches=JSON.stringify(watches);
+  }
+  return changes;
+}
+
+let preferredDevice, pendingNotice;
 function openChat() {
   chat ??= new AgrippaChat({api, t, esc, errorMessage, notice, page});
-  chat.mount(preferredDevice);
-  preferredDevice = undefined;
+  chat.mount(preferredDevice,pendingNotice ? true : undefined,pendingNotice);
+  preferredDevice = pendingNotice = undefined;
 }
 function render() {
   if (!started) return;
@@ -568,6 +904,7 @@ function render() {
   requestScope.abort();
   requestScope = new AbortController();
   dialog.close();
+  dialog.classList.remove('remote-settings');
   dialog.replaceChildren();
   current = path();
   if (!account && protectedPages.has(current)) {
@@ -585,7 +922,7 @@ function render() {
   page.replaceChildren();
   navigation();
   const renderer = {home: homePage, login: () => authPage(false), register: () => authPage(true),
-    download: downloadPage, account: accountPage, devices: devicesPage, chat: openChat};
+    download: downloadPage, account: accountPage, devices: devicesPage, chat: openChat, inbox: inboxPage};
   renderer[current]();
   page.focus({preventScroll: true});
   window.scrollTo(0,0);
@@ -613,6 +950,7 @@ document.addEventListener('visibilitychange', async () => {
     const active = await api('/v1/me');
     if (account && active.id !== account.id) { resetAccount(); account = active; render(); }
     else if (current === 'chat') chat?.refresh();
+    else if (current === 'inbox') el('reload-inbox')?.click();
   } catch (error) { if (error.name !== 'AbortError') notice(errorMessage(error)); }
 });
 start();

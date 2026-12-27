@@ -91,9 +91,12 @@ def install(server):
             route = None
         from functools import partial
         from guardian_harness.extension_advisory import local_advisory
+        from guardian_harness.conversations import manager
+        from guardian_harness.standby import Standby
         service.configure_extensions(roots, route=route, advisory=partial(local_advisory, home))
+        service.standby = Standby(service, lambda: manager(server))
         service.start()
-        return {'status': 'connected' if service.replica.vault.key_ids() else 'enrollment_required',
+        return {'status': 'connected',
                 'account_id': service.account, 'device_id': service.device}
 
     def disconnect(params):
@@ -111,27 +114,27 @@ def install(server):
                               params.get('messages', []), params.get('workspace_id'))
 
     def sessions(params):
-        service = current()
-        rows = service.backend('session.list', {})['sessions']
-        safe = {'workspace_id', 'owner_device', 'epoch', 'revision', 'lease_expires_at_ms', 'executor', 'runtime_version'}
-        local = {row['logical_session_id']: row for row in service.local_status()}
-        result = []
-        for row in rows:
-            logical = row.get('session_id')
-            entry = {key: row[key] for key in safe if key in row}
-            entry.update({'logical_session_id': logical, 'title': 'Account session', 'status': 'available'})
-            entry.update(local.get(logical, {}))
-            result.append(entry)
-        return {'sessions': result}
+        return {'sessions': current().standby.rows(refresh=True)}
 
     def preview(params):
         return current().recovery_preview(params['logical_session_id'], params['expected_revision'])
 
     def takeover(params):
         service = current()
-        result = service.takeover(params['logical_session_id'], params['cwd'], params.get('expected_revision'))
         from guardian_harness.conversations import manager
-        parent = manager(server).adopt_recovered(params['logical_session_id'], service)
+        from guardian_harness.standby import recovery_directory
+        logical = params['logical_session_id']
+        coordinator = manager(server)
+        cwd = params.get('cwd')
+        if not cwd:
+            if not service.backend('session.get', {'session_id': logical}).get('members'):
+                raise RecoveryBlocked('destination')
+            coordinator.check_recovery(logical, service)
+            cwd = recovery_directory(logical)
+        result = service.takeover(logical, cwd, params.get('expected_revision'))
+        parent = coordinator.adopt_recovered(logical, service)
+        if service.records[logical].get('members'):
+            result.update(cwd=cwd, stored_session_id=service.records[logical]['stored_session_id'])
         if parent:
             result['parent_conversation_id'] = parent
         return result
@@ -215,7 +218,10 @@ def install(server):
         return {'session_id': created['session_id'], 'logical_session_id': created['logical_session_id'],
                 'title': 'Repair extension dependencies', 'status': 'ready', 'revision': None}
 
-    handlers = {'guardian.configure': configure, 'guardian.disconnect': disconnect,
+    from .watch import check as check_watch
+    from . import watch_repair
+    handlers = {'agrippa.watch.check': check_watch, 'guardian.configure': configure, 'guardian.disconnect': disconnect,
+                'agrippa.watch.prepare': watch_repair.prepare, 'agrippa.watch.apply': watch_repair.apply,
                 'guardian.session.create': create, 'guardian.sessions': sessions,
                 'agrippa.recovery.preview': preview, 'guardian.takeover': takeover, 'guardian.status': status,
                 'guardian.repair': repair, 'guardian.enroll': enroll,

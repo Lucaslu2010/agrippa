@@ -28,7 +28,7 @@ const errors = {
   invalid_text:['Text chat accepts up to 16 KB per message.','纯文字对话每条消息最多 16 KB。'],
   paused:['Resume or remove the paused messages first.','请先继续发送或移除队列中暂停的消息。'],
   queue:['The queue is full. Remove a message first.','队列已满，请先移除一条消息。'],
-  sync:['Could not sync. Check your account, device approval and project folder.','同步失败，请检查账号、设备授权和项目文件夹。'],
+  sync:['Could not sync. Check your connection, selected devices and project folder.','同步失败，请检查网络连接、所选设备和项目文件夹。'],
   git:['Install Git and restart Agrippa before syncing a project.','请安装 Git 并重启 Agrippa，再同步项目。'],
   history:['Your project was restored. Some earlier messages could not be displayed. You can continue the conversation.','项目已恢复，部分历史消息暂时无法显示。可以继续对话。'],
   recovery:['Could not restore this snapshot. Refresh sync and check the preview.','无法恢复快照，请刷新同步并检查恢复预览。'],
