@@ -4,11 +4,12 @@ import SwiftUI
 struct AgrippaApp: App {
     @Environment(\.scenePhase) private var phase
     @State private var model: ChatModel
+    @UIApplicationDelegateAdaptor(PushCoordinator.self) private var push
 
     init() {
         #if DEBUG
         if CommandLine.arguments.contains("-agrippa-test-fixture") {
-            _model = State(initialValue: ChatModel(transport: PreviewDesktop(), storage: PreviewStorage()))
+            _model = State(initialValue: ChatModel(transport: PreviewDesktop(multiDevice: CommandLine.arguments.contains("-multi-device")), storage: PreviewStorage()))
             return
         }
         #endif
@@ -31,10 +32,60 @@ struct AgrippaApp: App {
                         } else { ProgressView() }
                     }.padding().task { await model.start() }
                 case .login: LoginView(model: model)
-                case .devices: DevicesView(model: model)
-                case .inbox: Inbox(model: model)
+                case .devices, .inbox, .alerts:
+                    TabView(selection: Binding(get: { model.stage }, set: { model.switchTab($0) })) {
+                        DevicesView(model: model)
+                            .tabItem { Label(words("设备", "Devices"), systemImage: "desktopcomputer") }
+                            .tag(ChatModel.Stage.devices)
+                        Group {
+                            if model.host != nil { Inbox(model: model) }
+                            else {
+                                ContentUnavailableView {
+                                    Label(words("选择目标电脑", "Choose a computer"), systemImage: "bubble.left.and.bubble.right")
+                                } actions: {
+                                    Button(words("查看设备", "View devices")) { model.switchTab(.devices) }
+                                }
+                            }
+                        }
+                        .tabItem { Label(words("对话", "Chats"), systemImage: "bubble.left.and.bubble.right") }
+                        .tag(ChatModel.Stage.inbox)
+                        AlertsView(model: model, push: push)
+                            .tabItem { Label(words("提醒", "Alerts"), systemImage: "bell") }
+                            .badge(model.notices.filter(\.unread).count)
+                            .tag(ChatModel.Stage.alerts)
+                    }
+                    .task(id: model.account?.id) {
+                        await push.bind(model)
+                        await model.refreshNotices()
+                    }
+                    .task(id: phase == .active ? model.stage : .starting) {
+                        guard phase == .active else { return }
+                        switch model.stage {
+                        case .devices: await model.findDevices()
+                        case .alerts:
+                            await model.refreshNotices()
+                            while !Task.isCancelled && model.stage == .alerts && phase == .active {
+                                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                                await model.refreshNotices()
+                            }
+                        default: break
+                        }
+                    }
+                    .onChange(of: phase) {
+                        if phase == .active {
+                            Task {
+                                if model.stage != .alerts { await model.refreshNotices() }
+                                await push.bind(model)
+                            }
+                        }
+                    }
+                    .onChange(of: model.working || model.sending) {
+                        if !model.working && !model.sending { Task { await model.openPendingNotice() } }
+                    }
                 }
             }
+            .onAppear { push.attach(model) }
+            .onChange(of: model.account?.id) { if model.account == nil { push.clearSession() } }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.paper.ignoresSafeArea())
             .tint(.agrippaGreen)
@@ -176,68 +227,6 @@ private struct LoginView: View {
                 Label(words("在官网创建账户", "Create an account on the website"), systemImage: "arrow.up.right")
                     .font(.callout.weight(.medium)).frame(maxWidth: .infinity, minHeight: 44)
             }.accessibilityIdentifier("web-signup")
-        }
-    }
-}
-
-private struct DevicesView: View {
-    let model: ChatModel
-    @State private var picked: String?
-    @State private var signingOut = false
-    private var chosen: MobileDevice? {
-        model.shareable.first { $0.id == picked } ?? model.shareable.first
-    }
-    private func connect() {
-        guard let chosen, !model.working else { return }
-        Task { await model.connect(chosen) }
-    }
-    var body: some View {
-        Welcome {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(words("连接你的电脑", "Connect your computer")).font(.title2.bold())
-                Text(words("选择已登录此账户的在线电脑，查看和继续对话。",
-                           "Choose an online computer signed in to this account to read and continue conversations."))
-                    .foregroundStyle(.secondary)
-            }
-            if let chosen {
-                VStack(alignment: .leading, spacing: 12) {
-                    if model.shareable.count == 1 {
-                        Label(chosen.name, systemImage: "desktopcomputer").font(.headline)
-                    } else {
-                        Picker(words("设备", "Device"), selection: Binding(
-                            get: { chosen.id }, set: { picked = $0 }
-                        )) {
-                            ForEach(model.shareable) { Text($0.name).tag($0.id) }
-                        }.pickerStyle(.menu)
-                    }
-                }.disabled(model.working)
-                PrimaryAction(name: model.working ? words("正在连接", "Connecting") : words("连接并查看对话", "Connect and view chats"),
-                              busy: model.working, id: "connect", action: connect)
-            } else if model.working {
-                ProgressView(words("正在查找设备…", "Looking for devices…"))
-            } else if model.warning == nil {
-                VStack(alignment: .leading, spacing: 8) {
-                    Label(words("没有正在共享的电脑", "No computer is sharing yet"), systemImage: "desktopcomputer").font(.headline)
-                    Text(words("确认电脑已在联网模式下登录此账户，并在「设置 → 连接」中开启网页和移动端对话，然后重新查找。",
-                               "On your computer, sign in to this account in connected mode and check web and mobile chat in Settings → Connection. Then refresh."))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            WarningText(text: model.warning)
-            Button { Task { await model.findDevices() } } label: {
-                Label(words("重新查找", "Refresh devices"), systemImage: "arrow.clockwise").frame(minHeight: 44)
-            }.disabled(model.working).accessibilityIdentifier("find-devices")
-            Divider()
-            HStack {
-                Label(model.account?.username ?? "", systemImage: "person.circle").lineLimit(1).foregroundStyle(.secondary)
-                Spacer()
-                Button(words("退出登录", "Sign out")) { signingOut = true }
-                    .frame(minHeight: 44).accessibilityIdentifier("sign-out")
-            }.font(.callout)
-            .confirmationDialog(words("退出当前账户？", "Sign out of this account?"), isPresented: $signingOut, titleVisibility: .visible) {
-                Button(words("退出登录", "Sign out"), role: .destructive) { Task { await model.logout() } }
-                Button(words("取消", "Cancel"), role: .cancel) {}
-            }
         }
     }
 }

@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const {mkdirSync,readFileSync,statSync} = require('node:fs');
 const {join} = require('node:path');
-const {version} = require('../native/desktop/package.json');
+const {version,cliVersion} = require('../native/desktop/package.json');
 const {randomBytes} = require('node:crypto');
 const {chromium} = require('../agrippa-runtime/node_modules/playwright-core');
 const {fixture} = require('./portal-fixture.cjs');
@@ -33,12 +33,14 @@ mkdirSync(output,{recursive:true});
     await page.locator('.hero').waitFor();
     await shot('home-desktop',1370,912);
     await shot('home-phone',390,844);
-    const files = ['macos-arm64.zip','windows-x64.zip','linux-x64.tar.gz','macos-arm64-cli.zip','windows-x64-cli.zip','linux-x64-cli.tar.gz']
-      .map(suffix=>'Agrippa-'+version+'-'+suffix);
+    const files = ['macos-arm64.zip','windows-x64-setup.exe','linux-x64-setup.sh','macos-arm64-cli.zip','windows-x64-cli.zip','linux-x64-cli.tar.gz']
+      .map((suffix,index)=>'Agrippa-'+(index < 3 ? version : cliVersion)+'-'+suffix);
     const downloads = process.env.AGRIPPA_TEST_DOWNLOADS;
     const release = downloads ? JSON.parse(readFileSync(join(downloads,'releases.json'),'utf8')) : {
       version, packages: ['macos','windows','linux','macos','windows','linux'].map((platform,index) => ({
-        platform, kind:index < 3 ? 'desktop':'cli', file:files[index], bytes:1024*1024*(index+1), sha256:'a'.repeat(64)
+        platform, kind:index < 3 ? 'desktop':'cli', version:index < 3 ? version : cliVersion,
+        format:index === 1 || index === 2 ? 'installer' : 'archive',
+        file:files[index], bytes:1024*1024*(index+1), sha256:'a'.repeat(64)
       })).concat([null, {platform:'linux',file:'other',bytes:1,sha256:'a'.repeat(64)}])
     };
     if (downloads) {

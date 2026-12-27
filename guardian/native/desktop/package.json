@@ -1,8 +1,8 @@
 {
   "name": "agrippa-desktop",
   "productName": "Agrippa",
-  "version": "0.3.1",
-  "cliVersion": "0.3.2",
+  "version": "0.3.4",
+  "cliVersion": "0.3.4",
   "private": true,
   "description": "Agrippa workspace and conversations",
   "main": "host/main.cjs",

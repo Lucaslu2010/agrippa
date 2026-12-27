@@ -38,11 +38,11 @@ _STALL_GUARD_REPEATABLE_SUFFIXES = ("_get_result", "_poll")  # generated / MCP p
 STALL_GUARD_IDENTICAL_CALL_THRESHOLD = 3
 # Repeating multi-call cycles (A,B,A,B,... with identical args AND results) defeat the
 # consecutive streak above — every alternation resets it, so a model replaying the same
-# 2–4 call batch each iteration ran to the budget unflagged (port of can1357/oh-my-pi#10521,
+# batch each iteration ran to the budget unflagged (port of can1357/oh-my-pi#10521,
 # which widened their loop guard from single-call turns to whole tool-call batches).
 # Longest cycle period detected; laps reuse the streak thresholds (notice at
 # STALL_GUARD_IDENTICAL_CALL_THRESHOLD laps, halt at no_progress_block_after laps).
-_STALL_GUARD_MAX_CYCLE_PERIOD = 4
+_STALL_GUARD_MAX_CYCLE_PERIOD = 8
 # History window: enough for block_after laps of the longest cycle plus slack.
 _STALL_GUARD_CYCLE_HISTORY = 64
 # From the 2nd byte-identical repeat the duplicate payload becomes a reference stub; smaller results
@@ -121,6 +121,7 @@ class ToolCallGuardrailConfig:
     warnings_enabled: bool = True
     hard_stop_enabled: bool = False
     non_interactive_hard_stop_enabled: bool = True
+    multimodal_hard_stop_enabled: bool = False
     exact_failure_warn_after: int = 2
     exact_failure_block_after: int = 5
     same_tool_failure_warn_after: int = 3
@@ -142,6 +143,9 @@ class ToolCallGuardrailConfig:
         flags = {name: _as_bool(data.get(name), getattr(d, name)) for name in _BOOL_FIELDS}
         if flags["non_interactive_hard_stop_enabled"] and _is_non_interactive_platform(platform):
             flags["hard_stop_enabled"] = True
+        flags["multimodal_hard_stop_enabled"] = (
+            flags["non_interactive_hard_stop_enabled"] and platform == "subagent"
+        )
 
         def threshold(name: str, section_name: str, key: str) -> int:
             section = data.get(section_name)
@@ -427,7 +431,7 @@ class ToolCallGuardrailController:
         return tool_name not in self.config.mutating_tools and tool_name in self.config.idempotent_tools
 
     def observe_call(
-        self, tool_name: str, args: Mapping[str, Any] | None, result: str | None,
+        self, tool_name: str, args: Mapping[str, Any] | None, result: str | dict | None,
         *, tool_call_id: str = "", failed: bool = False,
     ) -> IdenticalCallObservation:
         """Track consecutive identical calls; return notice + dedupe stub info.
@@ -439,17 +443,25 @@ class ToolCallGuardrailController:
         """
         is_plain_str = isinstance(result, str)
         signature = ToolCallSignature.from_call(tool_name, _coerce_args(args))
-        result_hash = _result_hash(result) if is_plain_str else ""
+        result_hash = None
+        if is_plain_str:
+            result_hash = _result_hash(result)
+        elif isinstance(result, dict) and result.get("_multimodal") is True:
+            content = result.get("content")
+            if isinstance(content, list) and content:
+                result_hash = "media:" + _sha256(_canonical_json(content))
 
-        if is_plain_str and (signature, result_hash) == (self._identical_streak_sig, self._identical_streak_result_hash):
+        if result_hash is not None and (signature, result_hash) == (self._identical_streak_sig, self._identical_streak_result_hash):
             self._identical_streak_count += 1
         else:
-            # New streak; non-string (multimodal) results never form one.
-            self._identical_streak_sig = signature if is_plain_str else None
+            self._identical_streak_sig = signature if result_hash is not None else None
             self._identical_streak_result_hash = result_hash
-            self._identical_streak_count = 1 if is_plain_str else 0
+            self._identical_streak_count = int(result_hash is not None)
             self._identical_streak_first_call_id = tool_call_id or ""
         count = self._identical_streak_count
+        halt_enabled = self.config.hard_stop_enabled or (
+            not is_plain_str and result_hash is not None and self.config.multimodal_hard_stop_enabled
+        )
 
         notice = None
         if not is_stall_guard_repeatable(tool_name) and count >= STALL_GUARD_IDENTICAL_CALL_THRESHOLD:
@@ -457,21 +469,21 @@ class ToolCallGuardrailController:
             # The no-progress BLOCK in before_call only covers idempotent_tools; this streak
             # is tool-agnostic, so with hard stops on, halt at the same threshold (a model
             # replaying a successful `terminal` call otherwise runs to the budget).
-            if self.config.hard_stop_enabled and count >= self.config.no_progress_block_after and self._halt_decision is None:
+            if halt_enabled and count >= self.config.no_progress_block_after and self._halt_decision is None:
                 self._decide("halt", "identical_call_streak_halt", tool_name, count, signature)
 
         # Batch-cycle detection (oh-my-pi#10521): a repeating multi-call cycle resets the
         # consecutive streak on every alternation, so check the call history for a period-p lap.
-        if is_plain_str:
+        if result_hash is not None:
             self._call_history.append((signature, result_hash, is_stall_guard_repeatable(tool_name)))
         else:
             self._call_history.clear()
-        if notice is None and is_plain_str:
+        if notice is None and result_hash is not None:
             cycle = self._detect_identical_cycle()
             if cycle is not None:
                 period, laps = cycle
                 notice = _IDENTICAL_CYCLE_NOTICE.format(count=laps, period=period, tool_name=tool_name)
-                if self.config.hard_stop_enabled and laps >= self.config.no_progress_block_after and self._halt_decision is None:
+                if halt_enabled and laps >= self.config.no_progress_block_after and self._halt_decision is None:
                     self._decide("halt", "identical_cycle_halt", tool_name, laps, signature, period=period)
 
         stub = None

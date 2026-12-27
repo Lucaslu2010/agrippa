@@ -830,6 +830,22 @@ class TestBackgroundReviewDeleteGate:
     (surfaced via /memory pending) instead of silently dropped — the fork's own review
     summary is never published back."""
 
+    @pytest.fixture(autouse=True)
+    def manual_consolidation(self, monkeypatch):
+        monkeypatch.setattr("tools.approval_context._get_approval_mode", lambda: "manual")
+
+    def test_remove_not_queued_in_auto(self, store, monkeypatch):
+        monkeypatch.setattr("tools.approval_context._get_approval_mode", lambda: "smart")
+        monkeypatch.setattr("tools.write_approval.stage_write", lambda *_a, **_k: pytest.fail("Auto queued a write"))
+        store.add("memory", "retain this rule")
+        token = set_current_write_origin("background_review")
+        try:
+            result = json.loads(memory_tool(action="remove", old_text="retain this rule", store=store))
+        finally:
+            reset_current_write_origin(token)
+        assert result["success"] is False and not result.get("staged")
+        assert "retain this rule" in store._entries_for("memory")
+
     def test_remove_staged_not_applied(self, store, tmp_path, monkeypatch):
         monkeypatch.setenv("AGRIPPA_HOME", str(tmp_path))
         store.add("memory", "never create records without permission")

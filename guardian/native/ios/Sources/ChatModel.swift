@@ -7,6 +7,12 @@ func words(_ chinese: String, _ english: String) -> String {
 
 func message(for error: Error) -> String {
     switch (error as? ServiceIssue)?.error {
+    case "unsupported": return words("请在电脑上开启远程管理，或升级桌面端。", "Enable remote management on the computer or update its app.")
+    case "forbidden": return words("该电脑未授予此权限。", "This computer hasn't granted this permission.")
+    case "conflict": return words("设置已更新，请重新读取再编辑。", "Settings changed. Reload before editing.")
+    case "invalid", "invalid_settings": return words("电脑未接受这些设置。请检查来源、模型及时间。", "Computer rejected these settings. Check the source, model and schedule.")
+    case "unknown": return words("尚未确认是否保存。请先查询结果。", "Save not confirmed. Check the result before retrying.")
+    case "push_unavailable": return words("服务器尚未开启推送，站内提醒仍可用。", "Push is unavailable on this server. You can still check Alerts.")
     case "agent_disabled": return words("请在电脑连接设置中开启远程智能体。", "Enable remote agent access in Connection settings on your computer.")
     case "desktop_required": return words("请在电脑上查看完整请求。", "Review the full request on your computer.")
     case "expired": return words("登录已过期，请重新登录。", "Your session expired. Sign in again.")
@@ -28,10 +34,11 @@ func message(for error: Error) -> String {
 
 @MainActor @Observable
 final class ChatModel {
-    enum Stage { case starting, login, devices, inbox }
+    enum Stage { case starting, login, devices, inbox, alerts }
     private(set) var stage: Stage = .starting
     private(set) var account: MobileAccount?
     private(set) var devices: [MobileDevice] = []
+    private(set) var directoryVersion = 0
     private(set) var host: MobileDevice?
     private(set) var threads: [CompanionThread] = []
     private(set) var more = false
@@ -44,8 +51,22 @@ final class ChatModel {
     private(set) var refreshing = false
     private(set) var warning: String?
     private(set) var jump = 0
-    private var drafts: [String: String] = [:]
-    private var retries: [String: (id: String, text: String, action: String)] = [:]
+    private struct DraftKey: Hashable {
+        let account: String
+        let device: String
+        let thread: String
+    }
+    private var drafts: [DraftKey: String] = [:]
+    private var retries: [DraftKey: (id: String, text: String, action: String)] = [:]
+    private(set) var notices: [MobileNotice] = []
+    private(set) var loadingAlerts = false
+    private(set) var noticeWarning: String?
+    private var noticeRefreshID = UUID()
+    private var pendingNoticeID: String?
+    private var noticeThreads = Set<DraftKey>()
+    private var pendingChanges: [String: String] = [:]
+    private(set) var capabilities = Set<String>()
+    var isNotice: Bool { current?.noticeID != nil || noticeThreads.contains(threadID) }
     private(set) var agentEnabled = false
     private(set) var interaction: CompanionInteraction?
     var useAgent = false
@@ -62,11 +83,40 @@ final class ChatModel {
     }
 
     var shareable: [MobileDevice] { devices.filter { $0.peer != nil } }
-    private var threadID: String { current?.id ?? "" }
+    private var threadID: DraftKey {
+        DraftKey(account: account?.id ?? "", device: host?.id ?? "", thread: current?.id ?? "")
+    }
+    func deviceLabel(_ device: MobileDevice) -> String {
+        let id = device.id.uppercased()
+        let length = [4, 8].first { size in
+            !devices.contains { $0.id != device.id && $0.id.uppercased().prefix(size) == id.prefix(size) }
+        } ?? id.count
+        return device.name + " · " + id.prefix(length)
+    }
+    private func updateDevices(_ fresh: [MobileDevice]) {
+        let valid = Set(fresh.map(\.id))
+        drafts = drafts.filter { valid.contains($0.key.device) }
+        retries = retries.filter { valid.contains($0.key.device) }
+        noticeThreads = noticeThreads.filter { valid.contains($0.device) }
+        pendingChanges = pendingChanges.filter { valid.contains($0.key) }
+        if devices.contains(where: { !valid.contains($0.id) }) {
+            cancelNoticeRefresh()
+            notices.removeAll { !valid.contains($0.origin_device_id) }
+        }
+        devices = fresh
+        directoryVersion += 1
+        if let host {
+            if let updated = fresh.first(where: { $0.id == host.id && $0.peer != nil }) {
+                self.host = updated
+            } else {
+                clearChat()
+            }
+        }
+    }
     var draft: String {
         get { drafts[threadID, default: ""] }
         set {
-            guard !sending else { return }
+            guard !sending, stage == .inbox, host != nil else { return }
             drafts[threadID] = newValue
             if retries[threadID]?.text != newValue.trimmingCharacters(in: .whitespacesAndNewlines) {
                 retries[threadID] = nil
@@ -75,7 +125,8 @@ final class ChatModel {
     }
     var retry: Bool { retries[threadID] != nil }
     var canSend: Bool {
-        stage == .inbox && !sending && current?.busy != true &&
+        stage == .inbox && host?.peer != nil && !sending && !working && current?.busy != true &&
+        (!isNotice || agentMode) &&
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         (current == nil || !lines.isEmpty)
     }
@@ -139,8 +190,12 @@ final class ChatModel {
         do {
             let result = try await transport.devices(token)
             guard generation == epoch else { return }
-            devices = result
-            if shareable.count == 1, let desktop = shareable.first {
+            updateDevices(result)
+            if pendingNoticeID != nil {
+                stage = .alerts
+                working = false
+                await openPendingNotice()
+            } else if result.count == 1, let desktop = shareable.first {
                 try await open(desktop, epoch: epoch)
             } else { stage = .devices }
         } catch {
@@ -152,6 +207,12 @@ final class ChatModel {
 
     private func reset() {
         disconnect()
+        cancelNoticeRefresh()
+        notices = []
+        noticeWarning = nil
+        pendingNoticeID = nil
+        noticeThreads.removeAll()
+        pendingChanges = [:]
         devices = []
         account = nil
         token = ""
@@ -173,29 +234,64 @@ final class ChatModel {
     }
     func disconnect() {
         invalidate()
+        drafts = [:]
+        retries = [:]
+        clearChat()
+        stage = .devices
+    }
+    private func clearChat() {
         host = nil
         current = nil
         threads = []
         lines = []
-        drafts = [:]
-        retries = [:]
+        capabilities = []
         agentEnabled = false
         useAgent = false
         interaction = nil
         before = nil
         reading = false
         more = false
-        stage = .devices
     }
+
+    func switchTab(_ tab: Stage) {
+        guard account != nil, !sending, !working, stage != tab,
+              [.inbox, .devices, .alerts].contains(tab) else { return }
+        invalidate()
+        stage = tab
+    }
+
+    func manage(_ device: MobileDevice, newName: String?) async {
+        guard stage == .devices, !working, devices.contains(device) else { return }
+        working = true
+        warning = nil
+        let epoch = generation
+        defer { if epoch == generation { working = false } }
+        do {
+            if let name = newName {
+                let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, trimmed.utf8.count <= 128 else { throw ServiceIssue("invalid_text") }
+                try await transport.renameDevice(device.id, name: trimmed, token: token)
+            } else {
+                try await transport.removeDevice(device.id, token: token)
+                guard generation == epoch else { return }
+                updateDevices(devices.filter { $0.id != device.id })
+            }
+            guard generation == epoch else { return }
+            let updated = try await transport.devices(token)
+            guard generation == epoch else { return }
+            updateDevices(updated)
+        } catch { fail(error, at: epoch) }
+    }
+
     func findDevices() async {
-        guard stage == .devices, !working else { return }
+        guard (stage == .devices || stage == .inbox && host == nil), !working else { return }
         working = true
         warning = nil
         let epoch = generation
         defer { if epoch == generation { working = false } }
         do {
             let result = try await transport.devices(token)
-            if generation == epoch { devices = result }
+            if generation == epoch { updateDevices(result) }
         } catch { fail(error, at: epoch) }
     }
     private func exchange(_ request: CompanionRequest, with device: MobileDevice) async throws -> CompanionReply {
@@ -215,9 +311,10 @@ final class ChatModel {
             guard generation == epoch else { throw CancellationError() }
             let fresh = try await transport.devices(token)
             guard generation == epoch else { throw CancellationError() }
-            devices = fresh
+            updateDevices(fresh)
             guard let updated = shareable.first(where: { $0.id == host.id }) else {
-                disconnect()
+                invalidate()
+                stage = .devices
                 warning = message(for: issue)
                 throw CancellationError()
             }
@@ -234,7 +331,9 @@ final class ChatModel {
         guard epoch == generation else { return }
         if let error = result.error { throw ServiceIssue(error) }
         guard let list = result.threads else { throw ServiceIssue("invalid_response") }
+        clearChat()
         host = device
+        capabilities = Set(result.capabilities ?? [])
         agentEnabled = result.agentEnabled == true
         threads = list
         more = result.more == true
@@ -242,7 +341,8 @@ final class ChatModel {
     }
 
     func connect(_ device: MobileDevice) async {
-        guard stage == .devices, !working, shareable.contains(device) else { return }
+        guard stage == .devices || stage == .inbox && host == nil, !working, shareable.contains(device) else { return }
+        invalidate()
         working = true
         warning = nil
         let epoch = generation
@@ -275,8 +375,10 @@ final class ChatModel {
             let result = try await call(CompanionRequest(action: "list", offset: moreThreads ? threads.count : 0))
             guard epoch == generation else { return }
             guard let page = result.threads else { throw ServiceIssue("invalid_response") }
+            capabilities = Set(result.capabilities ?? [])
             agentEnabled = result.agentEnabled == true
             if !agentEnabled { interaction = nil; useAgent = false }
+            else if isNotice { useAgent = true }
             let incoming = Set(page.map(\.id))
             if moreThreads {
                 let existing = Set(threads.map(\.id))
@@ -398,6 +500,7 @@ final class ChatModel {
         sending = true
         let identifier = retries[threadID]?.id ?? UUID().uuidString.lowercased()
         let action = retries[threadID]?.action ?? (agentMode ? "agent.send" : current?.chat == false ? "continue" : "send")
+        guard !isNotice || action == "agent.send" else { return }
         retries[threadID] = (identifier, text, action)
         let request = CompanionRequest(action: action,
                                        session: current?.id, revision: current?.revision,
@@ -414,5 +517,214 @@ final class ChatModel {
             sending = false
             await select(next)
         } catch { fail(error, at: epoch) }
+    }
+}
+
+extension ChatModel {
+    func checkingSave(for id: String) -> Bool { pendingChanges[id] != nil }
+
+    private func settingsPeerIsCurrent(_ device: MobileDevice) -> Bool {
+        // Last-seen and display metadata may change while the sheet is open.
+        shareable.contains { $0.id == device.id && $0.chat_public_key == device.chat_public_key }
+    }
+
+    func settingsAvailable(on device: MobileDevice) async throws -> Bool {
+        let list = try await settingsReply(CompanionRequest(action: "list"), on: device)
+        return list.capabilities?.contains("settings.read") == true
+    }
+
+    private func settingsReply(_ request: CompanionRequest, on device: MobileDevice) async throws -> CompanionReply {
+        let epoch = generation
+        guard settingsPeerIsCurrent(device), !token.isEmpty else { throw ServiceIssue("offline") }
+        do {
+            let reply = try await exchange(request, with: device)
+            guard epoch == generation, settingsPeerIsCurrent(device) else { throw CancellationError() }
+            if let code = reply.error { throw ServiceIssue(code) }
+            return reply
+        } catch {
+            if error as? ServiceIssue == ServiceIssue("expired") { fail(error, at: epoch) }
+            throw error
+        }
+    }
+
+    func loadSettings(on device: MobileDevice, reread: Bool = false) async throws -> CompanionSettings {
+        if !reread, pendingChanges[device.id] != nil { return try await lookupSave(on: device) }
+        let oldOperation = pendingChanges[device.id]
+        let list = try await settingsReply(CompanionRequest(action: "list"), on: device)
+        guard let access = list.capabilities, access.contains("settings.read") else { throw ServiceIssue("unsupported") }
+        let reply = try await settingsReply(CompanionRequest(action: "settings.read"), on: device)
+        guard let settings = reply.settings else { throw ServiceIssue("invalid_response") }
+        if reread && pendingChanges[device.id] == oldOperation { pendingChanges[device.id] = nil }
+        if access.contains("settings.patch") { return settings }
+        return CompanionSettings(revision: settings.revision, values: settings.values, models: settings.models,
+                                 editable: [], efforts: settings.efforts)
+    }
+
+    func saveSettings(on device: MobileDevice, current: CompanionSettings,
+                      changes: [String:String]) async throws -> CompanionSettings {
+        guard pendingChanges[device.id] == nil else { throw ServiceIssue("unknown") }
+        guard !changes.isEmpty, changes.keys.allSatisfy(current.editable.contains),
+              settingsPeerIsCurrent(device) else { throw ServiceIssue("forbidden") }
+        let operation = UUID().uuidString.lowercased()
+        pendingChanges[device.id] = operation
+        do {
+            let request = CompanionRequest(action: "settings.patch", operationID: operation,
+                                           expectedRevision: current.revision, changes: changes)
+            let result = try await settingsReply(request, on: device)
+            guard let saved = result.settings else { throw ServiceIssue("unknown") }
+            pendingChanges[device.id] = nil
+            return saved
+        } catch {
+            guard pendingChanges[device.id] == operation else { throw error }
+            if let issue = error as? ServiceIssue,
+               ["conflict","forbidden","unsupported","changed","invalid_text","invalid_settings","invalid","model","busy","desktop_required","storage"].contains(issue.error) {
+                pendingChanges[device.id] = nil
+                throw error
+            }
+            if error is CancellationError { throw error }
+            return try await lookupSave(on: device)
+        }
+    }
+
+    private func lookupSave(on device: MobileDevice) async throws -> CompanionSettings {
+        guard let operation = pendingChanges[device.id] else { throw ServiceIssue("unknown") }
+        let reply = try await settingsReply(CompanionRequest(action: "settings.result", operationID: operation), on: device)
+        guard let saved = reply.settings else { throw ServiceIssue("unknown") }
+        pendingChanges[device.id] = nil
+        return saved
+    }
+
+    private func cancelNoticeRefresh() {
+        noticeRefreshID = UUID()
+        loadingAlerts = false
+    }
+
+    func refreshNotices() async {
+        guard account != nil, !loadingAlerts else { return }
+        let request = UUID()
+        noticeRefreshID = request
+        loadingAlerts = true
+        defer { if noticeRefreshID == request { loadingAlerts = false } }
+        do {
+            var cursor: Int64 = 0
+            var snapshot: [String:MobileNotice] = [:]
+            repeat {
+                let page = try await transport.notices(cursor: cursor, token: token)
+                guard noticeRefreshID == request else { return }
+                for item in page.notices where item.seq >= snapshot[item.id]?.seq ?? 0 {
+                    snapshot[item.id] = item
+                }
+                guard page.more else { break }
+                guard page.cursor > cursor else { throw ServiceIssue("invalid_response") }
+                cursor = page.cursor
+            } while !Task.isCancelled
+            guard !Task.isCancelled else { return }
+            notices = snapshot.values.sorted { ($0.updated_at_ms, $0.id) > ($1.updated_at_ms, $1.id) }
+            noticeWarning = nil
+        } catch {
+            guard noticeRefreshID == request, !Task.isCancelled else { return }
+            if error as? ServiceIssue == ServiceIssue("expired") { fail(error, at: generation) }
+            else { noticeWarning = message(for: error) }
+        }
+    }
+
+    func markRead(_ item: MobileNotice, action: NoticeAction? = nil) async {
+        let accountToken = token
+        guard !accountToken.isEmpty, item.unread || action != nil else { return }
+        do {
+            try await transport.readNotice(item, action: action, token: accountToken)
+            guard accountToken == token else { return }
+            cancelNoticeRefresh()
+            if action != nil {
+                await refreshNotices()
+                return
+            }
+            if let i = notices.firstIndex(where: { $0.id == item.id && $0.seq == item.seq }) {
+                notices[i].read_at_ms = Int64(Date().timeIntervalSince1970 * 1000)
+            }
+        } catch {
+            guard token == accountToken else { return }
+            if error as? ServiceIssue == ServiceIssue("expired") { fail(error, at: generation) }
+            else { noticeWarning = message(for: error) }
+        }
+    }
+
+    func receiveNotice(_ id: String) async {
+        guard MobileNotice.validID(id) else { return }
+        pendingNoticeID = id
+        await openPendingNotice()
+    }
+
+    func openPendingNotice() async {
+        guard let id = pendingNoticeID, account != nil, !sending, !working else { return }
+        pendingNoticeID = nil
+        invalidate()
+        let epoch = generation
+        stage = .alerts
+        working = true
+        defer { if generation == epoch { working = false } }
+        do {
+            // The notification supplies an opaque ID only. Resolve it again even when a single desktop is online.
+            let item = try await transport.notice(id, token: token)
+            guard epoch == generation else { return }
+            guard item.id == id else { throw ServiceIssue("unavailable") }
+            let fresh = try await transport.devices(token)
+            guard epoch == generation else { return }
+            updateDevices(fresh)
+            guard devices.contains(where: { $0.id == item.origin_device_id }) else { throw ServiceIssue("unavailable") }
+            guard item.online, let target = shareable.first(where: { $0.id == item.executor_device_id }) else {
+                throw ServiceIssue("offline")
+            }
+            let list = try await exchange(CompanionRequest(action: "list"), with: target)
+            guard epoch == generation else { return }
+            if let error = list.error { throw ServiceIssue(error) }
+            guard list.capabilities?.contains("notice.open") == true else { throw ServiceIssue("unsupported") }
+            let request = CompanionRequest(action: "notice.open", session: item.logical_session_id,
+                                           noticeID: item.id, issueID: item.issue_id)
+            let response = try await exchange(request, with: target)
+            guard epoch == generation else { return }
+            if let error = response.error { throw ServiceIssue(error) }
+            guard let thread = response.thread, !thread.chat, thread.noticeID == nil || thread.noticeID == id else {
+                throw ServiceIssue("unavailable")
+            }
+            let latest = try await transport.notice(id, token: token)
+            guard generation == epoch else { return }
+            guard latest.id == id, latest.executor_device_id == target.id, latest.epoch == item.epoch,
+                  latest.issue_id == item.issue_id else { throw ServiceIssue("changed") }
+            clearChat()
+            host = target
+            threads = [thread] + (list.threads ?? []).filter { $0.id != thread.id }
+            more = list.more == true
+            capabilities = Set(list.capabilities ?? [])
+            agentEnabled = list.agentEnabled == true
+            noticeThreads.insert(DraftKey(account: account?.id ?? "", device: target.id, thread: thread.id))
+            stage = .inbox
+            working = false
+            let receiptToken = token
+            await select(thread)
+            if receiptToken == token && current?.id == thread.id && host?.id == target.id && !lines.isEmpty {
+                await markRead(item)
+            }
+        } catch {
+            guard generation == epoch else { return }
+            if ["unavailable", "forbidden"].contains((error as? ServiceIssue)?.error ?? "") {
+                cancelNoticeRefresh()
+                notices.removeAll { $0.id == id }
+                if current?.noticeID == id { clearChat() }
+            }
+            fail(error, at: epoch)
+        }
+    }
+
+    func updatePush(_ installation: String, registration: PushRegistration?) async throws {
+        guard account != nil else { throw ServiceIssue("expired") }
+        let accountToken = token
+        do {
+            try await transport.updatePush(installation, registration: registration, token: accountToken)
+            guard token == accountToken else { throw CancellationError() }
+        } catch {
+            if token == accountToken, error as? ServiceIssue == ServiceIssue("expired") { fail(error, at: generation) }
+            throw error
+        }
     }
 }

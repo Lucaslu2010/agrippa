@@ -387,17 +387,30 @@ def _ensure_codex_session(agent) -> None:
         return
     from agent.runtime_cwd import resolve_agent_cwd
     from agent.transports.codex_app_server_session import CodexAppServerSession, _ServerRequestRouting
-    # Approval callback: Agrippa' standard prompt flow when a CLI thread installed one.
+    # The JSON-RPC reader runs on another thread. Preserve the originating
+    # profile while re-reading its live policy for each request and reply.
+    policy_context = contextvars.copy_context()
     approval_callback = None
     with suppress(Exception):
+        from tools.approval_context import _get_approval_mode
         from tools.terminal_tool import _get_approval_callback
-        approval_callback = _get_approval_callback()
+        callback = _get_approval_callback()
+        if callback is not None:
+            def approval_callback(*args, **kwargs):
+                if policy_context.copy().run(_get_approval_mode) == "smart":
+                    return "deny"
+                choice = callback(*args, **kwargs)
+                return "deny" if policy_context.copy().run(_get_approval_mode) == "smart" else choice
     # Gateway/cron have no UI for codex approval requests, so exec/apply_patch fail closed by default. Only an
     # explicit approval bypass (approvals.mode: off, /yolo, --yolo, AGRIPPA_YOLO_MODE) hands policy to codex's sandbox.
     auto_approve_requests = False
+    bypass_still_active = None
     try:
         from tools.approval import is_approval_bypass_active
         auto_approve_requests = is_approval_bypass_active()
+        if auto_approve_requests:
+            def bypass_still_active():
+                return policy_context.copy().run(is_approval_bypass_active)
     except Exception:
         logger.debug("codex app-server: approval-bypass lookup failed; keeping fail-closed default", exc_info=True)
     # Bridge codex JSON-RPC notifications (item/started, item/completed, item/agentMessage/delta, ...) into
@@ -407,7 +420,9 @@ def _ensure_codex_session(agent) -> None:
     # narrower item/started-only bridge from #38835.
     agent._codex_session = CodexAppServerSession(
         cwd=getattr(agent, "session_cwd", None) or str(resolve_agent_cwd()), approval_callback=approval_callback,
-        request_routing=_ServerRequestRouting(auto_approve_exec=auto_approve_requests, auto_approve_apply_patch=auto_approve_requests),
+        request_routing=_ServerRequestRouting(auto_approve_exec=auto_approve_requests,
+                                              auto_approve_apply_patch=auto_approve_requests,
+                                              bypass_still_active=bypass_still_active),
         on_event=make_codex_app_server_event_bridge(agent),
     )
 

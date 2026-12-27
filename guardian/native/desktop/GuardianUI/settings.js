@@ -5,10 +5,10 @@ let modelSearch = '';
 function settings() {
   const settingsSections = [
     ['connection', tr("Connection")], ['providers', tr("Model providers")], ['models', tr("Model routing")],
-    ['agent', tr("Agent & extensions")], ['appearance', tr("Appearance")],
+    ['heartbeat', localText('Heartbeat','主动巡检')], ['agent', tr("Agent & extensions")], ['appearance', tr("Appearance")],
   ];
   const section = settingsSections.find(([id]) => id === settingTab) || settingsSections[0];
-  const pages = { connection: connectionSettings, providers, models, agent: agentSettings, appearance };
+  const pages = { heartbeat: heartbeatSettings, connection: connectionSettings, providers, models, agent: agentSettings, appearance };
   return `<main class="workspace settings-workspace">
     <header class="workspace-header">${sidebarToggle()}<strong>${tr("Settings")}</strong>${uiButton(tr("Back to conversation"), 'openView', ['chat'], 'secondary')}</header>
     <div class="settings-layout">
@@ -75,9 +75,73 @@ function connectionSettings() {
     <p class="scope-note"><strong>${tr("Local only is not a network ban.")}</strong> ${tr("Separately configured remote model APIs remain available in either mode. Agrippa sign-in is independent of model-provider authentication.")}</p>
     <p class="caption">${localText('Switching keeps your chats, running tasks and pending requests in their original profile. Switch back to see replies or answer a request.', '切换模式后，对话和待处理的请求会保留在原模式下，运行中的任务会继续。切换回来即可查看回复或处理请求。')}</p>
     ${credentialVaultStatus() === 'ready' ? credentialMigrationCopy() : ''}
+    ${isConnectedMode() && connection.agrippa?.account?.id && !centralUpgradeReason() ? syncModePanel() : ''}
     <section class="settings-section connection-status"><div class="section-heading"><h2>${tr("Device network")}</h2><span class="badge ${status.tone}">${status.label}</span></div><p>${status.detail}</p>
     ${isConnectedMode() ? agrippaPanel() : `<div class="empty-row">${tr("Saved sign-in is not used in Local only. Devices, recovery and extension sync remain unavailable until you choose Connected.")}</div>`}</section>
     ${isConnectedMode() ? guardianSyncPanel() : ''}`;
+}
+function syncMode() {
+  const mode = connection.guardian?.policy?.mode;
+  return isConnectedMode() && (mode === 'all' || mode === 'selective') ? mode : 'off';
+}
+function syncPeers() {
+  const account = connection.agrippa || {}, eligible = connection.guardian?.eligible_devices;
+  return list(account.devices).filter(device => device.id && device.id !== account.device_id &&
+    (!Array.isArray(eligible) || eligible.includes(device.id)));
+}
+function syncDeviceName(id) {
+  const device = list(connection.agrippa?.devices).find(item => item.id === id);
+  return device?.name || id;
+}
+function syncSelectionReason() {
+  return transportReason() || centralUpgradeReason() ||
+    (['guardian.policy','guardian.targets'].includes(pendingOperation?.action) ? tr("Waiting for native confirmation.") : '');
+}
+function syncDeviceChoices(session) {
+  const selected = list(session ? session.syncDevices : connection.guardian?.policy?.devices);
+  const reason = syncSelectionReason();
+  return syncPeers().map(device => `<label class="sync-source sync-peer">
+    <input type="checkbox" data-change="workspace-device" ${session ? `data-session-id="${esc(session.id)}"` : ''} value="${esc(device.id)}" ${selected.includes(device.id) ? 'checked' : ''} ${reason ? `disabled title="${esc(reason)}"` : ''}>
+    <span>${esc(device.name || device.id)}${device.platform ? `<small>${esc(device.platform)}</small>` : ''}</span>
+    <span>${device.online === true ? tr("Online") : device.online === false ? tr("Offline") : tr("Status unknown")}</span>
+  </label>`).join('') || `<p class="caption">${localText('Sign in to Agrippa on another computer to add a sync device.', '在另一台电脑上登录 Agrippa 即可添加同步设备。')}</p>`;
+}
+function toggleSyncDevice(node) {
+  const sessionID = node.dataset.sessionId;
+  const session = sessionID ? active() : null;
+  if (node.disabled || syncSelectionReason() || (sessionID ? session?.id !== sessionID || syncMode() !== 'selective' : syncMode() !== 'all')) return;
+  const eligible = new Set(syncPeers().map(device => device.id));
+  if (!eligible.has(node.value)) return;
+  const selected = new Set(list(session ? session.syncDevices : connection.guardian?.policy?.devices).filter(id => eligible.has(id)));
+  if (node.checked) selected.add(node.value);
+  else selected.delete(node.value);
+  if (session) send('guardian.targets', {sessionID,devices:[...selected],scope:'conversation'});
+  else send('guardian.policy', {mode:'all',devices:[...selected]});
+}
+function syncTimingNote() {
+  return `<p class="caption">${localText('Device changes apply to this turn. Before closing, check for “Synced” and an online device.', '设备选择对本轮生效。关机前请确认状态为「已同步」，且有一台所选设备在线。')}</p>`;
+}
+function syncModePanel() {
+  const current = syncMode(), reason = syncSelectionReason();
+  const choices = [
+    ['off',localText('Off','关')],
+    ['all',localText('Full sync','全同步')],
+    ['selective',localText('Selective sync','选择性同步')],
+  ].map(([mode,title]) => button(`<span class="mode-title">${title}</span>`,'guardian.policy',{mode,devices:[]},{
+    className:'mode-choice' + (mode === current ? ' selected' : ''), pressed:mode === current,
+    reason:reason || (mode === current ? tr("Selected") : '')
+  })).join('');
+  const hint = current === 'off' ? localText('This computer won’t send chats. It can still receive chats shared by another device on your account.', '本机不再发送对话，仍可接收同一账户下其他设备分享的对话。') :
+    current === 'all' ? localText('Choose the devices that receive all your work chats.', '勾选要同步所有工作对话的设备。') :
+    localText('Choose devices in each chat’s sync menu. You can save the selection for the entire folder.', '在对话顶部的同步菜单里勾选设备，也可以保存为整个文件夹的默认设置。');
+  const title = localText('Sync mode','同步模式');
+  return `<section class="settings-section"><h2>${title}</h2>
+    <div class="mode-choices sync-modes" role="group" aria-label="${title}">${choices}</div>
+    <p>${hint}</p>
+    ${current === 'all' ? syncDeviceChoices() : ''}
+    ${current === 'off' ? '' : `<p class="caption">${localText('Work starts here. Selected devices keep a copy of the workspace and chat. If this computer disconnects, one of them continues the work.', '任务从本机开始。勾选的设备会同步工作区和对话，本机断连时由其中一台接着做。')}</p>`}
+    ${current !== 'off' && Object.values(state.runtimeStatuses || {}).some(item => item?.active) ? syncTimingNote() : ''}
+    ${transportReason() ? `<p class="disabled-reason">${esc(transportReason())}</p>` : ''}</section>`;
 }
 function companionSettings() {
   if (!connection.agrippa?.account?.id) return '';
@@ -91,7 +155,7 @@ function companionSettings() {
     <p class="caption">${localText('Web and mobile clients signed in to your account can run tasks with this computer’s tools, answer questions and approve commands, including for existing tasks. Only enable this if you trust every signed-in device.', '登录同一账户的网页和移动设备可以使用本机工具运行任务、回答问题和批准命令，包括已开始的任务。请仅在信任所有登录设备时开启。')}</p></div>
     ${button(agent ? localText('Disable remote agent','关闭远程智能体') : localText('Enable remote agent','开启远程智能体'),'companion.setAgent',{enabled:!agent},{reason:transportReason(false)})}</div>` : '';
   return `<div class="companion-chat"><div><h3>${tr("Encrypted chat on your other devices")}</h3><p class="caption">${status}</p></div>
-    ${button(enabled ? tr("Turn off chat sharing") : tr("Turn on chat sharing"), 'companion.setEnabled', { enabled: !enabled }, { reason: transportReason(false) })}</div>${remote}`;
+    ${button(enabled ? tr("Turn off chat sharing") : tr("Turn on chat sharing"), 'companion.setEnabled', { enabled: !enabled }, { reason: transportReason(false) })}</div>${remote}${enabled ? heartbeatGrants() : ''}`;
 }
 // Confirmation holds IDs only. The password stays in the live input until
 // submit and is cleared before crossing the native action boundary.
@@ -248,7 +312,7 @@ function agrippaPanel() {
     </form>`;
   const devices = list(account.devices).map(device => `<div class="device-row">
     <div><strong>${esc(device.name || tr("Unnamed device"))}</strong>${device.id === account.device_id ? ` <span class="badge">${tr("This device")}</span>` : ''}<div class="caption">${esc(device.platform || tr("Platform unknown"))} · ${device.online === true ? tr("Online") : device.online === false ? tr("Offline") : tr("Status unknown")}</div><details><summary>${tr("Device identifier")}</summary><code>${esc(device.id)}</code></details>${modelSyncResult(device)}</div>
-    ${device.id === account.device_id ? '' : `<div class="row-actions">${button(device.id === account.selected_device_id ? tr("Selected") : tr("Select"), 'agrippa.select', { device_id: device.id }, { reason: transportReason() })}${button(tr("Test connection"), 'agrippa.ping', { device_id: device.id }, { reason: transportReason() || (device.online === true ? '' : tr("This device is not online.")) })}${modelSyncButton(device)}</div>`}
+    ${device.id === account.device_id ? '' : `<div class="row-actions">${button(tr("Test connection"), 'agrippa.ping', { device_id: device.id }, { reason: transportReason() || (device.online === true ? '' : tr("This device is not online.")) })}${modelSyncButton(device)}</div>`}
   </div>`).join('');
   const result = account.last_result;
   // Connectivity results are summarized, never dumped as arbitrary transport JSON.
@@ -271,7 +335,7 @@ function submitAgrippa() {
 function extensionPanel() {
   const metadata = isConnectedMode() ? connection.guardian?.extensions || {} : {};
   const status = isConnectedMode() ? metadata.status || 'unknown' : 'local_only';
-  const labels = { local_only: tr("Sync off · Local only"), active: tr("Active"), passed: tr("Scan passed · not yet active"), pending: tr("Pending activation"), pending_apply: tr("Pending application"), incomplete: tr("Incomplete"), blocked: tr("Blocked"), conflict: tr("Conflict"), not_configured: tr("Not configured"), enrollment_required: tr("Recovery key approval required"), scanning: tr("Scanning"), unknown: tr("Status unknown") };
+  const labels = { local_only: tr("Sync off · Local only"), active: tr("Active"), passed: tr("Scan passed · not yet active"), pending: tr("Pending activation"), pending_apply: tr("Pending application"), incomplete: tr("Incomplete"), blocked: tr("Blocked"), conflict: tr("Conflict"), not_configured: tr("Not configured"), enrollment_required: localText('Waiting for extension access','等待扩展访问权限'), scanning: tr("Scanning"), unknown: tr("Status unknown") };
   const isActive = status === 'active' && typeof metadata.revision === 'string' && /^[a-f0-9]{64}$/.test(metadata.revision) && !metadata.pending_revision;
   const label = status === 'active' && !isActive ? tr("Activation not confirmed") : labels[status] || status;
   const reason = transportReason() || (!extensionRevision() ? tr("Refresh sync to load a valid extension revision first.") : '');
@@ -283,10 +347,48 @@ function extensionPanel() {
     <div class="row-actions">${button(tr("Rescan extensions"), 'guardian.extensions.rescan', {}, { reason })}${button(tr("Refresh sync"), 'guardian.refresh', {}, { reason: transportReason() })}</div>
     ${reason ? `<p class="caption">${esc(reason)}</p>` : ''}</section>`;
 }
+function automaticSyncLabel(status) {
+  switch (status) {
+    case 'standby': return localText('On standby','待命中');
+    case 'recovering': return localText('Restoring workspace','正在恢复工作区');
+    case 'continuing': return localText('Continuing here','本机正在接手');
+    case 'replicated': return localText('Synced','已同步');
+    case 'blocked': return localText('Needs attention','需要处理');
+    case 'remote': return localText('Running remotely','正在其他设备运行');
+    default: return tr("Status unknown");
+  }
+}
+function automaticSyncDetail(session) {
+  const device = session.owner_device && (session.owner_device === connection.agrippa?.device_id ? tr("This device") : syncDeviceName(session.owner_device));
+  const waiting = session.active_turn && !session.lease_active && ['remote','standby'].includes(session.status);
+  const label = waiting ? localText('Waiting for automatic handoff','等待自动接管') : automaticSyncLabel(session.status);
+  const reason = session.status === 'blocked' ? ' · ' + syncRecoveryHint(session.reason) : '';
+  return `<p class="caption">${label}${device ? ` · ${esc(device)}` : ''}${reason}</p>`;
+}
+function syncRecoveryHint(reason) {
+  switch (reason) {
+    case 'model_route': return localText('Check the model configuration.', '请检查模型配置。');
+    case 'incompatible': case 'runtime_build': return localText('Check that both devices use the same runtime version.', '请确认两台设备的运行时版本一致。');
+    case 'extensions': return localText('Check the required extensions.', '请检查所需的扩展。');
+    case 'no_snapshot': return localText('Waiting for the first snapshot.', '正在等待首个快照。');
+    case 'verification': return localText('Snapshot verification failed.', '快照校验失败。');
+    case 'enrollment': return localText('Waiting for access to the shared chat.', '正在等待共享对话的访问权限。');
+    case 'history': return localText('Could not restore the chat history.', '无法恢复对话历史。');
+    case 'nonportable': return localText('Part of this workspace requires the original device.', '部分工作需要在原设备上完成。');
+    case 'interrupted': return localText('The restore was interrupted.', '恢复过程已中断。');
+    case 'destination': case 'files': return localText('Check disk space and folder permissions.', '请检查磁盘空间和文件夹权限。');
+    case 'claim': case 'lease': return localText('Waiting for the other device to release this chat.', '正在等待其他设备释放对话。');
+    default: return localText('Refresh sync to check the latest status.', '请刷新同步以查看最新状态。');
+  }
+}
+function continueSyncButton(session) {
+  return canContinueSync(session) ? button(tr("Continue here"),'guardian.takeover',{logical_session_id:session.logical_session_id},{reason:takeoverReason(session)}) : '';
+}
 function guardianSyncPanel() {
-  const guardian = connection.guardian || {}, account = connection.agrippa || {};
+  const guardian = connection.guardian || {};
   if (centralUpgradeReason()) return '';
   const sessions = list(guardian.sessions).map(session => {
+    if (session.automatic) return `<article class="resource-row automatic-sync"><div><h3>${esc(session.title || tr("Untitled session"))}</h3>${automaticSyncDetail(session)}</div>${continueSyncButton(session)}</article>`;
     const reason = takeoverReason(session);
     return `<article class="resource-row"><div><h3>${esc(session.title || tr("Untitled session"))}</h3><p class="caption">${esc(tr(session.status) || tr("Status unknown"))} · ${tr("owner")} ${esc(session.owner_device || 'unknown')} · ${tr("last committed revision")} ${esc(session.revision ?? 'none')}</p><p class="caption">${tr("Restore to a new folder from the last committed revision only. Pending edits and live processes do not transfer.")}</p>${reason ? `<p class="disabled-reason">${esc(reason)}</p>` : ''}</div>${button(tr("Preview and restore…"), 'guardian.takeover', { logical_session_id: session.logical_session_id }, { reason })}</article>`;
   }).join('');
@@ -294,14 +396,12 @@ function guardianSyncPanel() {
     const reason = repairReason(issue);
     return `<article class="resource-row"><div><h3>${esc(issue.title || tr("Sync issue"))}</h3><p class="caption">${esc(issue.component || tr("Extension"))} · ${esc(tr(issue.status) || tr("Status unknown"))}</p><p>${esc(issue.summary || tr("Inspect this issue in an isolated repair session before activating the candidate."))}</p>${reason ? `<p class="disabled-reason">${esc(reason)}</p>` : ''}</div>${button(tr("Open isolated repair"), 'guardian.repair', { ticket_id: issue.ticket_id }, { reason })}</article>`;
   }).join('');
-  const grants = list(account.devices).filter(device => device.id !== account.device_id).map(device => `<div class="resource-row"><span>${esc(device.name || device.id)}</span>${button(tr("Approve recovery keys"), 'guardian.enroll', { device_id: device.id }, { reason: transportReason() })}</div>`).join('');
-  return `<section class="settings-section"><div class="section-heading"><h2>${tr("Cross-device workspaces")}</h2><span class="badge">${esc(tr(guardian.status) || tr("Sync status unknown"))}</span></div>
-    <p>${tr("Only conversations you explicitly enroll are synchronized. New devices need recovery key approval from a trusted device.")}</p>
+  return `<section class="settings-section"><div class="section-heading"><h2>${tr("Cross-device workspaces")}</h2></div>
     <div class="row-actions">${button(tr("Refresh sync"), 'guardian.refresh', {}, { reason: transportReason() })}${button(tr("Enable sync notifications"), 'guardian.notifications', {}, { reason: transportReason() })}</div>
     ${connection.recoveryPhase ? `<p role="status" class="notice">${connection.recoveryPhase === "checking" ? tr("Checking the snapshot and local requirements…") : tr("Restoring the verified snapshot…")}</p>` : ''}
     <h3>${tr("Account sessions")}</h3>${sessions || `<p class="empty-row">${tr("No account session metadata is available. Refresh sync when online; an empty response is not proof that all sessions are synchronized.")}</p>`}
     <h3>${tr("Issue center")}</h3>${tickets || `<p class="empty-row">${tr("No issue entries in the latest response. Extension health is shown separately; missing metadata does not mean a successful scan.")}</p>`}
-    ${grants ? `<h3>${tr("Recovery key approval")}</h3>${grants}` : ''}</section>${extensionPanel()}`;
+    </section>${extensionPanel()}`;
 }
 
 function providers() {
@@ -576,9 +676,9 @@ function models() {
     <section class="pane"><div class="pane-head"><div class="section-heading"><h2>${tr("Available models")}</h2>${button(refreshing ? tr("Refreshing…") : tr("Refresh models"), 'models.refresh', {}, { reason: refreshReason })}</div>
     <div role="status" aria-live="polite">${refreshResults}</div></div>${catalogPicker()}</section></div>
     ${state.providers.length ? uiButton(tr("Manage providers"), 'openView', ['settings', 'providers']) : ''}
-    <section class="settings-section"><div class="section-heading"><h2>${tr("Smart Approval")}</h2>${button(state.preferences.autoMode ? tr("Turn off") : tr("Turn on"), 'preference.update', { autoMode: !state.preferences.autoMode })}</div><p>${state.preferences.autoMode ? reviewers.length ? tr("Automatic review is enabled. Unavailable reviewers fall through in this order; if review cannot complete, Agrippa asks you.") : tr("Automatic review is waiting for a reviewer route. Commands still require your decision.") : tr("Automatic review is off. Commands requiring approval show Approve and Reject controls.")}</p>
+    <section class="settings-section"><div class="section-heading"><h2>${tr("Smart Approval")}</h2>${button(state.preferences.autoMode ? tr("Turn off") : tr("Turn on"), 'preference.update', { autoMode: !state.preferences.autoMode })}</div><p>${state.preferences.autoMode ? reviewers.length ? tr("Auto approves or denies each request. If all reviewers are unavailable, the action is denied.") : tr("No reviewer selected. Auto denies actions that require review.") : tr("Automatic review is off. Commands requiring approval show Approve and Reject controls.")}</p>
     ${!window.agrippaDesktop && state.preferences.autoMode && reviewers.length ? `<p>${tr("In a selected project, supported Python analysis can run in a read-only sandbox with networking disabled.")}</p>` : ''}
-    <h3>${tr("Approval reviewer hierarchy")}</h3><p class="caption">${tr("Reviewer order is independent of execution-model order. Commands the reviewer cannot clear may require your decision.")}</p>${routeRows(reviewers, true) || `<p class="empty-row">${tr("No reviewer route selected.")}</p>`}
+    <h3>${tr("Approval reviewer hierarchy")}</h3><p class="caption">${tr("Reviewer order is separate from model routing. A denial ends the request.")}</p>${routeRows(reviewers, true) || `<p class="empty-row">${tr("No reviewer route selected.")}</p>`}
     <label>${tr("Add a reviewer model")}<select id="reviewer-model" data-change="reviewer" ${routeBusyReason() || !available.length ? 'disabled' : ''}><option value="">${tr("Choose a discovered model…")}</option>${available.map(model => `<option value="${esc(model.key)}">${esc(model.label)}</option>`).join('')}</select></label></section>
     ${codexVersionPanel()}${diagnostics.map(modelComparisonPanel).join('')}`;
 }
@@ -589,7 +689,7 @@ function agentSettings() {
     `<p class="caption">${tr("Saved in an earlier version. Edit and save to include this item in your work conversations.")}</p>` : '';
   const controls = [
     ['files', tr("Files"), tr("Allow file tools to read, search and edit project files.")],
-    ['terminal', tr("Terminal"), tr("Allow terminal commands and code execution. Commands that need approval wait for review.")],
+    ['terminal', tr("Terminal"), tr("Allow terminal commands and code execution under the selected approval policy.")],
     ['memory', tr("Memory"), tr("Retain durable preferences and facts between conversations.")],
     ['skills', tr("Skills"), tr("Use reusable, human-readable workflows.")],
   ].map(([name, title, description]) => `<div class="pref"><div><strong>${title}</strong><p class="caption">${description}</p></div>${button(capabilities[name] !== false ? tr("Enabled") : tr("Disabled"), 'capability.toggle', { name }, { reason: busy })}</div>`).join('');
@@ -597,7 +697,7 @@ function agentSettings() {
   const skills = list(state.skills).map(skill => `<article class="resource-row stack"><div class="section-heading"><div><h3>${esc(skill.name)} <span class="badge">${skill.enabled ? tr("Enabled") : tr("Disabled")}</span></h3>${retained(skill)}</div><div class="row-actions">${button(skill.enabled ? tr("Turn off") : tr("Turn on"), 'skill.toggle', { id: skill.id })}${uiButton(tr("Edit"), 'editSkill', [skill.id])}${button(tr("Delete"), 'skill.delete', { id: skill.id }, { className: 'secondary danger' })}</div></div><pre class="skill-content">${esc(skill.content)}</pre></article>`).join('');
   const activity = list(state.activities).slice(0, 12).map(item => `<div class="resource-row"><div><strong>${esc(item.tool)}</strong><p class="caption">${esc(item.summary)}</p></div><span class="badge">${esc(tr(item.state) || tr("Unknown"))}</span></div>`).join('');
   return `<p class="lede">${tr("Control the desktop agent, its saved context and synchronized extensions.")}</p>
-    <section class="settings-section"><h2>${tr("Capabilities")}</h2><div class="prefs">${controls}</div><div class="pref"><div><strong>${tr("Smart Approval")}</strong><p class="caption">${tr("Configured reviewers may approve commands. If review is unavailable, you decide.")}</p></div>${button(state.preferences.autoMode ? tr("Enabled") : tr("Disabled"), 'preference.update', { autoMode: !state.preferences.autoMode })}</div>${uiButton(tr("Configure reviewer routes"), 'openView', ['settings', 'models'])}</section>
+    <section class="settings-section"><h2>${tr("Capabilities")}</h2><div class="prefs">${controls}</div><div class="pref"><div><strong>${tr("Smart Approval")}</strong><p class="caption">${tr("Auto never waits for manual approval. Uncertain decisions are denied.")}</p></div>${button(state.preferences.autoMode ? tr("Enabled") : tr("Disabled"), 'preference.update', { autoMode: !state.preferences.autoMode })}</div>${uiButton(tr("Configure reviewer routes"), 'openView', ['settings', 'models'])}</section>
     <p class="caption">${tr("Your selected model receives enabled notes and skills for regular work conversations in this profile. Keep secrets out. Branches, side tasks and text chats do not receive these settings.")}</p>
     <section class="settings-section"><div class="section-heading"><h2>${tr("Persistent memory")}</h2>${uiButton(tr("Add memory"), 'addMemory')}</div>${memories || `<p class="empty-row">${tr("No saved memories yet.")}</p>`}</section>
     <section class="settings-section"><div class="section-heading"><h2>${tr("Reusable skills")}</h2>${uiButton(tr("Create skill"), 'addSkill')}</div>${skills || `<p class="empty-row">${tr("No reusable skills yet.")}</p>`}</section>

@@ -7455,6 +7455,55 @@ def _start_recovery_ladder(
         main_runtime=retry_kwargs["main_runtime"], route_info=route_info)
 
 
+def _call_approval_review(messages: list, timeout: Optional[float], temperature: Optional[float],
+                          max_tokens: Optional[int]) -> Any:
+    """Review only on the explicit reviewer chain, without general provider discovery."""
+    config = _get_auxiliary_task_config("approval")
+    chain = [config, *(config.get("fallback_chain") or [])]
+    deadline = time.monotonic() + min(timeout or 15, 15)
+    for index, entry in enumerate(chain):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        provider = str(entry.get("provider") or "").strip()
+        model = str(entry.get("model") or "").strip()
+        if provider.lower() in ("", "auto") or model.lower() in ("", "auto"):
+            raise RuntimeError("Missing approval reviewer")
+        if provider == "custom" and not entry.get("base_url"):
+            raise RuntimeError("Missing approval reviewer endpoint")
+        # Custom endpoints must not borrow the main model's key.
+        try:
+            if provider == "custom":
+                key = _fallback_entry_api_key(entry)
+                if not key and (entry.get("agrippa_local") or entry.get("agrippa_no_auth")):
+                    key = "no-key-required"
+                if not key:
+                    continue
+                entry = dict(entry, api_key=key)
+            client, actual_model = _resolve_fallback_entry(entry)
+            if client is None:
+                continue
+            label = f"reviewer[{index}]({provider})"
+            response = _call_fallback_candidate_sync(
+                client, actual_model, label, task="approval", messages=messages,
+                temperature=temperature, max_tokens=max_tokens, tools=None,
+                effective_timeout=remaining / (len(chain) - index),
+                effective_extra_body={}, reasoning_config=None,
+            )
+        except Exception as exc:
+            # A malformed response is a refusal, not an opportunity to ask another model.
+            if not isinstance(exc, (TimeoutError, ConnectionError)) and not any(
+                predicate(exc) for predicate in (_is_auth_error, _is_payment_error,
+                                                _is_rate_limit_error, _is_transient_transport_error)
+            ):
+                raise
+            logger.warning("Reviewer %d unavailable (%s)", index, type(exc).__name__)
+            continue
+        if response is not None:
+            return response
+    raise RuntimeError("Approval reviewers unavailable")
+
+
 def _call_llm_impl(
     task: str = None, *, provider: str = None, model: str = None, base_url: str = None,
     api_key: str = None, main_runtime: Optional[Dict[str, Any]] = None, messages: list,
@@ -7468,6 +7517,8 @@ def _call_llm_impl(
     overrides task config; timeout=None reads auxiliary.{task}.timeout; extra_headers override
     client defaults. stream=True returns the raw SDK stream (caller consumes/falls back)
     instead of a validated response. RuntimeError if no provider is configured."""
+    if task == "approval":
+        return _call_approval_review(messages, timeout, temperature, max_tokens)
     req, retry_kwargs, candidate_kwargs = _plan_aux_call(
         task, async_mode=False, provider=provider, model=model, base_url=base_url,
         api_key=api_key, main_runtime=main_runtime, messages=messages,

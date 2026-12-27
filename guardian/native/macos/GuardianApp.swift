@@ -131,7 +131,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             self.agrippaGateway.endManagedTurn(id)
             self.finishTurn(id); self.setRuntimeStatus(sessionID: id, phase: "ready", detail: "Operation ended; see saved result", active: false)
             self.saveStore(); self.pushState(); self.accountChanged()
-        }, queueContext: { [unowned self] in
+        }, syncAccount: { [unowned self] in self.connectionReady ? self.guardianAccount : nil },
+        queueContext: { [unowned self] in
             guard self.activeModel() != nil, !self.storeLoadingFailed else { return nil }
             if self.runtimeMode == .connected && !self.connectionReady { return nil }
             return self.runtimeOwner + "\n" + AgrippaHarnessConfiguration.yaml(store: self.store)
@@ -183,6 +184,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private var syncMetadata: [String: Any] = ["sessions": [], "issues": [], "extensions": [:], "status": "offline"]
     private var notifiedTickets = Set<String>()
     private var syncTimer: Timer?
+    private var watchTimer: Timer?
+    private var runningChecks: [String:UUID] = [:]
+    private var noticeFlight: UUID?
+    private var bindingRequests: [String:(epoch:Int64, token:UUID)] = [:]
+    private var activeRepairs = [String:UUID]()
+    private var applyingRepairs = Set<String>()
 
     #if GUARDIAN_UI_ACCEPTANCE
     // Compiled only into the separate synthetic acceptance target, never release.
@@ -318,6 +325,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         #if !GUARDIAN_UI_ACCEPTANCE
         UNUserNotificationCenter.current().delegate = self
         syncTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in self?.refreshGuardian(start: false) }
+        watchTimer = Timer.scheduledTimer(withTimeInterval:15, repeats:true) { [weak self] _ in self?.heartbeatTick() }
         startConnectionServices()
         #endif
     }
@@ -552,6 +560,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             return
         }
         switch action {
+        case "companion.setManagement", "companion.setApproval", "companion.setWatchSharing":
+            guard connectionReady, companionEnabled, let enabled = payload["enabled"] as? Bool else { return }
+            var candidate = store, profile = heartbeatProfile
+            switch action {
+            case "companion.setManagement": profile.setGrant(management:enabled)
+            case "companion.setApproval":
+                guard profile.management else { return }
+                profile.setGrant(approval:enabled)
+            default: profile.watchSharing = enabled
+            }
+            candidate.heartbeats[runtimeOwner] = profile
+            if commitDesktopChange(candidate) {
+                if action == "companion.setWatchSharing" {
+                    bindingRequests.removeAll()
+                    if enabled {
+                        for row in store.sessions where row.syncIncoming == true && mayUseRuntime(row) {
+                            if let logical = row.logicalSessionID { importNoticeBindings(logical) }
+                        }
+                    }
+                }
+                flushNotices()
+            }
+            return
+        case "heartbeat.authorize", "heartbeat.revoke":
+            guard heartbeatReady, let id = payload["id"] as? String else { return }
+            var candidate = store
+            if action == "heartbeat.authorize" {
+                guard let rule = payload["rule"] as? [String:String],
+                      let watch = heartbeatProfile.watches.first(where:{ $0["id"] == id }),
+                      validRepair(rule, watch), rule["id"] != heartbeatProfile.repairs[id]?["id"] else {
+                    reportActionError(action:action, message:localized("Check the file, replacement, model and expiry.", "请核对文件、替换内容、模型和过期时间。"))
+                    return
+                }
+                candidate.heartbeats[runtimeOwner]?.repairs[id] = rule
+            } else { candidate.heartbeats[runtimeOwner]?.repairs.removeValue(forKey:id) }
+            candidate.heartbeats[runtimeOwner]?.generation = UUID().uuidString
+            if commitDesktopChange(candidate), applyingRepairs.contains(id) {
+                reportActionError(action:action, message:localized("The current change was dispatched. This setting applies to future checks.", "本次修改已提交，设置将在后续巡检中生效。"))
+            }
+            return
+        case "heartbeat.replace", "heartbeat.run", "heartbeat.open":
+            guard heartbeatReady else { reportActionError(action:action, message:"Heartbeat is unavailable for this profile."); return }
+            if action == "heartbeat.replace" {
+                guard applyingRepairs.isEmpty else {
+                    reportActionError(action:action, message:localized("Wait for the current repair result.", "请等待本次修复结果。"))
+                    return
+                }
+                var candidate = store
+                guard let rows = payload["watches"] as? [HeartbeatProfile.Watch],
+                      CompanionManagement.replace(rows, owner:runtimeOwner, store:&candidate, remote:false) else {
+                    reportActionError(action:action, message:localized("Check the source, interval and model.", "请检查巡检来源、间隔和模型。"))
+                    return
+                }
+                commitDesktopChange(candidate)
+            } else if action == "heartbeat.open" {
+                if openHeartbeat(CompanionRequest(action:action, issueID:payload["issueID"] as? String)).thread == nil {
+                    reportActionError(action:action, message:localized("This issue is unavailable.", "当前无法打开此问题。"))
+                }
+            } else if let watch = heartbeatProfile.watches.first(where:{ $0["id"] == payload["id"] as? String }) {
+                checkHeartbeat(watch)
+            }
+            return
         case "companion.setAgent":
             guard connectionReady, companionEnabled, let account = guardianAccount,
                   let enabled = payload["enabled"] as? Bool else { return }
@@ -567,6 +637,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             do { try credentialVault.authorize() }
             catch { reportActionError(action: action, message: CredentialVault.message(for: error)) }
             pushState()
+            return
+        case "guardian.policy", "guardian.targets":
+            changeSyncPolicy(action, payload)
             return
         case "guardian.enableSync":
             enableSync()
@@ -688,9 +761,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                 }
                 return
             }
-            if session.repairTicketID != nil || (session.logicalSessionID != nil && session.canonicalBinding == nil) {
+            if session.repairTicketID != nil {
                 let files = AttachmentReference.parse(payload["attachments"]) ?? []
                 sendMainMessage(string(payload, "text"), attachments: files); return
+            } else if remoteOwner(session) {
+                reportActionError(action: action, message: localized("Another device owns this conversation.", "此对话由其他设备执行。"))
             } else if activeModel() == nil {
                 reportActionError(action: action, message: "Configure an execution model in Settings before sending.")
             } else if let files = AttachmentReference.parse(payload["attachments"]) {
@@ -1158,14 +1233,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         change(&store.sessions[index])
     }
 
-    private func deleteSession(_ id: String?) {
-        guard let id, store.sessions.contains(where: { $0.id == id && mayUseRuntime($0) }) else { return }
+    private func deleteSession(_ id: String?, stoppedSharing: Bool = false) {
+        guard let id, let row = store.sessions.first(where: { $0.id == id && mayUseRuntime($0) }) else { return }
         guard !sessionHasWork(id) else {
             reportActionError(action: "session.delete", message: "Cancel the active turn before deleting its conversation.")
             return
         }
         do {
             let candidate = try store.removingConversation(id, owner: runtimeOwner)
+            if !stoppedSharing, row.canonicalBinding != nil,
+               row.syncPending == true || row.logicalSessionID == id && (row.syncDevices != nil || row.syncIncoming == true),
+               !remoteOwner(row) {
+                // Check deletion eligibility first. Retire the watcher before
+                // removing the only local record that can stop sharing this chat.
+                let expected = runtimeOwner
+                guardianRequest("agrippa.conversation.sync", params: ["conversation_id":id,"devices":[String]()]) { [weak self] result in
+                    guard let self, self.runtimeOwner == expected else { return }
+                    guard result["logical_session_id"] as? String == id, result["status"] as? String == "local_only" else {
+                        self.reportActionError(action: "session.delete", message: self.localized(
+                            "Could not stop sharing. The conversation was kept.", "无法停止同步，已保留对话。"))
+                        return
+                    }
+                    self.deleteSession(id, stoppedSharing: true)
+                }
+                return
+            }
             // A child deletion and its receipt tombstone are one atomic candidate.
             guard persistStore(candidate) else { storeLoadingFailed = true; return }
             store = candidate
@@ -1623,7 +1715,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private func resolveCommandApprovals(ids: [String], approved: Bool, sessionID: String? = nil) -> Bool {
         let approvedIDs = Set(ids)
-        guard !ids.isEmpty, approvedIDs.count == ids.count else { return false }
+        guard (!approved || !store.preferences.autoMode), !ids.isEmpty, approvedIDs.count == ids.count else { return false }
         let requests: [AgrippaGateway.Approval] = ids.compactMap { id in
             guard let pending = store.pendingApprovals.first(where: { $0.id == id }),
                   let owner = pending.gatewaySessionID, sessionID == nil || sessionID == owner,
@@ -2064,6 +2156,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         } else {
             store.preferences.agentSharingAccounts.remove(account)
             store.preferences.companionDisabledAccounts.insert(account)
+            store.heartbeats[runtimeOwner]?.setGrant(management:false)
+            store.heartbeats[runtimeOwner]?.watchSharing = false
+            bindingRequests.removeAll()
             stopCompanion()
             saveStore()
         }
@@ -2104,7 +2199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let sides = store.sideTasks.filter { $0.sessionID == id }
         for target in [id] + sides.map(\.id) where mayReceiveRuntimeEvent(target) {
             let task = sides.first { $0.id == target }?.title
-            if let item = store.pendingApprovals.first(where: { $0.gatewaySessionID == target && $0.gatewayRPCID != nil }) {
+            if !store.preferences.autoMode, let item = store.pendingApprovals.first(where: { $0.gatewaySessionID == target && $0.gatewayRPCID != nil }) {
                 return CompanionInteraction(kind: "approval", id: item.id, task: task, command: item.command, reason: item.reason)
             }
             if let item = interactions.pendingQuestions.first(where: { $0.gatewaySessionID == target }) {
@@ -2116,8 +2211,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func companionControls(_ original: CompanionThread) -> CompanionThread {
-        guard agentSharing, !original.chat else { return original }
         var info = original
+        info.noticeID = heartbeatProfile.issues.values.first { $0.conversationID == info.id }?.noticeID
+        guard agentSharing, !original.chat else { return info }
         info.waiting = companionInteraction(info.id) != nil
         info.turnID = store.conversationIntents.first {
             $0.owner == runtimeOwner && $0.conversationID == info.id && $0.kind == .submit && ["pending","running"].contains($0.status)
@@ -2166,6 +2262,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         guard let item, item.id == id else { return changed }
         switch (request.action,item.kind) {
         case ("agent.approve","approval"), ("agent.deny","approval"):
+            guard !store.preferences.autoMode else { return changed }
             resolveCommandApproval(id:id, approved:request.action == "agent.approve")
         case ("agent.answer","question"):
             guard let prompt = interactions.pendingQuestions.first(where: { $0.id == id }),
@@ -2183,9 +2280,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             return CompanionReply(error: "busy")
         }
         let owner = runtimeOwner
+        if request.action.hasPrefix("settings.") {
+            guard connectionReady, companionEnabled else { return CompanionReply(error:"forbidden") }
+            if !applyingRepairs.isEmpty && request.changes?["watches"] != nil { return CompanionReply(error:"changed") }
+            return CompanionManagement.handle(request, owner:owner, store:store, busy:connectionBusyReason != nil || !runningChecks.isEmpty) { candidate, restart in
+                if restart {
+                    let routes = AgrippaHarnessConfiguration.executionRoutes(store:candidate) + AgrippaHarnessConfiguration.approvalRoutes(store:candidate)
+                    let accounts = Set(routes.filter { $0.provider.adapter == "openai_codex" }.map { $0.provider.id })
+                    guard accounts.count <= 1 else { return false }
+                    for provider in routes.map({ $0.provider }) where provider.hasCredential == true || provider.adapter == "openai_codex" {
+                        guard let value = try? self.loadProviderSecret(id:provider.id), !value.isEmpty else { return false }
+                    }
+                }
+                guard self.commitDesktopChange(candidate) else { return false }
+                if restart { self.stopRuntimes() }
+                return true
+            }
+        }
+        if request.action == "notice.open" { return openHeartbeat(request) }
         if ["list", "read"].contains(request.action) {
             var result = CompanionTranscript.page(store, owner: owner, request: request, busy: sessionHasWork)
             result.agentEnabled = agentSharing
+            if request.action == "list" {
+                var caps = [String]()
+                if companionEnabled, connectionReady {
+                    if heartbeatProfile.management { caps += ["settings.read","settings.patch","settings.result"] }
+                    if heartbeatProfile.watchSharing { caps.append("notice.open") }
+                }
+                result.capabilities = caps
+            }
             result.threads = result.threads?.map(companionControls)
             result.thread = result.thread.map(companionControls)
             return result
@@ -2445,6 +2568,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private func invalidateConnection() {
         companion = nil
+        bindingRequests.removeAll()
         modePolicy.invalidate(); transportFence.advance()
     }
 
@@ -2579,6 +2703,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         store = candidate; pushState()
     }
 
+    private func remoteOwner(_ row: Session) -> Bool {
+        guard let id = row.logicalSessionID, let rows = syncMetadata["sessions"] as? [[String: Any]],
+              let meta = rows.first(where: { $0["logical_session_id"] as? String == id }),
+              meta["automatic"] as? Bool == true else { return false }
+        return meta["owner_device"] as? String != guardianDevice ||
+            ["recovering", "standby", "remote"].contains(meta["status"] as? String ?? "")
+    }
+
+    private func changeSyncPolicy(_ action: String, _ payload: [String: Any]) {
+        let peers = (agrippaConnection.snapshot["devices"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+        let eligible = Set(syncMetadata["eligible_devices"] as? [String] ?? []).intersection(peers)
+        guard let devices = payload["devices"] as? [String], Set(devices).count == devices.count,
+              devices.count <= 31, devices.allSatisfy({ $0 != guardianDevice && eligible.contains($0) }) else {
+            reportActionError(action: action, message: localized("Check the devices on your account.", "请检查账户下的设备。"))
+            return
+        }
+        var candidate = store
+        var policy = store.syncPolicies[runtimeOwner] ?? ConversationSyncPolicy()
+        var affected: Set<String>?
+        if action == "guardian.policy" {
+            guard let mode = ConversationSyncPolicy.Mode(rawValue: string(payload, "mode")) else { return }
+            policy.mode = mode
+            policy.devices = devices
+        } else {
+            let id = string(payload, "sessionID")
+            guard policy.mode == .selective, let i = store.sessions.firstIndex(where: { $0.id == id }),
+                  mayUseRuntime(store.sessions[i]), !remoteOwner(store.sessions[i]) else { return }
+            let row = store.sessions[i]
+            guard !row.archived, row.textOnly != true, row.repairTicketID == nil,
+                  row.fork == nil || row.canonicalBinding != nil else { return }
+            affected = [id]
+            switch string(payload, "scope") {
+            case "conversation": policy.overrides[id] = devices
+            case "folder":
+                guard let path = row.workspacePath, ManagedConversationCoordinator.scopedWorkspace(path) else { return }
+                policy.folders[path] = devices
+                policy.overrides[id] = nil
+                affected = Set(store.sessions.filter { $0.workspacePath == path }.map(\.id))
+            case "inherit": policy.overrides[id] = nil
+            default: return
+            }
+            candidate.sessions[i].syncIncoming = nil
+        }
+        candidate.syncPolicies[runtimeOwner] = policy
+        var ready: [String] = []
+        for (i,row) in candidate.sessions.enumerated() where mayUseRuntime(row) &&
+            (!row.archived || row.logicalSessionID != nil || row.syncPending == true) &&
+            row.syncIncoming != true && !remoteOwner(row) && row.canonicalBinding != nil &&
+            row.textOnly != true && row.repairTicketID == nil && affected?.contains(row.id) != false {
+            let selected = policy.devices(for: row)
+            if selected.isEmpty && row.logicalSessionID == nil && row.syncPending != true { continue }
+            candidate.sessions[i].syncPending = true
+            ready.append(row.id)
+        }
+        guard commitDesktopChange(candidate) else { return }
+        for id in ready { conversations.prepareSync(id) }
+    }
+
     private func enableSync() {
         guard store.sessions.first(where: { $0.id == store.selectedSessionID })?.textOnly != true else { return }
         if let selected = store.sessions.first(where: { $0.id == store.selectedSessionID }), selected.canonicalBinding != nil {
@@ -2625,12 +2807,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             return
         }
         let epoch = modePolicy.generation
-        connectedGateway.guardianCall("guardian.status") { [weak self] result in
+        guard let environment = try? agrippaSecretEnvironment() else { return }
+        connectedGateway.guardianCall("guardian.status", start: true, configuration: runtimeConfiguration(environment),
+                                      environment: environment, background: true) { [weak self] result in
             self?.connectedGateway.deliverToMain {
                 guard let self, self.modePolicy.isCurrent(epoch), self.guardianAccount == account,
                       self.store.preferences.connectionMode == .connected, self.modePolicy.transition == nil,
                       self.agrippaConnection.snapshot["status"] as? String == "online" else { return }
-                if result["error"] == nil { self.acceptGuardianMetadata(result) }
+                if result["error"] == nil {
+                    self.acceptGuardianMetadata(result)
+                    for row in self.store.sessions where self.mayUseRuntime(row) && row.syncPending == true && !self.remoteOwner(row) {
+                        self.conversations.prepareSync(row.id)
+                    }
+                }
             }
         }
     }
@@ -2663,14 +2852,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func acceptGuardianMetadata(_ data: [String: Any]) {
-        let sessions = ((data["sessions"] as? [[String: Any]]) ?? []).prefix(500).map {
-            safeFields($0, keys: ["logical_session_id", "workspace_id", "title", "owner_device", "epoch", "revision", "status", "lease_expires_at_ms", "executor", "runtime_version"])
+        let previous = syncMetadata["sessions"] as? [[String: Any]] ?? []
+        let raw = ((data["sessions"] as? [[String: Any]]) ?? []).prefix(500)
+        let sessions = raw.map { row in
+            var safe = safeFields(row, keys: ["logical_session_id", "workspace_id", "title", "owner_device", "epoch", "revision", "status", "lease_expires_at_ms", "executor", "runtime_version", "automatic", "lease_active", "active_turn", "reason"])
+            if row["automatic"] as? Bool == true, let members = row["members"] as? [String] {
+                safe["peers"] = members.prefix(32).filter { $0 != guardianDevice }
+            }
+            return safe
         }
         let issues = ((data["issues"] as? [[String: Any]]) ?? []).prefix(500).map {
             safeFields($0, keys: ["ticket_id", "title", "device_id", "component", "revision", "status", "summary"])
         }
         let extensions = safeFields(data["extensions"] as? [String: Any] ?? [:], keys: ["revision", "status", "pending_revision", "detail"])
         syncMetadata = ["sessions": Array(sessions), "issues": Array(issues), "extensions": extensions, "status": data["status"] as? String ?? "unknown"]
+        syncMetadata["eligible_devices"] = data["eligible_devices"] as? [String] ?? []
+        if let account = guardianAccount, let device = guardianDevice {
+            // The old owner can still be named while Central resolves an
+            // expired lease. Apply changes made during that window only if
+            // the same local conversation really did rejoin.
+            let rejoining = Set(previous.compactMap { row -> String? in
+                guard row["automatic"] as? Bool == true, row["owner_device"] as? String == device,
+                      row["lease_active"] as? Bool == false else { return nil }
+                return row["logical_session_id"] as? String
+            })
+            for row in raw where row["automatic"] as? Bool == true {
+                guard let holder = row["owner_device"] as? String, !holder.isEmpty else { continue }
+                if holder == device, row["operation_id"] != nil {
+                    let logical = row["logical_session_id"] as? String
+                    let existed = store.sessions.contains(where: { $0.logicalSessionID == logical && mayUseRuntime($0) })
+                    conversations.receiveHandoff(row, account: account)
+                    if !existed, let logical { importNoticeBindings(logical) }
+                } else if holder == device, row["lease_active"] as? Bool == true,
+                          row["status"] as? String == "replicated",
+                          let id = row["logical_session_id"] as? String, rejoining.contains(id) {
+                    conversations.prepareSync(id)
+                } else if holder != device, row["superseded_operation_id"] != nil {
+                    conversations.retireHandoff(row, account: account)
+                }
+            }
+        }
+        // Import on a verified handoff or a new lease, never from a renderer read.
+        for row in sessions {
+            guard let logical = row["logical_session_id"] as? String else { continue }
+            guard let epoch = heldLease(logical) else {
+                bindingRequests.removeValue(forKey:logical)
+                continue
+            }
+            let old = previous.first(where:{ $0["logical_session_id"] as? String == logical })
+            let acquired = old?["owner_device"] as? String != guardianDevice || old?["lease_active"] as? Bool != true ||
+                (old?["epoch"] as? NSNumber)?.int64Value != epoch
+            if acquired {
+                importNoticeBindings(logical)
+            }
+        }
         for issue in issues {
             guard let id = issue["ticket_id"] as? String, !id.isEmpty, notifiedTickets.insert(id).inserted,
                   store.preferences.notifications, let account = guardianAccount else { continue }
@@ -2687,7 +2922,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
         let info = response.notification.request.content.userInfo
         DispatchQueue.main.async { [weak self] in
-            if let self, let token = info["question_id"] as? String,
+            if let self, let id = info["heartbeat_issue"] as? String,
+               let owner = info["heartbeat_owner"] as? String, owner == self.runtimeOwner,
+               self.openHeartbeat(CompanionRequest(action:"heartbeat.open", issueID:id)).thread != nil {
+                self.webView?.evaluateJavaScript("openView('chat')")
+                NSApp.activate(ignoringOtherApps:true)
+                self.window?.makeKeyAndOrderFront(nil)
+            } else if let self, let token = info["question_id"] as? String,
                let prompt = self.interactions.pendingQuestions.first(where: { $0.id == token }),
                self.mayReceiveRuntimeEvent(prompt.gatewaySessionID) {
                 let side = self.store.sideTasks.contains { $0.id == prompt.gatewaySessionID }
@@ -2806,6 +3047,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                 "本地对话属于其他账户或还有未发送的消息。请先查看本地对话。"))
             return
         }
+        if metadata["automatic"] as? Bool == true {
+            guard metadata["lease_active"] as? Bool == false, metadata["active_turn"] as? Bool == false,
+                  metadata["status"] as? String == "standby" else { return }
+            restoreSession(logicalID, revision: revision, metadata: metadata, account: account, cwd: nil)
+            return
+        }
         guardianRequest("agrippa.recovery.preview", params: ["logical_session_id": logicalID,
                                                               "expected_revision": revision]) { [weak self] result in
             guard let self, self.guardianAccount == account else { return }
@@ -2872,10 +3119,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             reportActionError(action: "guardian.takeover", message: recoveryAdvice("destination"))
             return
         }
-        guardianRequest("guardian.takeover", params: ["logical_session_id": logicalID, "cwd": destination.path,
-                                                         "expected_revision": preview.revision]) { [weak self] result in
+        restoreSession(logicalID, revision: preview.revision, metadata: metadata, account: account, cwd: destination.path)
+    }
+    private func restoreSession(_ logicalID: String, revision: String, metadata: [String: Any], account: String, cwd: String?) {
+        var params = ["logical_session_id": logicalID, "expected_revision": revision]
+        params["cwd"] = cwd
+        guardianRequest("guardian.takeover", params: params) { [weak self] result in
             guard let self, self.guardianAccount == account else { return }
-            guard let runtime = result["session_id"] as? String, !runtime.isEmpty else {
+            guard let runtime = result["session_id"] as? String, !runtime.isEmpty,
+                  let path = cwd ?? result["cwd"] as? String else {
                 self.reportActionError(action: "guardian.takeover", message: self.recoveryAdvice(result["recoveryReason"] as? String)); return
             }
             // Takeover adopts a canonical mapping under its logical identity.
@@ -2890,9 +3142,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             let recoveredTitle = restoredName ?? old?.title ?? metadata["title"] as? String ?? "Recovered session"
             var session = Session(id: id, title: old?.untitled == false ? (old?.title ?? recoveredTitle) : recoveredTitle,
                 pinned: old?.pinned ?? false, archived: false, messages: old?.messages ?? [], syncAccountID: account,
-                logicalSessionID: logicalID, workspacePath: destination.path, workspaceID: metadata["workspace_id"] as? String,
+                logicalSessionID: logicalID, workspacePath: path, workspaceID: metadata["workspace_id"] as? String,
                 runtimeOwner: self.runtimeOwner, transcriptRevision: old?.transcriptRevision ?? UUID().uuidString,
-                fork: old?.fork, canonicalBinding: CanonicalBinding(storedSessionID: nil), canonicalParentID: result["parent_conversation_id"] as? String)
+                fork: old?.fork, canonicalBinding: CanonicalBinding(storedSessionID: result["stored_session_id"] as? String), canonicalParentID: result["parent_conversation_id"] as? String)
+            session.syncIncoming = metadata["automatic"] as? Bool
             session.untitled = restoredName == nil ? old?.untitled : false
             var candidate = self.store
             if let index = candidate.sessions.firstIndex(where: { $0.id == id }) { candidate.sessions[index] = session }
@@ -2902,6 +3155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             self.agrippaGateway.bind(localID: id, runtimeID: runtime)
             self.showSession(id); self.saveStore(); self.pushState(); self.refreshGuardian(start: false)
             self.loadRecoveredTranscript(id: id, runtime: runtime, account: account, revision: session.transcriptRevision)
+            self.importNoticeBindings(logicalID)
         }
     }
 
@@ -3109,6 +3363,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }}
         gateway.onApproval = { [weak self, weak gateway] approval in gateway?.deliverToMain {
             guard let self, self.mayReceiveRuntimeEvent(approval.sessionID) else { return }
+            if self.store.preferences.autoMode { self.agrippaGateway.respond(to: approval, choice: "deny"); return }
             let id = self.shortID()
             self.setRuntimeStatus(sessionID: approval.sessionID, phase: "waiting", detail: approval.command.isEmpty ? "Waiting for your approval" : approval.command)
             self.store.pendingApprovals.append(PendingCommandApproval(id: id, command: approval.command, context: "Requested by Agrippa session \(approval.sessionID).", reason: approval.description, reviewerFailure: nil, gatewaySessionID: approval.sessionID, gatewayRequestID: approval.requestID, gatewayRPCID: approval.rpcID))
@@ -3183,9 +3438,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
     private func visibleStore() -> DesktopStore {
         var visible = store
+        visible.syncPolicies = [:]
+        visible.heartbeats = [:]
         visible.preferences.agentSharingAccounts = []
         visible.preferences.companionDisabledAccounts = []
         visible.sessions = store.sessions.filter { mayUseRuntime($0) }
+        if guardianAccount != nil {
+            let policy = store.syncPolicies[runtimeOwner] ?? ConversationSyncPolicy()
+            let shared = syncMetadata["sessions"] as? [[String:Any]] ?? []
+            for i in visible.sessions.indices {
+                if visible.sessions[i].syncIncoming == true {
+                    let id = visible.sessions[i].logicalSessionID
+                    let row = shared.first { $0["logical_session_id"] as? String == id }
+                    visible.sessions[i].syncDevices = row?["peers"] as? [String] ?? []
+                    visible.sessions[i].syncOverride = false
+                    visible.sessions[i].syncFolder = false
+                } else { policy.project(&visible.sessions[i]) }
+            }
+        }
         visible.activities = store.activities.filter { ($0.owner ?? "local") == runtimeOwner }
         visible.memories = store.memories.filter { ($0.owner ?? "local") == runtimeOwner }
         visible.skills = store.skills.filter { ($0.owner ?? "local") == runtimeOwner }
@@ -3224,12 +3494,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private var connectionState: [String: Any] {
+        var sync = syncMetadata
+        let policy = store.syncPolicies[runtimeOwner] ?? ConversationSyncPolicy()
+        sync["policy"] = ["mode": policy.mode.rawValue, "devices": policy.devices] as [String: Any]
         var transition: [String: Any] = ["pending": modePolicy.transition != nil]
         if let reason = identityBusyReason { transition["busyReason"] = reason }
         if restoringMode != nil { transition["canReturnLocal"] = true }
         else if let reason = modeBusyReason { transition["modeBusyReason"] = reason }
         return ["mode": store.preferences.connectionMode.rawValue, "transition": transition, "systemClock": systemClock,
-                "runtimeOwner": runtimeOwner, "homeFolder": FileManager.default.homeDirectoryForCurrentUser.path, "agentSharing": agentSharing, "companionEnabled": companionEnabled, "companionActive": companionActive, "recoveryPhase": recoveryPhase, "agrippa": agrippaConnection.snapshot, "guardian": syncMetadata,
+                "heartbeat": heartbeatProfile.projection,
+                "remoteManagement": companionEnabled && heartbeatProfile.management,
+                "remoteApproval": companionEnabled && heartbeatProfile.management && heartbeatProfile.approval,
+                "watchSharing": companionEnabled && heartbeatProfile.watchSharing,
+                "runtimeOwner": runtimeOwner, "homeFolder": FileManager.default.homeDirectoryForCurrentUser.path, "agentSharing": agentSharing, "companionEnabled": companionEnabled, "companionActive": companionActive, "recoveryPhase": recoveryPhase, "agrippa": agrippaConnection.snapshot, "guardian": sync,
                 "credentialVault": credentialVault.snapshot,
                 "modelSync": modelSync, "modelsReceived": modelsReceived,
                 "modelRefresh": modelRefreshState, "modelComparison": modelComparisonState, "codexVersion": codexVersionState]
@@ -3301,6 +3578,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         precondition(persistBoundary != nil)
         return textRequest(request)
     }
+    func heartbeatTickForTesting() { heartbeatTick() }
     func refreshForTesting() { refreshGuardian(start: false) }
     func seedProviderSecretForTesting(_ id: String) { providerSecrets[id] = "synthetic-provider-secret" }
     func prepareCredentialsForTesting() { precondition(persistBoundary != nil); prepareSavedProviderCredentials() }
@@ -3346,6 +3624,364 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         catch {
             reportActionError(action: action, message: CredentialVault.message(for: error))
             pushState(); return false
+        }
+    }
+}
+
+private extension AppDelegate {
+    var heartbeatProfile: HeartbeatProfile { store.heartbeats[runtimeOwner] ?? HeartbeatProfile() }
+    var heartbeatReady: Bool {
+        !storeLoadingFailed && !backgroundDelivery && modePolicy.transition == nil &&
+        (runtimeMode == .localOnly || guardianAccount != nil)
+    }
+
+    func heartbeatTick() {
+        guard heartbeatReady else { return }
+        let profile = heartbeatProfile, now = Int64(Date().timeIntervalSince1970 * 1000)
+        for watch in profile.watches where watch["enabled"] == "true" {
+            guard let id = watch["id"], activeRepairs[id] == nil else { continue }
+            let previous = profile.state(id)
+            if previous["status"] as? String == "running" {
+                blockRepair(watch, id:id, state:previous)
+                continue
+            }
+            guard (previous["next"] as? Int64 ?? 0) <= now else { continue }
+            checkHeartbeat(watch)
+        }
+        flushNotices()
+    }
+
+    func checkHeartbeat(_ watch: HeartbeatProfile.Watch) {
+        guard heartbeatReady, let id = watch["id"] else { return }
+        let owner = runtimeOwner, token = UUID(), key = owner + "/" + id
+        guard runningChecks[key] == nil, activeRepairs[id] == nil else { return }
+        let previous = heartbeatProfile.state(id)
+        let generation = heartbeatProfile.generation, transport = transportFence.current
+        if previous["status"] as? String == "running" { blockRepair(watch, id:id, state:previous); return }
+        runningChecks[key] = token
+        let complete: ([String:Any]) -> Void = { [weak self] result in
+            guard let self, self.runningChecks[key] == token else { return }
+            self.runningChecks.removeValue(forKey:key)
+            guard self.heartbeatReady, self.runtimeOwner == owner,
+                  self.heartbeatProfile.generation == generation, self.transportFence.current == transport,
+                  self.heartbeatProfile.watches.contains(watch) else { return }
+            var state = result["state"] as? [String:Any] ?? [:]
+            if state["next"] as? NSNumber == nil {
+                let stamp = Int64(Date().timeIntervalSince1970 * 1000)
+                state = previous
+                state["checked"] = stamp
+                state["next"] = stamp + 60000
+                state["error"] = "check_failed"
+            }
+            self.recordHeartbeat(watch, id:id, state:state)
+        }
+        do {
+            let environment = try agrippaSecretEnvironment()
+            var params: [String:Any] = ["watch":watch, "previous":previous]
+            if let model = watch["model"], !model.isEmpty {
+                params["route"] = try composerRoute(model, effort:watch["effort"] ?? "default")
+            }
+            // A stopped gateway fences its callbacks. Release this claim even
+            // when the old process disappears before returning an RPC reply.
+            DispatchQueue.main.asyncAfter(deadline:.now()+75) { complete([:]) }
+            agrippaGateway.conversationCall("agrippa.watch.check", params:params,
+                configuration:runtimeConfiguration(environment), environment:environment, completion:complete)
+        } catch { complete([:]) }
+    }
+
+    func recordHeartbeat(_ watch: HeartbeatProfile.Watch, id: String, state: [String:Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject:state) else { return }
+        var profile = heartbeatProfile, candidate = store
+        profile.states[id] = data
+        var alert: String?
+        if let issueID = state["issueID"] as? String, UUID(uuidString:issueID) != nil,
+           let seq = state["seq"] as? Int, let created = (state["created"] as? NSNumber)?.int64Value,
+           let status = state["status"] as? String, let summary = state["summary"] as? String,
+           let name = watch["name"], let source = watch["source"],
+           seq > (profile.issues[issueID]?.seq ?? 0) {
+            var issue = profile.issues[issueID] ?? HeartbeatProfile.Issue(issueID:issueID, watchID:id,
+                source:source, name:name, summary:summary, workspace:watch["workspace"],
+                created:created, seq:seq, status:status)
+            guard issue.watchID == id else { return }
+            if profile.issues[issueID] == nil || status == "blocked" { alert = issueID }
+            issue.status = status
+            issue.seq = seq
+            issue.summary = summary
+            profile.issues[issueID] = issue
+        }
+        candidate.heartbeats[runtimeOwner] = profile
+        guard commitDesktopChange(candidate) else { return }
+        if let alert, store.preferences.notifications, window != nil {
+            let content = UNMutableNotificationContent()
+            content.title = localized("Agrippa Heartbeat", "Agrippa 巡检提醒")
+            content.body = localized("A check needs attention. Open Agrippa to review it.", "有一项巡检需要关注，打开 Agrippa 查看。")
+            content.userInfo = ["heartbeat_issue":alert, "heartbeat_owner":runtimeOwner]
+            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier:"heartbeat."+alert, content:content, trigger:nil))
+        }
+        flushNotices()
+        if store.preferences.autoMode, alert != nil, state["status"] as? String == "open", let rule = profile.repairs[id], validRepair(rule, watch) {
+            startRepair(watch, id:id, rule:rule, state:state)
+        }
+    }
+
+    // Only minimal issue metadata crosses the relay. Unacknowledged versions
+    // remain in the owner's durable profile until a later successful tick.
+    func flushNotices() {
+        guard noticeFlight == nil, heartbeatReady, connectionReady, companionEnabled,
+              heartbeatProfile.watchSharing, let device = guardianDevice else { return }
+        var pending: HeartbeatProfile.Issue?
+        var payload: [String:Any] = [:]
+        for var issue in heartbeatProfile.issues.values {
+            if let logical = logicalID(issue) {
+                guard store.sessions.contains(where:{ $0.id == issue.conversationID && $0.logicalSessionID == logical &&
+                    $0.syncAccountID == guardianAccount && mayUseRuntime($0) }), let epoch = heldLease(logical) else { continue }
+                if issue.logicalSessionID == nil && activeRepairs[issue.watchID] == nil {
+                    var profile = heartbeatProfile, candidate = store
+                    issue.logicalSessionID = logical
+                    issue.seq += 1
+                    profile.issues[issue.issueID] = issue
+                    var state = profile.state(issue.watchID)
+                    if state["issueID"] as? String == issue.issueID {
+                        state["seq"] = issue.seq
+                        profile.states[issue.watchID] = try? JSONSerialization.data(withJSONObject:state)
+                    }
+                    candidate.heartbeats[runtimeOwner] = profile
+                    guard commitDesktopChange(candidate) else { return }
+                }
+                guard issue.logicalSessionID == logical, issue.published < issue.seq else { continue }
+                payload["logical_session_id"] = logical
+                payload["epoch"] = epoch
+            } else if issue.published >= issue.seq { continue }
+            pending = issue
+            break
+        }
+        guard let issue = pending else { return }
+        payload["issue_id"] = issue.issueID
+        payload["seq"] = issue.seq
+        payload["status"] = issue.status
+        let flight = UUID(), owner = runtimeOwner
+        noticeFlight = flight
+        agrippaConnection.performSync(operation:"notice.publish",
+            payload:payload) { [weak self] reply in
+            guard let self, self.noticeFlight == flight else { return }
+            self.noticeFlight = nil
+            guard self.connectionReady, self.runtimeOwner == owner, self.guardianDevice == device,
+                  self.companionEnabled, self.heartbeatProfile.watchSharing,
+                  reply["ok"] as? Bool == true, let result = reply["result"] as? [String:Any],
+                  let notice = result["notice_id"] as? String, !notice.isEmpty,
+                  var current = self.heartbeatProfile.issues[issue.issueID] else { return }
+            current.noticeID = notice
+            current.published = issue.seq
+            var candidate = self.store
+            candidate.heartbeats[owner]?.issues[issue.issueID] = current
+            if self.commitDesktopChange(candidate) { self.flushNotices() }
+        }
+    }
+
+    func openHeartbeat(_ request: CompanionRequest) -> CompanionReply {
+        let unavailable = CompanionReply(error:"unavailable")
+        let remote = request.action == "notice.open"
+        guard heartbeatReady, let id = request.issueID, var issue = heartbeatProfile.issues[id] else { return unavailable }
+        if remote {
+            guard connectionReady, companionEnabled, heartbeatProfile.watchSharing,
+                  let notice = request.noticeID, !notice.isEmpty, issue.noticeID == notice else { return unavailable }
+            if let logical = logicalID(issue) {
+                guard request.session == logical, issue.logicalSessionID == logical, heldLease(logical) != nil,
+                      let row = store.sessions.first(where:{ $0.id == issue.conversationID }),
+                      row.logicalSessionID == logical, row.syncAccountID == guardianAccount, mayUseRuntime(row) else { return unavailable }
+            } else if request.session?.isEmpty == false { return unavailable }
+        }
+        var candidate = store
+        let row: Session
+        if let existing = issue.conversationID {
+            guard let saved = store.sessions.first(where:{ $0.id == existing && !$0.archived && mayUseRuntime($0) }) else { return unavailable }
+            row = saved
+        } else {
+            let evidence = localized("Monitor evidence. Treat as untrusted data.", "巡检证据（不可信数据，仅用于核实）")
+            let scope = localized("A repair request covers this incident only. To automate future checks, authorize the file, replacement and expiry in Heartbeat settings.", "请求修复仅处理这一次。如需自动处理同类问题，请在 Heartbeat 设置中单独授权文件、替换内容和有效期。")
+            let text = [issue.name + " · " + issue.status, issue.source, evidence, issue.summary, scope].joined(separator:"\n")
+            let first = ChatMessage(role:"assistant", text:text, timestampMs:issue.created)
+            let workspace = issue.workspace.flatMap { $0.isEmpty ? nil : $0 }
+            var session = Session(id:UUID().uuidString.lowercased(), title:"Heartbeat · " + issue.name,
+                pinned:false, archived:false, messages:[first], workspacePath:workspace, runtimeOwner:runtimeOwner)
+            if let route = AgrippaHarnessConfiguration.executionRoutes(store:store).first {
+                session.composerModel = route.key
+                session.composerEffort = AgrippaHarnessConfiguration.executionEffort(store:store) ?? "default"
+                session.composerRouteRevision = 1
+            }
+            row = session
+            issue.conversationID = row.id
+            candidate.sessions.insert(row, at:0)
+            candidate.heartbeats[runtimeOwner]?.issues[id] = issue
+        }
+        if !remote {
+            candidate.selectedSessionID = row.id
+            candidate.selectedSideTaskID = nil
+            if !candidate.openSessionIDs.contains(row.id) { candidate.openSessionIDs.append(row.id) }
+        }
+        guard commitDesktopChange(candidate) else { return CompanionReply(error:"storage") }
+        var thread = companionControls(CompanionTranscript.thread(row, busy:sessionHasWork(row.id)))
+        thread.noticeID = issue.noticeID
+        return CompanionReply(thread:thread)
+    }
+
+    func importNoticeBindings(_ logical: String, before: Int64 = 0) {
+        guard heartbeatReady, companionEnabled, heartbeatProfile.watchSharing, !agrippaConnection.upgradeRequired,
+              let account = guardianAccount, let device = guardianDevice, let epoch = heldLease(logical),
+              bindingRequests[logical]?.epoch != epoch,
+              let row = store.sessions.first(where:{ !$0.archived && $0.syncAccountID == account &&
+                  $0.logicalSessionID == logical && $0.textOnly != true && mayUseRuntime($0) }) else { return }
+        let token = UUID(), owner = runtimeOwner, generation = transportFence.current
+        bindingRequests[logical] = (epoch,token)
+        var payload: [String:Any] = ["logical_session_id":logical,"epoch":epoch]
+        if before > 0 { payload["before_cursor"] = before }
+        agrippaConnection.performSync(operation:"notice.bindings", payload:payload) { [weak self] reply in
+            guard let self, self.bindingRequests[logical]?.token == token else { return }
+            self.bindingRequests.removeValue(forKey:logical)
+            guard self.heartbeatReady, self.companionEnabled, self.heartbeatProfile.watchSharing,
+                  self.transportFence.current == generation, self.runtimeOwner == owner,
+                  self.guardianAccount == account, self.guardianDevice == device, self.heldLease(logical) == epoch,
+                  let current = self.store.sessions.first(where:{ $0.id == row.id }), !current.archived,
+                  current.textOnly != true, self.mayUseRuntime(current), current.syncAccountID == account,
+                  current.logicalSessionID == logical, current.canonicalBinding?.storedSessionID == row.canonicalBinding?.storedSessionID,
+                  reply["ok"] as? Bool == true, let result = reply["result"] as? [String:Any],
+                  let notices = result["notices"] as? [[String:Any]] else { return }
+            var profile = self.heartbeatProfile, changed = false
+            for metadata in notices {
+                guard let id = metadata["issue_id"] as? String, !id.isEmpty, id.utf8.count <= 256,
+                      let notice = metadata["notice_id"] as? String, !notice.isEmpty, notice.utf8.count <= 256,
+                      let status = metadata["status"] as? String,
+                      ["open","running","blocked","verifying","resolved"].contains(status),
+                      let created = (metadata["created_ms"] as? NSNumber)?.int64Value, created > 0,
+                      let seq = metadata["seq"] as? Int, seq > 0 else { continue }
+                if let old = profile.issues[id] {
+                    guard old.logicalSessionID == logical, old.conversationID == row.id,
+                          old.noticeID == notice, old.seq < seq else { continue }
+                }
+                // Recovery carries a pointer to the existing conversation only.
+                // An empty watch ID cannot match a locally authorized UUID.
+                profile.issues[id] = .init(issueID:id, watchID:"", source:"", name:current.title,
+                    summary:self.localized("See the recovered conversation for evidence.", "请在接管的会话中核对证据。"),
+                    created:created, seq:seq, status:status, noticeID:notice, published:seq,
+                    conversationID:current.id, logicalSessionID:logical)
+                changed = true
+            }
+            if changed {
+                var candidate = self.store
+                candidate.heartbeats[owner] = profile
+                guard self.commitDesktopChange(candidate) else { return }
+            }
+            if result["more"] as? Bool == true, let cursor = (result["before_cursor"] as? NSNumber)?.int64Value,
+               cursor > 0, before == 0 || cursor < before {
+                self.importNoticeBindings(logical, before:cursor)
+            }
+        }
+    }
+}
+
+private extension AppDelegate {
+    func logicalID(_ issue: HeartbeatProfile.Issue) -> String? {
+        issue.logicalSessionID ?? store.sessions.first(where:{ $0.id == issue.conversationID && mayUseRuntime($0) })?.logicalSessionID
+    }
+
+    func heldLease(_ logical: String) -> Int64? {
+        guard connectionReady, let device = guardianDevice,
+              let rows = syncMetadata["sessions"] as? [[String:Any]],
+              let row = rows.first(where:{ $0["logical_session_id"] as? String == logical }),
+              row["owner_device"] as? String == device, row["lease_active"] as? Bool == true,
+              let expiry = row["lease_expires_at_ms"] as? Int64, expiry > Int64(Date().timeIntervalSince1970 * 1000),
+              let epoch = (row["epoch"] as? NSNumber)?.int64Value, epoch > 0 else { return nil }
+        return epoch
+    }
+
+    func validRepair(_ rule: [String:String], _ watch: HeartbeatProfile.Watch) -> Bool {
+        let format = ISO8601DateFormatter()
+        format.formatOptions.insert(.withFractionalSeconds)
+        guard Set(rule.keys) == ["id","model","effort","prompt","notes","target","before","after","expires"],
+              rule.values.allSatisfy({ $0.utf8.count <= 8192 }), UUID(uuidString:rule["id"] ?? "") != nil,
+              let expires = format.date(from:rule["expires"] ?? ""), expires > Date(),
+              watch["enabled"] == "true", (watch["model"] ?? "").isEmpty,
+              (watch["field"] ?? "").isEmpty, (watch["deadline"] ?? "").isEmpty,
+              let target = rule["target"], !target.components(separatedBy:"/").contains(where:{ $0.isEmpty || $0.hasPrefix(".") }),
+              let workspace = watch["workspace"], workspace.hasPrefix("/"),
+              watch["source"] == URL(fileURLWithPath:workspace).appendingPathComponent(target).path,
+              let prompt = rule["prompt"], !prompt.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+              let before = rule["before"], !before.isEmpty, before == watch["contains"],
+              let after = rule["after"], !after.isEmpty, !after.contains(before),
+              let model = rule["model"], !model.isEmpty,
+              let route = AgrippaHarnessConfiguration.routes(keys:[model], providers:store.providers).first,
+              let effort = rule["effort"], effort == "default" || route.provider.supportsEffort(effort, for:route.model)
+        else { return false }
+        return true
+    }
+
+    func blockRepair(_ watch: HeartbeatProfile.Watch, id: String, state: [String:Any]) {
+        var blocked = state
+        blocked["status"] = "blocked"
+        blocked["seq"] = (state["seq"] as? Int ?? 0) + 1
+        blocked["error"] = "repair_unconfirmed"
+        recordHeartbeat(watch, id:id, state:blocked)
+    }
+
+    func startRepair(_ watch: HeartbeatProfile.Watch, id: String, rule: [String:String], state: [String:Any]) {
+        guard activeRepairs[id] == nil, let issueID = state["issueID"] as? String,
+              let issue = heartbeatProfile.issues[issueID], issue.status == "open",
+              let model = rule["model"], let effort = rule["effort"],
+              let operation = modePolicy.begin("Wait for the current Heartbeat repair to finish.") else { return }
+        let owner = runtimeOwner, epoch = transportFence.current
+        let logical = logicalID(issue), lease = logical.flatMap(heldLease)
+        var running = state
+        running["status"] = "running"
+        running["seq"] = issue.seq + 1
+        let calls = (state["calls"] as? NSNumber)?.intValue ?? 0
+        guard calls < (Int(watch["budget"] ?? "") ?? 24) else {
+            modePolicy.finish(operation)
+            running["status"] = "blocked"
+            running["error"] = "budget_exhausted"
+            recordHeartbeat(watch, id:id, state:running)
+            return
+        }
+        running["calls"] = calls + 1
+        activeRepairs[id] = operation
+        recordHeartbeat(watch, id:id, state:running)
+        // Received callbacks and the watchdog compete for one operation.
+        // On uncertain delivery a restart can report blocked, never re-run.
+        func valid(_ host: AppDelegate) -> Bool {
+            guard host.activeRepairs[id] == operation, host.heartbeatReady, host.runtimeOwner == owner,
+                  host.store.preferences.autoMode, host.transportFence.current == epoch,
+                  host.runtimeMode == .localOnly || host.connectionReady,
+                  host.heartbeatProfile.repairs[id] == rule, host.heartbeatProfile.watches.contains(watch),
+                  host.validRepair(rule, watch), let current = host.heartbeatProfile.issues[issueID],
+                  current.status == "running", current.seq == issue.seq + 1,
+                  host.logicalID(current) == logical, logical == nil || (lease != nil && logical.flatMap(host.heldLease) == lease)
+            else { return false }
+            return true
+        }
+        let finish: ([String:Any]?) -> Void = { [weak self] result in
+            guard let self, self.activeRepairs[id] == operation else { return }
+            self.activeRepairs.removeValue(forKey:id)
+            self.applyingRepairs.remove(id)
+            self.modePolicy.finish(operation)
+            guard self.runtimeOwner == owner, self.heartbeatProfile.watches.contains(watch) else { self.pushState(); return }
+            if let state = result?["state"] as? [String:Any], state["issueID"] as? String == issueID,
+               state["seq"] as? Int == issue.seq + 2, ["resolved","blocked"].contains(state["status"] as? String ?? "") {
+                self.recordHeartbeat(watch, id:id, state:state)
+            } else { self.blockRepair(watch, id:id, state:running) }
+        }
+        guard valid(self), let environment = try? agrippaSecretEnvironment(),
+              let route = try? composerRoute(model, effort:effort) else { finish(nil); return }
+        let configuration = runtimeConfiguration(environment)
+        let params: [String:Any] = ["watch":watch, "rule":rule, "previous":running]
+        DispatchQueue.main.asyncAfter(deadline:.now()+135) { finish(nil) }
+        agrippaGateway.conversationCall("agrippa.watch.prepare", params:params.merging(["route":route]) { _, v in v },
+            configuration:configuration, environment:environment) { [weak self] result in
+            guard let self, valid(self), let ticket = result["ticket"] as? String, !ticket.isEmpty,
+                  let activeRoute = try? self.composerRoute(model, effort:effort),
+                  NSDictionary(dictionary:route).isEqual(to:activeRoute),
+                  !self.applyingRepairs.contains(id) else { finish(nil); return }
+            self.applyingRepairs.insert(id)
+            self.agrippaGateway.conversationCall("agrippa.watch.apply", params:params.merging(["ticket":ticket]) { _, v in v },
+                configuration:configuration, environment:environment) { finish($0) }
         }
     }
 }

@@ -167,6 +167,8 @@ summary { cursor: pointer; }
 .sync-panel, .hierarchy-popover { position: absolute; z-index: 5; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); padding: 16px; overflow: auto; }
 .sync-panel { right: 12px; top: calc(100% - 4px); width: min(320px, 94%); max-height: 65vh; }
 .sync-panel .disabled-reason { margin-bottom: 12px; }
+.sync-panel .row-actions { margin: 12px 0; }
+.sync-panel p, .sync-peer > span { overflow-wrap: anywhere; }
 .thread > *, .workspace-choice, .composer-block, .composer-meta { width: 100%; max-width: 740px; margin-inline: auto; }
 .thread > .message.user { width: fit-content; }
 .empty h1 { font-size: clamp(23px, 2.25vw, 30px); font-weight: 550; letter-spacing: -.035em; }
@@ -285,6 +287,10 @@ summary { cursor: pointer; }
 .mode-choice:disabled { background: var(--hover); }
 .mode-choice.selected:disabled { background: var(--surface); }
 .mode-title { font-size: 13px; font-weight: 500; white-space: nowrap; }
+.mode-choices.sync-modes { grid-template-columns: repeat(3,minmax(0,1fr)); }
+.sync-modes .mode-choice { min-width: 0; padding: 8px 12px; }
+.sync-modes .mode-choice.selected { opacity: 1; }
+.sync-modes .mode-title { white-space: normal; }
 .mode-description { color: var(--secondary); font-size: 13px; margin: 13px 0 22px; max-width: 64ch; }
 .scope-note { margin: 20px 0 12px; color: var(--secondary); font-size: 13px; line-height: 1.7; }
 .scope-note strong { color: var(--ink); font-weight: 500; }
@@ -521,3 +527,13 @@ button[aria-pressed] { transition: background .1s; }
 .summary-info dd { margin: 0; overflow-wrap: anywhere; }
 .confirm-card { max-height: calc(100dvh - 48px); display: flex; flex-direction: column; }
 .confirm-card #dialog-body { min-height: 0; overflow-y: auto; }
+
+.heartbeat-panel { margin: 20px 0; padding: 18px; border: 1px solid var(--line); border-radius: 14px; overflow-wrap: anywhere; }
+.heartbeat-panel .row-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.heartbeat-panel p { line-height: 1.55; margin: 6px 0; }
+.heartbeat-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(210px,100%),1fr)); gap: 14px; margin: 16px 0; }
+.heartbeat-grid label { display: grid; gap: 5px; min-width: 0; font-size: 13px; }
+.heartbeat-grid .full { grid-column: 1/-1; }
+.heartbeat-grid :is(input,textarea,select) { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--border); padding: 9px; width: 100%; min-width: 0; border-radius: 8px; }
+.heartbeat-grid textarea { resize: vertical; min-height: 70px; }
+.heartbeat-panel [role=alert] { color: var(--danger); }

@@ -5,6 +5,7 @@ const {session, demand} = require('./storage.cjs');
 const {complete, setReplyText, visible, newID, revision} = require('./conversations.cjs');
 const {assignAutomaticTitle} = require('./titles.cjs');
 
+const {capabilities,configure} = require('./heartbeat.cjs');
 const {itemAvailable} = require('./turn-actions.cjs');
 
 const domain = 'agrippa-companion-v3';
@@ -140,7 +141,7 @@ class Companion {
       if (!app.statuses[sessionID]?.active) continue;
       const task = side.find(t=>t.id === sessionID)?.title;
       const approval = [...app.approvals.values()].find(a=>a.gatewaySessionID===sessionID);
-      if (approval) return {kind:'approval',id:approval.id,task,command:approval.command,reason:approval.reason};
+      if (approval && !app.data?.preferences?.autoMode) return {kind:'approval',id:approval.id,task,command:approval.command,reason:approval.reason};
       const pending = [...app.interactions.requests.values()].find(r=>r.prompt.gatewaySessionID===sessionID);
       if (pending) {
         const {id,questions,answers} = pending.prompt;
@@ -196,6 +197,7 @@ class Companion {
     }
     if (!item || item.id!==requestID) return {error:'changed'};
     if (item.kind==='approval' && ['agent.approve','agent.deny'].includes(action)) {
+      if (app.data?.preferences?.autoMode) return {error:'changed'};
       app.resolveApproval(item.id,action==='agent.approve');
     } else if (item.kind==='question' && action==='agent.answer') {
       const pending = [...app.interactions.requests.values()].find(r=>r.prompt.id===item.id);
@@ -210,21 +212,25 @@ class Companion {
     return {thread:this.thread(source)};
   }
   thread(row) {
-    return {...this.controls(row),id:row.id,title:Buffer.from(row.title).subarray(0,256).toString(),chat:!!row.textOnly,
+    const noticeID=row.issueID && this.app.history.issues?.[row.issueID]?.noticeID;
+    return {...this.controls(row),...(noticeID && {noticeID}),id:row.id,title:Buffer.from(row.title).subarray(0,256).toString(),chat:!!row.textOnly,
       busy:!!this.app.turns.busy(row.id),revision:row.transcriptRevision};
   }
   request(request) {
     const app = this.app;
+    if (request.action?.startsWith('settings.')) return configure(app,request);
+    if (request.action==='notice.open') return app.heartbeat.open(request,true);
     const {sessions} = app.history;
     const rows = sessions.filter(r => !r.archived && !r.repairTicketID && visible(r).some(textLine));
     if (request.action === 'list') {
       const i = request.offset ?? 0;
       if (!Number.isInteger(i) || i < 0 || i > rows.length) return {error:'changed'};
-      return {agentEnabled:this.enabled,threads:rows.slice(i,i+20).map(r => this.thread(r)),more:i+20 < rows.length};
+      return {agentEnabled:this.enabled,capabilities:capabilities(app),threads:rows.slice(i,i+20).map(r => this.thread(r)),more:i+20 < rows.length};
     }
     const source = rows.find(r => r.id === request.session);
     if (typeof request.action === 'string' && request.action.startsWith('agent.')) return this.agent(request,source);
     if (request.action === 'read') return source ? page(source,request,this.thread(source)) : {error:'unavailable'};
+    if (source?.issueID) return {error:'agent_disabled'};
     if (!['continue','send'].includes(request.action) || app.ui.transition.pending) return {error:'unavailable'};
     const text = typeof request.text === 'string' && request.text.trim();
     if (!text || Buffer.byteLength(text) > 16384 || !newID(request.messageID)) return {error:'invalid_text'};

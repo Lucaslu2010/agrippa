@@ -217,7 +217,7 @@ class Vault:
         self.public_key = b64(mlkem.public_key().public_bytes_raw() + x25519.public_key().public_bytes_raw())
         self.signing = Ed25519PrivateKey.from_private_bytes(_decode_fixed(value['signing'], 32))
         self.archive_signing_key = b64(self.signing.public_key().public_bytes_raw())
-        for key_id in self.key_ids():
+        for key_id in [*self.key_ids(), *value.get('session_keys', {})]:
             self.key(key_id)
         if not existing:
             atomic_private(self.path, canonical(value))
@@ -247,26 +247,34 @@ class Vault:
             fields['previous_public_key'] = self._value['previous_public_key']
         return fields
 
-    def _remember(self, key_id: str, key: bytes, legacy: bool):
-        if key_id in self._value['keys']:
-            if self.is_legacy(key_id) != legacy or not hmac.compare_digest(self.key(key_id), key):
+    def _remember(self, key_id: str, key: bytes, legacy: bool, session=None):
+        scoped = self._value.get('session_keys', {})
+        if key_id in self._value['keys'] or key_id in scoped:
+            if (self.session_for(key_id) != session or self.is_legacy(key_id) != legacy
+                    or not hmac.compare_digest(self.key(key_id), key)):
                 raise ValueError('conflicting archive grant')
             return
-        updated = {**self._value, 'keys': {**self._value['keys'], key_id: b64(key)}}
+        if session is not None:
+            if legacy or not isinstance(session, str) or not session or session == 'account-extensions':
+                raise ValueError('invalid session key scope')
+            updated = {**self._value, 'session_keys': {**scoped, key_id: {'session': session, 'key': b64(key)}}}
+        else:
+            updated = {**self._value, 'keys': {**self._value['keys'], key_id: b64(key)}}
         if legacy:
             updated['legacy_keys'] = [*self._value['legacy_keys'], key_id]
         atomic_private(self.path, canonical(updated))
         self._value = updated
 
-    def create_key(self) -> tuple[str, bytes]:
+    def create_key(self, *, session=None) -> tuple[str, bytes]:
         key = os.urandom(32)
         ident = hashlib.sha256(key).hexdigest()
-        self._remember(ident, key, False)
+        self._remember(ident, key, False, session)
         return ident, key
 
     def key(self, key_id: str) -> bytes:
         try:
-            key = _decode_fixed(self._value['keys'][identifier(key_id)], 32)
+            scoped = self._value.get('session_keys', {}).get(identifier(key_id))
+            key = _decode_fixed(scoped['key'] if scoped else self._value['keys'][key_id], 32)
         except KeyError as exc:
             raise ValueError('archive key unavailable; enrollment required') from exc
         if hashlib.sha256(key).hexdigest() != key_id:
@@ -274,7 +282,11 @@ class Vault:
         return key
 
     def key_ids(self) -> list[str]:
+        """Only account-wide keys can be forwarded by legacy device enrollment."""
         return sorted(self._value['keys'])
+
+    def session_for(self, key_id):
+        return self._value.get('session_keys', {}).get(key_id, {}).get('session')
 
     def is_legacy(self, key_id: str) -> bool:
         return key_id in self._value['legacy_keys']
@@ -293,7 +305,7 @@ class Vault:
         value = {**header, 'ciphertext': b64(ciphertext)}
         return {**value, 'signature': b64(self.signing.sign(canonical(value)))}
 
-    def accept_share(self, envelope: dict, sender: str, signing_key: str) -> str:
+    def accept_share(self, envelope: dict, sender: str, signing_key: str, *, session=None) -> str:
         if (not isinstance(envelope, dict) or
                 set(envelope) != {'version', 'suite', 'from', 'to', 'key_id', 'legacy', 'ciphertext', 'signature'}
                 or type(envelope['version']) is not int or envelope['version'] != 2
@@ -313,10 +325,12 @@ class Vault:
             raise ValueError('archive key envelope authentication failed') from exc
         if len(key) != 32 or hashlib.sha256(key).hexdigest() != key_id:
             raise ValueError('archive key identity mismatch')
-        self._remember(key_id, key, value['legacy'])
+        self._remember(key_id, key, value['legacy'], session)
         return key_id
 
     def seal(self, payload: dict, key_id: str, scope: str) -> dict:
+        if self.session_for(key_id) not in (None, scope):
+            raise ValueError('session key scope mismatch')
         if self.is_legacy(key_id):
             raise ValueError('historical archive keys are read-only')
         data = canonical(payload)
@@ -330,6 +344,8 @@ class Vault:
         return {**value, 'signature': b64(self.signing.sign(canonical(value)))}
 
     def open(self, envelope: dict, scope: str, signing_key: str | None = None) -> dict:
+        if self.session_for(envelope['key_id']) not in (None, scope):
+            raise ValueError('session key scope mismatch')
         value = {k: v for k, v in envelope.items() if k != 'signature'}
         if value.get('version') != 1:
             raise ValueError('unsupported manifest schema')

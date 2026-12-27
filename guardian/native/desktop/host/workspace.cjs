@@ -5,7 +5,7 @@ const {resolve,relative,sep,isAbsolute,dirname,basename}=require('node:path');
 const {tmpdir}=require('node:os');
 const {session,demand}=require('./storage.cjs');
 
-const allowed = new Set(['list','read','search','changes','outputs','locate','history','history.clear',
+const allowed = new Set(['list','read','search','changes','outputs','locate','history','experience','history.clear',
   'worktree','restore.preview','restore.apply','restore.undo','reveal','edit','subagents','download']);
 const exclusive = new Set(['history.clear','worktree','restore.apply','restore.undo']);
 
@@ -35,11 +35,12 @@ class Workspace {
   async request(input) {
     const {sessionID:id,method,params={}}=input || {};
     const app=this.app;
-    const write=exclusive.has(method);
+    const write=exclusive.has(method) || method==='experience' && params?.action!=='list';
     let locked;
     try {
       demand(allowed.has(method) && params && typeof params==='object' && !Array.isArray(params) &&
         !Object.hasOwn(params,'conversation_id'),'invalid');
+      if (method==='experience') demand(app.data.capabilities.memory,'unavailable');
       const row=projectRow(app,id,true);
       const root=row.workspacePath;
       const turns=app.turns;
@@ -47,7 +48,7 @@ class Workspace {
       const artifact=typeof params.path==='string' && params.path.startsWith('artifact:');
       demand(!artifact || stage || method==='read','invalid');
       const readOnly=artifact || method==='subagents' || !root && ['list','search','read','download'].includes(method);
-      const valid=()=>demand(app.turns===turns && projectRow(app,id,readOnly)===row && row.workspacePath===root,'changed');
+      const valid=()=>demand((method!=='experience' || app.data.capabilities.memory) && app.turns===turns && projectRow(app,id,readOnly)===row && row.workspacePath===root,'changed');
       valid();
       if (readOnly) {
         if (method==='subagents' && !row.canonicalBinding) return {conversation_id:id,subagents:[],messages:[],truncated:false};

@@ -2,9 +2,17 @@
 
 The renderer in [GuardianUI.html](GuardianUI.html) and [GuardianUI](GuardianUI/) is shared by all three desktop applications. Windows and Linux use the [Electron host](host/main.cjs). macOS uses [AppKit and WebKit](../macos/GuardianApp.swift). Each host runs its own copy of the Agrippa runtime. There is no dependency on another computer for local desktop work.
 
+## Heartbeat
+
+Open **Settings → Heartbeat** or enter `/heartbeat watch` in the desktop terminal. This profile owns its schedule, and checks run while the owning profile is active. A public HTTPS resource or a local text file can be monitored without a model. Selecting a monitor model sends a sample to its provider. Opening an alert uses your conversation model. For a recurring fix, review the exact replacement, project, expiry and repair model before granting permission on the owning computer.
+
+**Settings → Connection** has separate switches for remote management, approval settings and Heartbeat alerts. The [usage guide](../../docs/ultimate-heartbeat.md) explains scheduled checks, alerts and their boundaries; see [mobile setup](../ios/README.md) for iPhone and iPad.
+
 ## First run
 
 Get the available desktop application or standalone CLI for your system from the [official Agrippa downloads page](https://agrippa.wh1spered.com/#download). Check the listed platform and version before downloading; the packages described here are source-supported and may not all be published in a given release.
+
+For releases that provide a desktop installer, Windows x64 uses an installer executable and Linux x64 uses a self-contained shell installer. The Linux installer installs for the current user and adds an applications-menu entry. Check the published package and signing status before installing; installer availability may differ by release. Archive packages can still be used as described below.
 
 | System | Desktop | Included terminal |
 | --- | --- | --- |

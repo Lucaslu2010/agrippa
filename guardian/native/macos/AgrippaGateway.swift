@@ -329,10 +329,11 @@ final class AgrippaGateway: NSObject, URLSessionWebSocketDelegate {
 
     func guardianCall(_ method: String, params: [String: Any] = [:], start: Bool = false,
                       configuration: String = "", environment: [String: String] = [:],
+                      background: Bool = false,
                       completion: @escaping ([String: Any]) -> Void) {
         queue.async {
             let token = UUID()
-            if start { self.userOperations.insert(token) }
+            if start && !background { self.userOperations.insert(token) }
             var finished = false
             let finish: ([String: Any]) -> Void = { result in
                 guard !finished else { return }; finished = true
@@ -717,7 +718,7 @@ final class AgrippaGateway: NSObject, URLSessionWebSocketDelegate {
                 self.queue.async { self.pending.removeValue(forKey: id)?(result) }
             }
         } else { send(["jsonrpc": "2.0", "id": id, "method": method, "params": params]) }
-        let timeout: TimeInterval = ["agrippa.conversation.chat", "guardian.takeover", "agrippa.recovery.preview"].contains(method) ? 180 : 30
+        let timeout: TimeInterval = ["agrippa.conversation.chat", "agrippa.conversation.sync", "guardian.takeover", "agrippa.recovery.preview"].contains(method) ? 180 : (method.hasPrefix("agrippa.watch.") ? 60 : 30)
         queue.asyncAfter(deadline: .now() + timeout) { self.pending.removeValue(forKey: id)?(["error": "Gateway request timed out."]) }
     }
 
@@ -736,8 +737,21 @@ final class AgrippaGateway: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    // Called on the gateway queue; internal so the real wire dispatcher can be
-    // exercised without launching a runtime or accessing a user's account home.
+    private func guardianUpdate(_ data: [String: Any]) {
+        guard let accountID, let deviceID else { return }
+        // Bind on the serial socket queue, before any tool, question or token.
+        for row in data["sessions"] as? [[String: Any]] ?? [] {
+            guard row["automatic"] as? Bool == true, row["owner_device"] as? String == deviceID,
+                  row["status"] as? String == "continuing", let id = row["logical_session_id"] as? String,
+                  let runtime = row["session_id"] as? String, let operation = row["operation_id"] as? String,
+                  UUID(uuidString: operation) != nil else { continue }
+            installBinding(id, runtime)
+            activeTurns[id] = operation
+        }
+        onGuardianUpdate?(accountID, data)
+    }
+
+    // Keep the real wire dispatcher testable without starting the user's profile.
     func handle(_ frame: [String: Any]) {
         if let id = frame["id"] as? Int, let callback = pending.removeValue(forKey: id) {
             if let result = frame["result"] as? [String: Any] { callback(result); return }
@@ -772,7 +786,7 @@ final class AgrippaGateway: NSObject, URLSessionWebSocketDelegate {
             }
             return
         }
-        if method == "guardian.update", let accountID, let params = frame["params"] as? [String: Any] { onGuardianUpdate?(accountID, params); return }
+        if method == "guardian.update", let params = frame["params"] as? [String: Any] { guardianUpdate(params); return }
         if method == "clarify" { receiveQuestion(frame); return }
         if method == "approval", let id = frame["id"] as? String, let params = frame["params"] as? [String: Any] {
             let runtime = params["session_id"] as? String ?? ""
@@ -798,9 +812,7 @@ final class AgrippaGateway: NSObject, URLSessionWebSocketDelegate {
         case "todo.updated":
             if let owner = runtimeToLocal[runtime] { updatePlan(owner, payload) }
         case "guardian.update":
-            if let accountID, let update = params["payload"] as? [String: Any] {
-                onGuardianUpdate?(accountID, update)
-            }
+            if let update = params["payload"] as? [String: Any] { guardianUpdate(update) }
         case "agrippa.steer":
             if runtimeToLocal[runtime] == local, payload["conversation_id"] as? String == local {
                 onManagedSteer?(local, payload)

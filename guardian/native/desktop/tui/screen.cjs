@@ -133,6 +133,7 @@ class Screen {
       return;
     }
     if(this.busy&&!m)return;
+    if(!m&&ctrl&&name==='g')return void this.run(()=>this.submit('/heartbeat watch latest'));
     if(!m&&ctrl&&name==='p')return void this.run(()=>this.submit('/search'));
     if(!m&&ctrl&&name==='f')return void this.run(()=>this.submit('/attach'));
     if(!m&&ctrl&&name==='o')return void this.run(()=>this.submit('/settings'));

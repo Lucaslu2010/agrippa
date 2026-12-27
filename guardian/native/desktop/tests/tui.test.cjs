@@ -43,6 +43,17 @@ test('composer handles split bracketed paste, emoji deletion, and terminal escap
   assert.deepEqual(wrap('A你好👩‍💻',4),['A你','好👩‍💻']);
 });
 
+test('Ctrl+G opens the latest Heartbeat notice without consuming the draft',async t=>{
+  const {ui,input}=terminal(t);
+  const sent=[];
+  ui.submit=async line=>sent.push(line);
+  ui.set('keep this draft');
+  input.write('\x07');
+  await tick();
+  assert.deepEqual(sent,['/heartbeat watch latest']);
+  assert.equal(ui.draft,'keep this draft');
+});
+
 test('keyboard picker filters long lists and preserves the original index and draft',async t=>{
   const {ui,input}=terminal(t);
   ui.set('finish this');
@@ -120,6 +131,51 @@ test('CLI vault reopens with the passphrase and a failed unlock cannot overwrite
 
 const {fileKey}=require('../tui/keyring.cjs');
 const {settings}=require('../tui/settings.cjs');
+
+test('terminal sync sends policy, chat and folder choices and offers continuation only for idle replicas',async()=>{
+  const actions=[];
+  let choice,steps,labels;
+  const guardian={policy:{mode:'off',devices:[]},eligible_devices:['laptop','server'],issues:[],sessions:[
+    {title:'Busy',automatic:true,status:'remote',lease_active:true,active_turn:true},
+    {title:'Idle',automatic:true,logical_session_id:'idle',status:'standby',lease_active:false,active_turn:false},
+  ]};
+  const ctx={
+    row:{id:'chat',workspacePath:'/work',syncDevices:[]},
+    connection:{guardian,agrippa:{device_id:'laptop',devices:[
+      {id:'laptop',name:'Here',online:true},{id:'server',name:'Server',online:false},{id:'phone',name:'Phone',online:true}
+    ]}},
+    ui:{choose:async(title,items)=>{
+      assert.equal(items.length,2);
+      assert.match(items[1],/Server.*offline/);
+      return steps.shift();
+    }},
+    menu:async(title,entries)=>{
+      labels=entries.filter(Boolean).map(entry=>entry[0]);
+      assert.ok(!labels.some(label=>label.includes('Busy')));
+      const item=entries.find(entry=>entry&&entry[0]===choice);
+      assert.ok(item,choice);
+      return item[1]();
+    },
+    act:async(action,payload)=>actions.push([action,payload]),
+  };
+  const commands=settings(ctx);
+  assert.equal(commands.enroll,undefined);
+  const run=async(label,action,payload)=>{
+    choice=label;steps=[1,0];
+    await commands.sync[1]();
+    assert.deepEqual(actions.splice(0),[['guardian.refresh',undefined],[action,payload]]);
+  };
+  await run('Full sync','guardian.policy',{mode:'all',devices:['server']});
+  await run('Selective sync','guardian.policy',{mode:'selective',devices:[]});
+  guardian.policy.mode='selective';
+  await run('Devices for this chat','guardian.targets',{sessionID:'chat',devices:['server'],scope:'conversation'});
+  ctx.row.syncDevices=['server'];ctx.row.syncOverride=true;
+  await run('Save for this folder','guardian.targets',{sessionID:'chat',devices:['server'],scope:'folder'});
+  ctx.row.syncFolder=true;
+  await run('Devices for this chat','guardian.targets',{sessionID:'chat',devices:[],scope:'conversation'});
+  await run('Use folder default','guardian.targets',{sessionID:'chat',devices:[],scope:'inherit'});
+  await run('Continue here · Idle','guardian.takeover',{logical_session_id:'idle'});
+});
 const fs=require('node:fs');
 
 test('one successful legacy unlock migrates credentials, missing keys cannot replace them',{skip:process.platform==='win32'},async t=>{

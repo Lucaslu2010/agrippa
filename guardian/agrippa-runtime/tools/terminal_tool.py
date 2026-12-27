@@ -867,7 +867,9 @@ def _run_approval_guards(command: str, env_type: str, config: Dict[str, Any], *,
     Raises :class:`_Rejected` when the command may not run (denied, or pending
     gateway approval)."""
     if force:
-        return _ApprovalVerdict(approved_run=True)
+        from tools.approval_context import _get_approval_mode
+        if _get_approval_mode() != "smart":
+            return _ApprovalVerdict(approved_run=True)
     approval = _check_all_guards(
         command, env_type, has_host_access=_docker_has_host_access(config),
         readonly_python=readonly_command is not None,
@@ -889,7 +891,8 @@ def _run_approval_guards(command: str, env_type: str, config: Dict[str, Any], *,
             "Use the approval prompt to allow it, or rephrase the command."
         )
         raise _Rejected(_error_json(approval.get("message", fallback_msg), status="blocked",
-                                    **({"user_summary": approval["user_summary"]} if approval.get("user_summary") else {})))
+                                    **{k: approval[k] for k in ("user_summary", "decision", "reason_code", "scope",
+                                                                 "operation_id", "retryable") if k in approval}))
     desc = approval.get("description", "flagged as dangerous")
     if approval.get("user_approved"):
         return _ApprovalVerdict(

@@ -450,6 +450,7 @@ function changesMarkup(item) {
       ${changes && !files.length ? panelHint(localText('No recorded changes here.','这里还没有记录到改动。')):''}
       ${partialChanges(changes)}</div>
     <footer class="pane-footer">${uiButton(icon('history')+localText('Recovery history','恢复记录'),'showRecoveryHistory',[],'secondary')}
+      ${state.capabilities?.memory ? uiButton(localText('Experience','处理经验'),'showExperience') : ''}
       ${uiButton(icon('branch')+localText('New worktree','独立工作区'),'prepareWorktree',[],'secondary')}</footer>`;
 }
 function outputSource(id,operation) {

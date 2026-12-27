@@ -37,6 +37,11 @@ def validate_loaded_config(config: dict[str, Any]) -> None:
 
     auxiliary = _mapping(config.get("auxiliary"), "auxiliary")
     approval = _mapping(auxiliary.get("approval"), "auxiliary.approval")
+    # Native hosts emit an empty route while Auto has no reviewer. Keep
+    # unrelated work available. No review is allowed to use this sentinel.
+    if (approval.get("provider") == "auto" and approval.get("model") == ""
+            and "default" not in approval and not approval.get("fallback_chain")):
+        return
     _nonempty(approval, "provider", "auxiliary.approval")
     _nonempty(approval, "model", "auxiliary.approval")
     if "default" in approval:

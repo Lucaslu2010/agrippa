@@ -75,8 +75,8 @@ struct ChatMessage: Codable, Equatable, Identifiable {
         return comparable == other
     }
 
-    fileprivate static func fromHistory(_ row: [String: Any]) -> Self? {
-        guard let role = row["role"] as? String, role == "user" || role == "assistant",
+    static func fromHistory(_ row: [String: Any]) -> Self? {
+        guard row["display_kind"] as? String != "hidden", let role = row["role"] as? String, role == "user" || role == "assistant",
               let text = row["text"] as? String,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         var timestampMs: Int64?
@@ -175,6 +175,11 @@ struct Session: Codable, Identifiable {
     }
     var syncAccountID: String?
     var logicalSessionID: String?
+    var syncIncoming: Bool?
+    var syncPending: Bool?
+    var syncDevices: [String]?
+    var syncOverride: Bool?
+    var syncFolder: Bool?
     var workspacePath: String?
     var workspaceID: String?
     var repairTicketID: String?
@@ -330,6 +335,7 @@ struct Session: Codable, Identifiable {
     }
     private enum CodingKeys: String, CodingKey {
         case id, title, untitled, pinned, archived, messages, syncAccountID, logicalSessionID, workspacePath, workspaceID
+        case syncIncoming, syncPending, syncDevices, syncOverride, syncFolder
         case repairTicketID, runtimeOwner, textOnly, followUps, transcriptRevision, fork, canonicalBinding, canonicalParentID, composerModel, composerEffort, composerRouteRevision
     }
     init(from decoder: Decoder) throws {
@@ -340,6 +346,9 @@ struct Session: Codable, Identifiable {
         messages = try c.decode([ChatMessage].self, forKey: .messages)
         syncAccountID = try c.decodeIfPresent(String.self, forKey: .syncAccountID)
         logicalSessionID = try c.decodeIfPresent(String.self, forKey: .logicalSessionID)
+        syncIncoming = try c.decodeIfPresent(Bool.self, forKey: .syncIncoming)
+        syncPending = try c.decodeIfPresent(Bool.self, forKey: .syncPending)
+        syncDevices = try c.decodeIfPresent([String].self, forKey: .syncDevices)
         workspacePath = try c.decodeIfPresent(String.self, forKey: .workspacePath)
         workspaceID = try c.decodeIfPresent(String.self, forKey: .workspaceID)
         repairTicketID = try c.decodeIfPresent(String.self, forKey: .repairTicketID)

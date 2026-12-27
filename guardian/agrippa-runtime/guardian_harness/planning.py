@@ -19,7 +19,7 @@ GUIDANCE = (
 
 _INSPECTION = frozenset({
     'todo_list', 'clarify', 'read_file', 'search_files', 'skills_list', 'skill_view',
-    'session_search', 'web_search', 'web_extract', 'vision_analyze', 'tool_search',
+    'session_search', 'session_inspect', 'work_note', 'web_search', 'web_extract', 'vision_analyze', 'tool_search',
 })
 
 
@@ -60,10 +60,17 @@ def desktop_plan(session, agent):
     session['_desktop_plan'] = plan
     guidance = session.pop('_agrippa_guidance', '')
     tools = getattr(agent, 'valid_tool_names', None)
+    if (session.get('_agrippa_project') or session.get('_agrippa_watch')) and 'work_note' in (tools or ()):
+        from tools.file_state import edit_recorder
+        from .work_journal import guidance as journal_guidance
+        if recorder := edit_recorder.get():
+            guidance += '\n' + journal_guidance(recorder.history.store, recorder.history.project.key, recorder.note_id)
     instructions = GUIDANCE if tools is None or 'todo_list' in tools else ''
     agent.ephemeral_system_prompt = '\n\n'.join(filter(None, [previous, instructions, guidance]))
     from .nested_conversation import nested_turn
+    from .lifecycle import begin_turn
     try:
+        begin_turn(agent, session)
         with nested_turn(session):
             yield plan
     finally:

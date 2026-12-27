@@ -9,7 +9,7 @@
   const revision = 'a'.repeat(64);
   const baseState = {
     sessions: [
-      { id: 'fixture-local', title: 'Plan the field recorder', transcriptRevision: 'fixture-revision', canonicalBinding: { storedSessionID: 'synthetic-stored' }, pinned: true, archived: false, messages: [
+      { id: 'fixture-local', title: 'Plan the field recorder', workspacePath:'/projects/recorder', transcriptRevision: 'fixture-revision', canonicalBinding: { storedSessionID: 'synthetic-stored' }, pinned: true, archived: false, messages: [
         { role: 'user', text: 'Help me plan a small field recorder. Keep the current work on this device.' },
         { id: 'fixture-anchor', completion: 'complete', canonicalAnchor: { conversationID: 'fixture-local', operationID: 'synthetic-op', anchorID: 'synthetic-anchor' }, role: 'assistant', text: '## A practical first pass\n\nStart with the capture path, then add controls.\n\n- [x] Choose a local workspace\n- [ ] Test recording on the device\n- [ ] Review the enclosure\n\n| Part | Next check |\n| --- | --- |\n| Microphone | Background noise |\n| Storage | Sustained write speed |\n\n```python\ndef capture(seconds):\n    return recorder.record(seconds)\n```\n\nA conversation stays **local** until you explicitly enable sync.' },
       ] },
@@ -41,7 +41,8 @@
       { id: 'fixture-laptop', name: 'Workshop laptop', platform: 'Linux', online: true },
       { id: 'fixture-offline', name: 'Travel laptop', platform: 'macOS', online: false },
     ] },
-    guardian: { status: 'online', sessions: [
+    guardian: { status: 'online', policy:{mode:'off',devices:[]}, sessions: [
+      { logical_session_id:'logical-server', title:'Run the test suite', owner_device:'fixture-laptop', automatic:true, status:'standby', lease_active:true, active_turn:true },
       { logical_session_id: 'logical-fixture', title: 'Review device handoff', owner_device: 'fixture-laptop', revision: 4, status: 'recoverable', executor: 'agrippa', runtime_version: 'agrippa-snapshot-2' },
       { logical_session_id: 'logical-unknown', title: 'Unknown executor snapshot', owner_device: 'fixture-offline', revision: 2, status: 'pending', executor: 'unknown', runtime_version: 'unknown' },
     ], issues: [{ ticket_id: 'ticket-fixture', title: 'Extension scan needs attention', component: 'Skills', revision, status: 'blocked', summary: 'A synthetic candidate was blocked. Inspect it in an isolated repair session.' }], extensions: { status: 'incomplete', pending_revision: revision } },
@@ -231,11 +232,32 @@
       case 'approvalReviewer.disable': currentState.preferences.approvalReviewerHierarchy = currentState.preferences.approvalReviewerHierarchy.filter(model => model !== payload.model); break;
       case 'approvalReviewer.reorder': { const [item] = currentState.preferences.approvalReviewerHierarchy.splice(payload.from, 1); currentState.preferences.approvalReviewerHierarchy.splice(payload.to, 0, item); break; }
       case 'command.approve': case 'command.reject': currentState.pendingApprovals = currentState.pendingApprovals.filter(item => item.id !== payload.id); break;
-      case 'guardian.enableSync': if (session) { session.logicalSessionID = 'logical-enrolled-fixture'; session.syncAccountID = 'fixture-account'; } break;
+      case 'guardian.policy': {
+        currentConnection.guardian.policy = payload;
+        for (const row of currentState.sessions) {
+          if (row.repairTicketID || row.textOnly) continue;
+          row.syncDevices = payload.mode === 'all' ? payload.devices : payload.mode === 'selective' ? row.fixtureSelection || row.fixtureDefault || [] : [];
+        }
+        break;
+      }
+      case 'guardian.targets': {
+        const row = currentState.sessions.find(item => item.id === payload.sessionID);
+        if (payload.scope === 'conversation') row.fixtureSelection = payload.devices;
+        else delete row.fixtureSelection;
+        row.syncOverride = !!row.fixtureSelection;
+        for (const item of currentState.sessions) {
+          if (payload.scope === 'folder' && item.workspacePath === row.workspacePath) {
+            item.fixtureDefault = payload.devices;
+            item.syncFolder = true;
+          }
+          item.syncDevices = item.fixtureSelection || item.fixtureDefault || [];
+        }
+        break;
+      }
       case 'guardian.takeover': { const target = currentState.sessions.find(item => item.logicalSessionID === payload.logical_session_id); if (target) { target.workspaceID = 'synthetic-restored'; currentState.selectedSessionID = target.id; } break; }
       case 'guardian.repair': currentState.selectedSessionID = 'fixture-repair'; break;
       case 'guardian.extensions.rescan': currentConnection.guardian.extensions = { status: 'passed', pending_revision: revision, detail: 'Synthetic scan passed. Application is still pending; this is not active.' }; break;
-      case 'guardian.refresh': currentConnection.guardian = clone(baseConnection.guardian); break;
+      case 'guardian.refresh': currentConnection.guardian = {...clone(baseConnection.guardian),policy:currentConnection.guardian.policy}; break;
       case 'capability.toggle': currentState.capabilities[payload.name] = !currentState.capabilities[payload.name]; break;
       case 'memory.add': currentState.memories.push({ id: `fixture-memory-${++counter}`, text: payload.text }); break;
       case 'memory.update': { const memory = currentState.memories.find(item => item.id === payload.id); if (memory) memory.text = payload.text; break; }

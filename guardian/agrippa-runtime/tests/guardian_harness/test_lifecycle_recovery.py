@@ -31,12 +31,22 @@ class SessionBackend(Backend):
                 return copy.deepcopy(self.sessions[p['session_id']])
             if op in ('session.get', 'session.claim', 'session.renew'):
                 row = self.sessions[p['session_id']]
+                if op == 'session.claim' and row['owner_device'] is None:
+                    assert p['expected_revision'] == row['revision']
+                    row.update(owner_device=device, epoch=row['epoch'] + 1)
                 if op != 'session.get' and (row['owner_device'] != device or
                         (op == 'session.renew' and p['epoch'] != row['epoch'])):
                     raise ValueError('execution ownership changed')
                 return copy.deepcopy(row)
             if op == 'snapshot.get':
                 return copy.deepcopy(self.snapshots[p['revision']])
+            if op == 'session.grant':
+                return {'stored': True}
+            if op == 'session.release':
+                row = self.sessions[p['session_id']]
+                assert p['detach'] and p['epoch'] == row['epoch'] and row['owner_device'] == device
+                row.update(owner_device=None, members=[device])
+                return copy.deepcopy(row)
             if op == 'session.publish':
                 self.publications.append(copy.deepcopy(p))
                 row = self.sessions[p['session_id']]
@@ -49,6 +59,8 @@ class SessionBackend(Backend):
                     raise OSError('synthetic request loss')
                 self.snapshots[p['revision']] = copy.deepcopy(p)
                 row['revision'] = p['revision']
+                if 'members' in p:
+                    row['members'] = p['members']
                 if fault == 'after':
                     raise OSError('synthetic response loss after commit')
                 return copy.deepcopy(row)
@@ -73,6 +85,33 @@ def tracked(tmp_path):
     svc._watch = lambda *_: None
     svc.create('logical', str(workspace), 'Synthetic', [])
     return svc, backend, db, workspace
+
+
+def test_bulk_sync_restart_preserves_legacy_records_and_independent_outboxes(tmp_path):
+    from guardian_harness.blocks import MAX_JSON, atomic_private, canonical
+
+    svc, backend, db, _ = tracked(tmp_path)
+    try:
+        # A pre-upgrade file must still load, with newer per-chat state taking
+        # precedence over an old copy of the same conversation.
+        record = svc.records['logical']
+        old = dict(record, logical_session_id='existing', stored_session_id='another')
+        atomic_private(svc.root / 'sessions.json', canonical({'account': svc.account, 'device': svc.device,
+                       'sessions': {'existing': old, 'logical': dict(record, title='old')}}))
+        for i in range(10):
+            cid = f'chat-{i}'
+            svc.records[cid] = dict(record, logical_session_id=cid, stored_session_id=cid,
+                                    workspace={'files': {'inventory': 'x' * (MAX_JSON // 9)}})
+            svc._save(cid)
+        svc.close()
+        svc = SyncService(svc.home, svc.account, svc.device, backend.bound(svc.account, svc.device), svc.rpc)
+        assert len(svc.records) == 12
+        assert svc.records['existing'] == old
+        assert svc.records['logical'] == record
+        assert len(svc.records['chat-9']['workspace']['files']['inventory']) == MAX_JSON // 9
+    finally:
+        svc.close()
+        db.close()
 
 
 def test_sync_checkpoint_ignores_nested_virtualenv_and_reports_workspace_limit(tmp_path, monkeypatch):
@@ -283,6 +322,40 @@ def test_ambiguous_publish_recovers_exact_attempt_then_publishes_new_changes(tmp
         svc.close(); db.close()
 
 
+@pytest.mark.parametrize('fault', ['before', 'after'])
+@pytest.mark.parametrize('stop', [False, True])
+def test_changing_devices_never_retries_a_snapshot_to_removed_peers(tmp_path, fault, stop):
+    from guardian_harness.replication import Replicator
+
+    svc, backend, db, workspace = tracked(tmp_path)
+
+    def select(peer):
+        Replicator(tmp_path / peer, 'account', peer, backend.bound('account', peer)).enroll_self()
+        svc.adopt('logical', 'stored', str(workspace), 'Synthetic', runtime_session_id='stored', devices=[peer])
+
+    try:
+        select('old')
+        (workspace / 'sample').write_text('private edit')
+        backend.fault = fault
+        with pytest.raises(OSError):
+            svc.checkpoint('logical')
+        count = len(backend.publications)
+        current = backend.sessions['logical']['revision']
+        if stop:
+            assert svc.detach('logical', 'stored', 'stored')['status'] == 'local_only'
+            assert len(backend.publications) == count
+            assert backend.sessions['logical']['members'] == ['device']
+            assert svc.records['logical']['revision'] == current
+            assert not svc.records['logical'].get('pending_publication')
+        select('new')
+        assert [p['members'] for p in backend.publications[count:]] == [['device', 'new']]
+        assert backend.publications[-1]['expected_revision'] == current
+        assert not svc.records['logical'].get('pending_publication')
+    finally:
+        svc.close()
+        db.close()
+
+
 @pytest.mark.parametrize('conflict', ['foreign_head', 'new_owner', 'save_failure'])
 def test_publication_ack_is_specific_and_local_save_failure_is_retryable(tmp_path, monkeypatch, conflict):
     svc, backend, db, _ = tracked(tmp_path)
@@ -297,7 +370,7 @@ def test_publication_ack_is_specific_and_local_save_failure_is_retryable(tmp_pat
             backend.sessions['logical'].update(owner_device='other', epoch=2)
         else:
             save = svc._save
-            monkeypatch.setattr(svc, '_save', lambda: (_ for _ in ()).throw(OSError('synthetic save failure')))
+            monkeypatch.setattr(svc, '_save', lambda logical: (_ for _ in ()).throw(OSError('synthetic save failure')))
             with pytest.raises(OSError):
                 svc.checkpoint('logical')
             assert svc.records['logical']['revision'] is None
@@ -320,8 +393,8 @@ def test_unchanged_workspace_retries_failed_checkpoint_without_agent(tmp_path):
         (workspace / 'sample').write_text('single edit during transient outage')
         backend.fault = 'after'
         save = svc._save
-        def saved():
-            save()
+        def saved(logical):
+            save(logical)
             if (len(backend.publications) >= 2 and
                     svc.records['logical']['revision'] == backend.sessions['logical']['revision'] and
                     not svc.records['logical'].get('pending_publication')):
@@ -337,6 +410,73 @@ def test_unchanged_workspace_retries_failed_checkpoint_without_agent(tmp_path):
             assert not svc.failures
     finally:
         svc.close(); db.close()
+
+
+def test_heartbeat_batches_live_work_first_and_retries_only_unconfirmed_epochs(tmp_path):
+    svc, _, db, _ = tracked(tmp_path)
+    calls = []
+
+    def heartbeat(method, params):
+        assert method == 'session.heartbeat'
+        calls.append(params['leases'])
+        renewed = dict(params['leases'])
+        if len(calls) == 1:
+            svc.records['running']['epoch'] += 1
+            renewed.pop('lost')
+        return {'renewed': renewed}
+    try:
+        svc.backend = heartbeat
+        svc.active_turns = {'running': 'turn', 'lost': 'second-turn'}
+        svc.watchers = {str(i): None for i in range(40)}
+        svc.records = {name: {'members': ['device', 'peer'], 'epoch': 2}
+                       for name in svc.watchers.keys() | svc.active_turns.keys()}
+        svc._renew_due()
+        assert [len(batch) for batch in calls] == [32, 10]
+        assert {'running', 'lost'} <= calls[0].keys()
+        svc._renew_due()
+        assert calls[2:] == [{'running': 3, 'lost': 2}]
+        svc._renew_due()
+        assert len(calls) == 3
+    finally:
+        svc.watchers.clear()
+        svc.close()
+        db.close()
+
+
+def test_one_folder_watcher_keeps_separate_receipts_and_survives_peer_retirement(tmp_path):
+    svc, _, db, workspace = tracked(tmp_path)
+    counts = {'logical': 0, 'second': 0}
+    first_ack, retry_ack, edit_ack = threading.Event(), threading.Event(), threading.Event()
+
+    def checkpoint(cid):
+        counts[cid] += 1
+        if cid == 'logical':
+            first_ack.set()
+        elif counts[cid] == 1:
+            raise OSError('second chat temporarily offline')
+        elif counts[cid] == 2:
+            retry_ack.set()
+        elif (workspace / 'sample').read_text() == 'new work':
+            edit_ack.set()
+    try:
+        del svc.__dict__['_watch']
+        svc.checkpoint = checkpoint
+        svc.records['second'] = dict(svc.records['logical'], logical_session_id='second')
+        svc._watch('logical')
+        svc._watch('second')
+        assert svc.watchers['second'] is svc.watchers['logical']
+        assert first_ack.wait(5) and retry_ack.wait(5)
+        assert counts == {'logical': 1, 'second': 2}
+        svc.retire('logical', svc.records['logical']['epoch'] + 1)
+        (workspace / 'sample').write_text('new work')
+        assert edit_ack.wait(5)
+        assert counts['logical'] == 1
+        watcher = svc.watchers['second']
+        svc.retire('second', svc.records['second']['epoch'] + 1)
+        assert watcher.stop_event.is_set()
+    finally:
+        svc.close()
+        db.close()
 
 
 def test_persistent_checkpoint_failure_is_rate_bounded_even_with_native_wakes(tmp_path):

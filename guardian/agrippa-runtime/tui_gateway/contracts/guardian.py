@@ -40,11 +40,13 @@ class GuardianSessionResult(Result):
     status: str
     title: str | None = None
     parent_conversation_id: str | None = None
+    cwd: str | None = None
+    stored_session_id: str | None = None
 
 
 class GuardianTakeoverParams(Params):
     logical_session_id: str
-    cwd: str
+    cwd: str | None = None
     expected_revision: str | None = None
 
 
@@ -77,6 +79,7 @@ class GuardianStatusResult(Result):
     sessions: list[JsonValue]
     issues: list[JsonValue]
     extensions: JsonValue
+    eligible_devices: list[str] | None = None
 
 
 class GuardianUpdatePayload(Payload):
@@ -84,6 +87,7 @@ class GuardianUpdatePayload(Payload):
     sessions: list[JsonValue]
     issues: list[JsonValue]
     extensions: JsonValue
+    eligible_devices: list[str] | None = None
 
 
 class GuardianRescanParams(Params):

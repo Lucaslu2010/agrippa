@@ -34,6 +34,15 @@ case "$(uname -s)" in
             node scripts/test-agrippa-model-sync.cjs
         fi
         node native/desktop/tests/ui/model-sync.cjs
+        AGRIPPA_REVIEW="$tools/media" node native/desktop/tests/ui/heartbeat-journey.cjs
+        if [[ $(uname -s) == Darwin ]] && command -v swiftc >/dev/null; then
+            swiftc -parse-as-library -D DEBUG native/macos/CompanionProtocol.swift \
+                native/ios/Sources/{AccountClient,ChatModel,PreviewDesktop,MobileNotice}.swift \
+                native/ios/Integration/HeartbeatClient.swift -o "$tools/heartbeat-client"
+            AGRIPPA_TEST_SWIFT_CLIENT="$tools/heartbeat-client" node scripts/test-heartbeat-portal.cjs --local
+        else
+            node scripts/test-heartbeat-portal.cjs --local
+        fi
         node scripts/test-agrippa-portal.cjs
         for language in --en --zh; do
             node scripts/test-agrippa-mobile.cjs --terminal "$AGRIPPA_TEST_MODEL_DEVICE" "$AGRIPPA_TEST_MODEL_CENTRAL" "$language"
@@ -53,7 +62,7 @@ if [[ $(uname -s) == Darwin ]] && command -v swiftc >/dev/null; then
         native/macos/{CompanionHost,CompanionProtocol}.swift \
         native/macos/tests/OnlineDesktopFixture.swift -o "$tools/online-fixture"
     swiftc -parse-as-library -D DEBUG native/macos/CompanionProtocol.swift \
-        native/ios/Sources/{AccountClient,ChatModel,PreviewDesktop}.swift \
+        native/ios/Sources/{AccountClient,ChatModel,PreviewDesktop,MobileNotice}.swift \
         scripts/MobileIntegration.swift -o "$tools/mobile-integration"
     node scripts/test-agrippa-mobile.cjs
     node scripts/test-agrippa-mobile.cjs --swift-host

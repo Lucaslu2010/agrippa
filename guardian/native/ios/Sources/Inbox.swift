@@ -23,8 +23,8 @@ struct Inbox: View {
                 }
             }
         }
-        .task(id: phase) {
-            guard phase == .active else { return }
+        .task(id: phase == .active && model.stage == .inbox) {
+            guard phase == .active, model.stage == .inbox else { return }
             await model.refresh()
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(model.current?.busy == true ? 2 : 9)) }
@@ -53,8 +53,10 @@ struct Inbox: View {
             }
             .padding(.horizontal, 18).frame(minHeight: 62)
             HStack {
-                Label(model.host?.name ?? words("电脑", "Computer"), systemImage: "desktopcomputer")
-                    .foregroundStyle(.secondary).lineLimit(1)
+                Button { model.switchTab(.devices) } label: {
+                    Label(model.host.map(model.deviceLabel) ?? words("电脑", "Computer"), systemImage: "desktopcomputer")
+                        .lineLimit(1)
+                }.disabled(model.sending)
                 Spacer(minLength: 4)
                 Button(words("断开", "Disconnect")) { disconnecting = true }
                     .frame(minHeight: 44).accessibilityIdentifier("disconnect")
@@ -138,7 +140,12 @@ private struct Reader: View {
                     .disabled(model.sending).accessibilityLabel(words("对话列表", "Conversations"))
                     .accessibilityIdentifier("back")
                 }
-                Text(title).font(.headline).lineLimit(1).accessibilityAddTraits(.isHeader)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.headline).lineLimit(1).accessibilityAddTraits(.isHeader)
+                    if let host = model.host {
+                        Text(model.deviceLabel(host)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
                 Spacer(minLength: 4)
                 RefreshButton(model: model)
             }
@@ -205,11 +212,14 @@ private struct Reader: View {
                     Task { await model.respond("stop",id:turn) }
                 }.disabled(model.sending)
             }
-            if model.agentEnabled && model.current?.chat != true && model.current?.busy != true {
+            if model.isNotice && !model.agentMode {
+                Text(words("在电脑上开启远程智能体后可在此会话继续。", "Enable remote agent access on the computer to continue here."))
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else if model.agentEnabled && !model.isNotice && model.current?.chat != true && model.current?.busy != true {
                 Toggle(words("使用电脑上的智能体和工具", "Use desktop agent and tools"), isOn:$model.useAgent)
                     .font(.subheadline).disabled(model.sending || model.retry)
             }
-            if model.agentMode {
+            if model.agentMode || model.isNotice {
                 EmptyView()
             } else if model.current?.chat == false {
                 Text(short ? words("发送会新建纯文本对话", "Sends in a new text chat") :
@@ -224,7 +234,7 @@ private struct Reader: View {
                 TextField(words("给 Agrippa 发消息", "Message Agrippa"), text: $model.draft, axis: .vertical)
                     .lineLimit(1...(short ? 2 : 6)).focused($focus)
                     .padding(.leading, 10).padding(.vertical, 11)
-                    .disabled(model.sending).accessibilityIdentifier("draft")
+                    .disabled(model.sending || model.isNotice && !model.agentMode).accessibilityIdentifier("draft")
                 Button {
                     focus = false
                     Task { await model.send() }
@@ -232,7 +242,16 @@ private struct Reader: View {
                     Group {
                         if model.sending { ProgressView() }
                         else if model.retry { Text(words("重试", "Retry")).padding(.horizontal, 10) }
-                        else { Image(systemName: "arrow.up").font(.headline) }
+                        else {
+                            VStack(spacing: 0) {
+                                Image(systemName: "arrow.up").font(.headline)
+                                if let host = model.host {
+                                    Text(model.deviceLabel(host).components(separatedBy: " · ").last ?? "")
+                                        .font(.caption2.monospaced().weight(.semibold)).lineLimit(1)
+                                        .frame(maxWidth: 62).minimumScaleFactor(0.7)
+                                }
+                            }
+                        }
                     }.frame(minWidth: 44, minHeight: 44)
                         .background(model.canSend ? Color.agrippaGreen : Color.secondary.opacity(0.17), in: Capsule())
                         .foregroundStyle(model.canSend ? Color.paper : Color.secondary)

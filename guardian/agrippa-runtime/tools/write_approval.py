@@ -166,14 +166,19 @@ def _staged(subsystem: str) -> GateDecision:
 def evaluate_gate(subsystem: str, *, inline_summary: str = "", inline_detail: str = "") -> GateDecision:
     """Decide what to do with a pending write: gate off → allow; gate on + skills (any origin) or
     background → stage; gate on + memory + foreground → inline prompt when an interactive channel
-    exists, else stage. The gate only ever delays a write, never silently refuses it; ``blocked``
-    is produced only when the user actively denies the inline prompt."""
+    exists, else stage. Auto never waits or stages a protected write."""
     if not write_approval_enabled(subsystem):
         return GateDecision(allow=True)
+    from tools.approval_context import _get_approval_mode
+    if _get_approval_mode() == "smart":
+        return GateDecision(blocked=True, message=(
+            f"Auto denied this protected {subsystem} write. Nothing was saved or queued."))
     # Skills are too big to review inline; a background write runs in a daemon thread with no user.
     if subsystem == SKILLS or current_origin() == "background_review":
         return _staged(subsystem)
     granted = _prompt_inline_memory_approval(inline_summary, inline_detail)
+    if _get_approval_mode() == "smart":
+        return GateDecision(blocked=True, message="Approval mode changed. Nothing was saved or queued.")
     if granted is None:
         return _staged(MEMORY)
     if granted:

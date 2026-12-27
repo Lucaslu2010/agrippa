@@ -20,7 +20,11 @@ class Runtime extends EventEmitter {
   async call(method,params) {
     const {conversation_id,operation_id} = params;
     if (method === 'agrippa.conversation.open') {
+      this.opened = params;
       return {conversation_id,session_id:conversation_id,turn_actions:true,stored_session_id:'stored-' + conversation_id};
+    }
+    if (method === 'agrippa.workspace.subagents') {
+      return {conversation_id,subagents:[{id:'worker',status:'running'}],messages:[],truncated:false};
     }
     if (method === 'agrippa.conversation.submit') {
       this.submitted.push(params);
@@ -527,6 +531,30 @@ test('on restart a queued message waits even when the previous operation finishe
   assert.equal(output.state.sessions[0].followUps.after,null);
   assert.equal(output.state.conversationIntents[0].status,'unknown');
   assert.equal(runtime.submitted.length,1);
+});
+
+test('shared desktop and CLI host keep synced workers and approvals with the managed turn',async t => {
+  const {root,open,runtime,output,send,configure} = await fixture(t);
+  const app = await open();
+  app.setOwner('account-fixture');
+  app.ui.agrippa = {account:{id:'fixture'},device_id:randomUUID(),status:'online'};
+  await configure();
+  const row = app.history.sessions[0];
+  const sessionID = row.id;
+  Object.assign(row,{syncAccountID:'fixture',logicalSessionID:randomUUID(),
+    workspaceID:randomUUID(),workspacePath:root});
+  await send('message.send',{sessionID,text:'Use a worker'});
+  await tick();
+  assert.deepEqual(runtime.opened.sync,{logical_session_id:row.logicalSessionID,workspace_id:row.workspaceID});
+  const panel = await app.workspace({sessionID,method:'subagents'});
+  assert.equal(panel.conversation_id,runtime.submitted[0].conversation_id);
+  assert.equal(panel.subagents[0].id,'worker');
+  runtime.emit('approval',{rpcID:'rpc',session_id:sessionID,request_id:'req',command:'pwd'});
+  assert.equal(output.state.pendingApprovals[0].gatewaySessionID,sessionID);
+  await send('command.reject',{id:output.state.pendingApprovals[0].id});
+  runtime.complete(runtime.submitted[0].operation_id);
+  await tick();
+  assert.equal(output.state.sessions[0].messages.at(-1).text,'Saved reply');
 });
 
 test('a command prompt must be resolved for its own conversation',async t => {

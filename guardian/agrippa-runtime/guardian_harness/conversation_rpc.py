@@ -19,7 +19,8 @@ def install(server, sync_service):
                     return server._ok(rid, chat(params))
                 coordinator = manager(server)
                 function = getattr(coordinator, method)
-                result = function(params, sync_service()) if method in ('sync', 'rename') else function(params)
+                needs_sync = method in ('sync', 'rename') or (method == 'open' and params.get('sync'))
+                result = function(params, sync_service()) if needs_sync else function(params)
                 # A name edited offline rejoins its existing encrypted session
                 # on the next ordinary open, without creating or claiming one.
                 if method == 'open' and params.get('require_existing') and params.get('display_title'):

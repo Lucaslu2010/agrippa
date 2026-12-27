@@ -49,7 +49,7 @@ class TestApprovalModeParsing:
         assert _normalize_approval_mode("  SMART  ") == "smart"
         assert _normalize_approval_mode(True) == "manual"
         assert _normalize_approval_mode("") == "manual"
-        assert _normalize_approval_mode("auto") == "manual"
+        assert _normalize_approval_mode("auto") == "smart"
 
 
     def test_config_bool_false_maps_to_off(self):
@@ -880,10 +880,9 @@ class TestWebhookApprovalExclusion:
         """Neutralize host leakage: yolo frozen at import time + real config."""
         import tools.approval as approval_mod
         from tools import approval_context
-        from tools import approval_context
 
         monkeypatch.setattr(approval_mod, "_YOLO_MODE_FROZEN", False)
-        monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "smart")
+        monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "manual")
 
     def test_webhook_dangerous_command_denies_by_default(self, monkeypatch):
         """Webhook sessions that trigger dangerous commands DENY instantly.
@@ -1697,6 +1696,10 @@ class TestApprovalTimeoutIsNotConsent:
 
 class TestConcurrentApprovalCoalescing:
     SESSION_KEY = "test-coalesce-session"
+
+    @pytest.fixture(autouse=True)
+    def _manual_approval(self, monkeypatch):
+        monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "manual")
 
     def setup_method(self):
         from tools import approval as mod

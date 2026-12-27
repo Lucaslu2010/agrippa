@@ -39,7 +39,15 @@ const scrollPositions = new Map();
 
 function sessionBadge(session) {
   if (session?.textOnly) return tr("Text chat");
-  return session.repairTicketID ? tr("Isolated repair") : session.logicalSessionID ? tr("Sync enabled") : tr("Local");
+  if (session.repairTicketID) return tr("Isolated repair");
+  if (session.syncPending) return localText('Sync pending','同步设置待生效');
+  const metadata = syncMetadata(session);
+  if (metadata?.automatic) return automaticSyncLabel(metadata.status);
+  if (list(session.syncDevices).length || (!session.syncDevices && session.logicalSessionID)) return tr("Sync enabled");
+  return syncMode() === 'selective' ? localText('Sync devices','同步设备') : tr("Local");
+}
+function syncMetadata(session) {
+  return session?.logicalSessionID && list(connection.guardian?.sessions).find(item => item.logical_session_id === session.logicalSessionID);
 }
 // These paths are fixed UI symbols. No conversation text is used as SVG markup.
 const symbols = {
@@ -240,22 +248,53 @@ function executionBlockReason() {
   if (active()?.syncAccountID && centralUpgradeReason()) return centralUpgradeReason();
   if (transitionPending()) return tr("Wait for the mode transition before starting work.");
   if (isConnectedMode() && !connection.agrippa?.account?.id) return tr("Sign in to Agrippa, or switch to Local only, before starting work in this mode.");
+  const sync = syncMetadata(active());
+  if (sync?.automatic && sync.status === 'recovering') return localText('Agrippa is restoring this conversation.', 'Agrippa 正在恢复此对话。');
+  if (sync?.automatic && (sync.owner_device !== connection.agrippa?.device_id || ['standby','remote'].includes(sync.status))) {
+    if (sync.lease_active) return localText('Another device is running this conversation.', '此对话正在另一台设备运行。');
+    if (sync.status === 'blocked') return syncRecoveryHint(sync.reason);
+    if (canContinueSync(sync)) return localText('Choose “Continue here” in conversation sync to open the latest copy.', '在对话同步中选择“在此继续”，即可打开最新副本。');
+    return localText('Waiting for automatic handoff.', '正在等待自动接管。');
+  }
   return '';
 }
 function sessionSyncSummary(session) {
   if (session?.textOnly) return '<span class="badge neutral" title="' + tr("No tools or workspace in this chat.") + '">' + tr("Text chat") + '</span>';
   if (!session) return '';
-  const metadata = list(connection.guardian?.sessions).find(item => item.logical_session_id === session.logicalSessionID);
-  const reason = enableSyncReason();
-  const canSync = !session.logicalSessionID && !session.repairTicketID;
-  const detail = session.repairTicketID ? tr("Changes are isolated from the active extension.") : session.logicalSessionID ?
-    `${tr("Last committed revision:")} ${esc(metadata?.revision ?? tr("not reported"))} · ${tr("Pending edits and live processes may not transfer.")}` :
-    tr("This conversation stays on this computer until you enable sync.");
+  const metadata = syncMetadata(session), reason = transportReason() || centralUpgradeReason();
+  const excluded = session.repairTicketID ? tr("Changes are isolated from the active extension.") :
+    session.fork && !session.canonicalBinding ? tr("Legacy display-only hatch cannot be synchronized.") : '';
   return `<details class="session-sync" data-detail-key="sync:${esc(session.id)}"><summary>${sessionBadge(session)} ${icon('down')}</summary>
-    <div class="sync-panel"><h3>${tr("Conversation sync")}</h3><p>${detail}</p>
+    <div class="sync-panel" data-scroll-key="sync:${esc(session.id)}"><h3>${tr("Conversation sync")}</h3>
+    ${metadata?.automatic ? automaticSyncDetail(metadata) + continueSyncButton(metadata) : metadata?.revision ?
+      `<p class="caption">${tr("Last committed revision:")} ${esc(metadata.revision)}</p>` : ''}
     ${session.workspacePath ? `<p class="caption">${esc(session.workspacePath)}</p>` : ''}
-    ${canSync && reason ? `<p class="disabled-reason">${esc(reason)}</p>` : ''}
-    ${canSync && !isOnline() ? uiButton(tr("Connection settings"), 'openView', ['settings', 'connection']) : canSync ? button(tr("Enable sync"), 'guardian.enableSync', {}, { reason, label: tr("Enable sync for this conversation") }) : ''}</div></details>`;
+    ${excluded || reason ? `<p class="disabled-reason">${esc(excluded || reason)}</p>` : conversationSyncChoices(session)}
+    ${excluded ? '' : uiButton(tr("Connection settings"), 'openView', ['settings', 'connection'])}</div></details>`;
+}
+function conversationSyncChoices(session) {
+  const metadata = syncMetadata(session);
+  if (metadata?.automatic && (metadata.owner_device !== connection.agrippa?.device_id ||
+      ['standby','remote','recovering'].includes(metadata.status))) return '';
+  const mode = syncMode(), devices = list(session.syncDevices);
+  const note = session.syncPending || state.runtimeStatuses?.[session.id]?.active ? syncTimingNote() : '';
+  if (session.syncIncoming && mode !== 'selective') {
+    const names = devices.map(syncDeviceName).map(esc).join(' · ');
+    return `<p>${localText('This chat keeps its original sync devices.', '接手后沿用这条对话原来的同步设备。')}</p>${names ? `<p>${names}</p>` : ''}`;
+  }
+  if (mode === 'off') return `<p>${localText('Sync from this computer is off.', '本机已关闭对外同步。')}</p>`;
+  if (mode === 'all') {
+    const names = devices.map(syncDeviceName).map(esc).join(' · ');
+    return `<p>${localText('Full sync','全同步')} · ${names || localText('No devices selected','尚未选择设备')}</p>${note}`;
+  }
+  const scope = !session.syncOverride && session.syncFolder ? localText('Using folder default','跟随文件夹设置') : localText('This chat only','仅此对话');
+  const save = session.workspacePath && (session.syncOverride || !session.syncFolder && devices.length) ?
+    button(localText('Save for this folder','保存为文件夹默认设置'),'guardian.targets',{sessionID:session.id,scope:'folder',devices}) : '';
+  const reset = session.syncOverride ? button(session.syncFolder ? localText('Use folder default','恢复文件夹默认设置') : localText('Reset selection','重置选择'),
+    'guardian.targets',{sessionID:session.id,scope:'inherit',devices:[]}) : '';
+  return `<p>${scope}</p>${syncDeviceChoices(session)}${note}
+    ${save ? `<p class="caption">${localText('The folder default applies to existing and new chats unless they have their own selection.', '文件夹默认设置适用于现有和新建的对话，已单独设置的对话除外。')}</p>` : ''}
+    ${save || reset ? `<div class="row-actions">${save}${reset}</div>` : ''}`;
 }
 function workspaceChoice(session) {
   if (!session || session.canonicalBinding || session.fork || session.logicalSessionID || session.messages?.length || session.repairTicketID) return '';
@@ -276,7 +315,7 @@ function conversationContext(session) {
   if (session.fork?.revisionMode) return revisionContext(session);
   const inherited = session.fork ? `<details class="inherited-context" data-detail-key="inherited:${esc(session.id)}"><summary>${tr("Inherited context · frozen at the selected parent reply")}</summary><p class="caption">${tr("Display provenance only. The runtime keeps the canonical model and tool history separately. Workspace files are shared, not isolated.")}</p>${messages(session.fork.inheritedMessages, null)}</details><div class="row-actions">${button(tr("Back to parent"), 'session.select', { id: session.fork.parentSessionID })}${session.canonicalBinding ? button(tr("Generate return summary"), 'conversation.summary.generate', { sessionID: session.id }, { reason: conversationBusy(session) ? tr("Wait for saved operations and running work to finish.") : executionBlockReason() }) : `<span class="disabled-reason">${tr("Legacy display-only hatch: execution is unavailable.")}</span>`}</div>` : '';
   const remoteParent = !session.fork && session.canonicalParentID ? `<div class="notice"><p>${tr("Recovered canonical child. Its inherited display prefix is not available on this device.")}</p>${state.sessions.some(item => item.id === session.canonicalParentID) ? button(tr("Back to parent"), 'session.select', { id: session.canonicalParentID }) : `<p class="caption">${tr("The immediate parent is not available in this profile on this device.")}</p>`}${button(tr("Generate return summary"), 'conversation.summary.generate', { sessionID: session.id }, { reason: conversationBusy(session) ? tr("Wait for current operations.") : '' })}</div>` : '';
-  return inherited + remoteParent;
+  return inherited + remoteParent + heartbeatFollowup(session);
 }
 function interruptionNotice() {
   return `<div class="notice warning" role="status">${tr("This step didn’t finish. Check any changes before you try again.")}</div>`;
@@ -1095,6 +1134,8 @@ function discardDrafts(prefix) {
 // and sign-out discard the old account's drafts, including any attachments.
 const profileDrafts = new Map();
 function switchPrivateSurface(previous) {
+  heartbeatDraft = null;
+  heartbeatOnce.clear();
   const owner = previous.runtimeOwner;
   if (previous.mode !== connection.mode && owner && owner !== 'connected:signed-out') {
     document.querySelectorAll('[data-draft]').forEach(node => draftNodes.set(node.dataset.draft,node));
@@ -1149,12 +1190,13 @@ function resetPrivateSurface() {
 }
 function noticeMarkup() {
   if (actionNotice) return `<div class="noticebar ${actionNotice.tone}" role="${actionNotice.tone === 'error' ? 'alert' : 'status'}"><span>${esc(actionNotice.text)}</span>${uiButton(tr("Dismiss"), 'dismissNotice')}</div>`;
+  if (['guardian.policy','guardian.targets'].includes(pendingOperation?.action)) return `<div class="noticebar pending" role="status">${localText('Saving sync settings…','正在保存同步设置…')}</div>`;
   if (pendingOperation) return `<div class="noticebar pending" role="status"><span>${tr("Request sent:")} ${esc(pendingOperation.action)}${tr(". Waiting for native confirmation.")}</span></div>`;
   return '';
 }
 let displayedNotice = '';
 function renderNotice() {
-  const markup = noticeMarkup();
+  const markup = noticeMarkup() + heartbeatAlert();
   if (markup === displayedNotice) return;
   document.getElementById('notice-slot').innerHTML = markup;
   displayedNotice = markup;
@@ -1310,7 +1352,7 @@ function dropHierarchy(event, index) {
 }
 
 const uiHandlers = {
-  showQuick, runQuick, selectComposerModel, ...sourceHandlers, ...flowHandlers, ...revisionHandlers, ...benchHandlers, ...browserHandlers, ...terminalHandlers, ...projectHandlers, ...subagentHandlers, ...recoveryHandlers,
+  ...heartbeatHandlers, showQuick, runQuick, selectComposerModel, ...sourceHandlers, ...flowHandlers, ...revisionHandlers, ...benchHandlers, ...browserHandlers, ...terminalHandlers, ...projectHandlers, ...subagentHandlers, ...recoveryHandlers,
   locateMessage, copyReply, editQueued, showTurn, chooseContinuation, continueHere, continueHatched, confirmRuntimeRestart, restartRuntime, previewSummary, confirmSummaryReturn,
   openView, openModelSync, toggleSidebar, toggleConversationChildren, requestMode, showProviderForm, showProviderCredentials, createCodexProvider, authorizeCredentialVault,
   copyProviderCode, copySetupCommand, compareProviderModels, renameProvider, confirmDeleteProvider,
@@ -1365,6 +1407,7 @@ document.addEventListener('submit', event => {
 });
 document.addEventListener('change', event => {
   const node = event.target;
+  if (node.dataset.change === 'workspace-device') return toggleSyncDevice(node);
   if (node.dataset.change === 'sync-provider' && modelSyncDialog && !modelSyncDialog.request) {
     if (node.checked) modelSyncDialog.selected.add(node.value);
     else modelSyncDialog.selected.delete(node.value);

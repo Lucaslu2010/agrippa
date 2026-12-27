@@ -214,6 +214,12 @@ function initial() {
     capabilities:{files:true,terminal:true,memory:true,skills:true}, profiles:{}, devices:{}};
 }
 function recover(history) {
+  for (const state of Object.values(history.watchStates || {})) {
+    if (!['running','verifying'].includes(state.status)) continue;
+    Object.assign(state,{status:'blocked',seq:state.seq+1,error:'repair_unconfirmed',next:0});
+    const issue=history.issues?.[state.issueID];
+    if (issue) Object.assign(issue,state);
+  }
   const excludedMessages = new Set(history.conversationIntents.filter(intent=>
     intent.revisionRequest || intent.purpose === 'summary').map(intent=>intent.userMessageID).filter(Boolean));
   for (const row of history.sessions) {

@@ -200,12 +200,14 @@ _VALID_MODES = ("manual", "smart", "off")
 def _normalize_approval_mode(mode) -> str:
     """Normalize approval mode values loaded from YAML/config. YAML 1.1 parses a
     bare ``off`` as False, so ``mode: off`` arrives as a bool; treat it as the
-    intended string mode. Unknown strings (e.g. 'auto') warn and fall back to
+    intended string mode. Unknown strings warn and fall back to
     'manual' instead of silently failing every mode check."""
     if isinstance(mode, bool):
         return "off" if mode is False else "manual"
     if isinstance(mode, str):
         normalized = mode.strip().lower()
+        if normalized == "auto":
+            return "smart"
         if normalized in _VALID_MODES:
             return normalized
         if normalized:

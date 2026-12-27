@@ -97,6 +97,19 @@ class Replicator:
         return self.vault.write_key_id()
 
     @_serialized
+    def grant_session(self, logical, epoch, devices):
+        self.refresh_keys()
+        if (not devices or self.device in devices or len(set(devices)) != len(devices)
+                or any(not self.keys.get(peer, {}).get('archive_signing_key') for peer in devices)):
+            raise ValueError('select registered peers from this account')
+        key_id, _ = self.vault.create_key(session=logical)
+        for peer in devices:
+            grant = self.vault.share(key_id, peer, self.keys[peer]['public_key'])
+            self.backend('session.grant', {'session_id': logical, 'epoch': epoch, 'to': peer,
+                                           'key_id': key_id, 'envelope': grant})
+        return key_id
+
+    @_serialized
     def store(self, key_id: str | None = None):
         if key_id is None:
             key_id = self.vault.write_key_id()
@@ -166,6 +179,12 @@ class Replicator:
         signer = self.keys.get(envelope.get('device_id'))
         if not signer or not signer.get('archive_signing_key'):
             raise ValueError('snapshot signer is not an enrolled account device')
+        grant = record.get('grant')
+        if grant is not None and self.vault.session_for(envelope['key_id']) is None:
+            sender = self.keys.get(grant.get('from'))
+            if not sender or grant.get('key_id') != envelope['key_id'] or grant.get('legacy') is not False:
+                raise ValueError('session key grant mismatch')
+            self.vault.accept_share(grant, grant['from'], sender['archive_signing_key'], session=scope)
         pointer = self.vault.open(envelope, scope, signer['archive_signing_key'])
         if pointer.get('version') != 1 or pointer.get('scope') != scope or pointer.get('chunks') != record['blocks']:
             raise ValueError('snapshot root reference mismatch')

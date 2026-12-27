@@ -967,6 +967,8 @@ export interface GuardianSessionResult {
   status: string
   title?: string | null
   parent_conversation_id?: string | null
+  cwd?: string | null
+  stored_session_id?: string | null
 }
 export interface GuardianSessionsResult {
   sessions: unknown[]
@@ -991,7 +993,7 @@ export interface RecoveryPreviewResult {
 }
 export interface GuardianTakeoverParams {
   logical_session_id: string
-  cwd: string
+  cwd?: string | null
   expected_revision?: string | null
 }
 export interface GuardianStatusResult {
@@ -999,6 +1001,7 @@ export interface GuardianStatusResult {
   sessions: unknown[]
   issues: unknown[]
   extensions: unknown
+  eligible_devices?: string[] | null
 }
 /** Screen the expected current candidate without deployment or live tool changes. */
 export interface GuardianRescanParams {
@@ -1033,15 +1036,21 @@ export interface GuardianEnrollResult {
 }
 export interface OpenParams {
   conversation_id: string
+  watch_id?: string | null
   title?: string
   display_title?: string | null
   cwd?: string | null
   require_existing?: boolean
   messages?: tui_gateway_contracts_agrippa_SeedMessage[]
+  sync?: SyncedConversation | null
 }
 export interface tui_gateway_contracts_agrippa_SeedMessage {
   role: 'user' | 'assistant' | 'system'
   content: string
+}
+export interface SyncedConversation {
+  logical_session_id: string
+  workspace_id?: string | null
 }
 export interface OpenResult {
   conversation_id: string
@@ -1103,17 +1112,32 @@ export interface SteerParams {
   item_id: string
   text: string
 }
-export interface OperationParams {
+export interface OperationLookup {
   operation_id: string
+  close_missing_branch?: MissingBranch | null
+}
+export interface MissingBranch {
+  parent_id: string
+  child_id: string
 }
 export interface SubmitParams {
   operation_id: string
   conversation_id: string
+  desktop_route?: ConversationRoute | null
   message_id?: string | null
   desktop_context?: DesktopContext | null
   summary_ids?: string[] | null
   text: string
   purpose?: 'normal' | 'summary'
+}
+export interface ConversationRoute {
+  revision?: number
+  model?: string | null
+  provider?: 'openai-codex' | 'custom' | null
+  base_url?: string | null
+  api_mode?: 'anthropic_messages' | 'chat_completions' | null
+  api_key?: string | null
+  effort?: 'default' | 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 }
 export interface DesktopContext {
   memory?: string[]
@@ -1133,6 +1157,7 @@ export interface SyncParams {
   conversation_id: string
   workspace_id?: string | null
   display_title?: string | null
+  devices?: string[] | null
 }
 export interface RenameParams {
   conversation_id: string
@@ -1147,6 +1172,37 @@ export interface TextMessage {
 }
 export interface TextReply {
   text: string
+}
+export interface RouteParams {
+  conversation_id: string
+  route: ConversationRoute
+}
+export interface RouteResult {
+  conversation_id: string
+  accepted: boolean
+}
+export interface WatchCheck {
+  watch: Record<string, string>
+  previous?: Record<string, unknown> | null
+  route?: ConversationRoute | null
+}
+export interface WatchResult {
+  state: Record<string, unknown>
+}
+export interface WatchPrepare {
+  watch: Record<string, string>
+  rule: Record<string, string>
+  previous: Record<string, unknown>
+  route: ConversationRoute
+}
+export interface WatchTicket {
+  ticket: string
+}
+export interface WatchApply {
+  watch: Record<string, string>
+  rule: Record<string, string>
+  previous: Record<string, unknown>
+  ticket: string
 }
 export interface GroupsCapabilitiesParams {
   profile?: string | null
@@ -1609,7 +1665,7 @@ export interface WorkspaceReadResult {
   conversation_id: string
   path: string
   size: number
-  version: string
+  version?: string | null
   kind: 'text' | 'image' | 'binary'
   text?: string | null
   start_line?: number | null
@@ -1747,6 +1803,61 @@ export interface WorkspaceRecovery {
 export interface WorkspaceClearParams {
   conversation_id: string
   confirm: true
+}
+export interface SubagentTranscriptParams {
+  conversation_id: string
+  subagent_id?: string | null
+}
+export interface SubagentTranscripts {
+  conversation_id: string
+  subagents: SubagentRow[]
+  messages: SubagentMessage[]
+  truncated: boolean
+}
+export interface SubagentRow {
+  id: string
+  parent_id: string | null
+  model: string | null
+  title: string
+  status: 'running' | 'finished' | 'stopped'
+}
+export interface SubagentMessage {
+  role: 'user' | 'assistant'
+  text: string
+}
+export interface WorkspaceStageParams {
+  conversation_id: string
+  path: string
+  version?: string | null
+}
+export interface WorkspaceStaged {
+  conversation_id: string
+  path: string
+  staged_file: string
+  size: number
+}
+export interface ExperienceParams {
+  conversation_id: string
+  action: 'list' | 'edit' | 'disable' | 'delete'
+  session_id?: string | null
+  version?: number | null
+  text?: string | null
+}
+export interface ExperienceResult {
+  conversation_id: string
+  items: ExperienceItem[]
+  proposal?: Record<string, string> | null
+}
+export interface ExperienceItem {
+  session_id: string
+  title: string
+  version: number
+  enabled: boolean
+  verified: boolean
+  text: string
+  verified_at_ms: number
+  operation_id: string
+  tool_call_id: string
 }
 export type PingParams = Record<string, never>
 export interface PingResult {
@@ -2861,10 +2972,10 @@ export interface TranscriptMessage {
   reasoning?: string | null
   [key: string]: unknown
 }
-/** ``session_id`` is the STORED id (or an exact title); the reply's ``session_id`` is the runtime id. */
 export interface SessionResumeParams {
   session_id: string
   profile?: string | null
+  desktop_use_config?: boolean
   cols?: number | null
   source?: string | null
   lazy?: boolean
@@ -4203,6 +4314,7 @@ export interface GuardianUpdatePayload {
   sessions: unknown[]
   issues: unknown[]
   extensions: unknown
+  eligible_devices?: string[] | null
 }
 /** ``tui_gateway/entry.py`` (stdio) / ``tui_gateway/ws.py`` (WebSocket) first frame. */
 export interface GatewayReadyPayload {
@@ -4590,17 +4702,28 @@ export interface RpcMethods {
   'agrippa.conversation.chat': { params: TextTurn; result: TextReply }
   'agrippa.conversation.hatch': { params: HatchParams; result: OperationResult }
   'agrippa.conversation.open': { params: OpenParams; result: OpenResult }
-  'agrippa.conversation.operation': { params: OperationParams; result: OperationResult }
+  'agrippa.conversation.operation': { params: OperationLookup; result: OperationResult }
   'agrippa.conversation.rename': { params: RenameParams; result: GuardianSessionResult }
   'agrippa.conversation.revise': { params: RevisionParams; result: OperationResult }
+  'agrippa.conversation.route': { params: RouteParams; result: RouteResult }
   'agrippa.conversation.steer': { params: SteerParams; result: OperationResult }
   'agrippa.conversation.submit': { params: SubmitParams; result: OperationResult }
   'agrippa.conversation.summary.attach': { params: SummaryAttachParams; result: OperationResult }
   'agrippa.conversation.sync': { params: SyncParams; result: GuardianSessionResult }
   'agrippa.recovery.preview': { params: RecoveryPreviewParams; result: RecoveryPreviewResult }
+  'agrippa.watch.apply': { params: WatchApply; result: WatchResult }
+  'agrippa.watch.check': { params: WatchCheck; result: WatchResult }
+  'agrippa.watch.prepare': { params: WatchPrepare; result: WatchTicket }
+  'agrippa.workspace.artifact.read': { params: WorkspaceReadParams; result: WorkspaceReadResult }
+  'agrippa.workspace.artifact.stage': { params: WorkspaceStageParams; result: WorkspaceStaged }
   'agrippa.workspace.changes': { params: WorkspaceChangesParams; result: WorkspaceChangesResult }
+  'agrippa.workspace.experience': { params: ExperienceParams; result: ExperienceResult }
   'agrippa.workspace.history': { params: ConversationParams; result: WorkspaceHistoryResult }
   'agrippa.workspace.history.clear': { params: WorkspaceClearParams; result: WorkspaceHistoryResult }
+  'agrippa.workspace.home.list': { params: WorkspaceListParams; result: WorkspaceEntries }
+  'agrippa.workspace.home.read': { params: WorkspaceReadParams; result: WorkspaceReadResult }
+  'agrippa.workspace.home.search': { params: WorkspaceSearchParams; result: WorkspaceEntries }
+  'agrippa.workspace.home.stage': { params: WorkspaceStageParams; result: WorkspaceStaged }
   'agrippa.workspace.list': { params: WorkspaceListParams; result: WorkspaceEntries }
   'agrippa.workspace.locate': { params: WorkspaceLocateParams; result: WorkspaceLocateResult }
   'agrippa.workspace.outputs': { params: WorkspaceOutputsParams; result: WorkspaceOutputsResult }
@@ -4609,6 +4732,8 @@ export interface RpcMethods {
   'agrippa.workspace.restore.preview': { params: WorkspacePreviewParams; result: WorkspacePreviewResult }
   'agrippa.workspace.restore.undo': { params: WorkspaceUndoParams; result: WorkspaceRestoreResult }
   'agrippa.workspace.search': { params: WorkspaceSearchParams; result: WorkspaceEntries }
+  'agrippa.workspace.stage': { params: WorkspaceStageParams; result: WorkspaceStaged }
+  'agrippa.workspace.subagents': { params: SubagentTranscriptParams; result: SubagentTranscripts }
   'agrippa.workspace.worktree': { params: ConversationParams; result: WorkspaceWorktreeResult }
   /** Replay the approvals still waiting on this session (reconnect / polling). */
   'approval.pending': { params: ApprovalPendingParams; result: ApprovalPendingResult }
@@ -5062,14 +5187,25 @@ export const RPC_METHODS = [
   'agrippa.conversation.operation',
   'agrippa.conversation.rename',
   'agrippa.conversation.revise',
+  'agrippa.conversation.route',
   'agrippa.conversation.steer',
   'agrippa.conversation.submit',
   'agrippa.conversation.summary.attach',
   'agrippa.conversation.sync',
   'agrippa.recovery.preview',
+  'agrippa.watch.apply',
+  'agrippa.watch.check',
+  'agrippa.watch.prepare',
+  'agrippa.workspace.artifact.read',
+  'agrippa.workspace.artifact.stage',
   'agrippa.workspace.changes',
+  'agrippa.workspace.experience',
   'agrippa.workspace.history',
   'agrippa.workspace.history.clear',
+  'agrippa.workspace.home.list',
+  'agrippa.workspace.home.read',
+  'agrippa.workspace.home.search',
+  'agrippa.workspace.home.stage',
   'agrippa.workspace.list',
   'agrippa.workspace.locate',
   'agrippa.workspace.outputs',
@@ -5078,6 +5214,8 @@ export const RPC_METHODS = [
   'agrippa.workspace.restore.preview',
   'agrippa.workspace.restore.undo',
   'agrippa.workspace.search',
+  'agrippa.workspace.stage',
+  'agrippa.workspace.subagents',
   'agrippa.workspace.worktree',
   'approval.pending',
   'approval.received',

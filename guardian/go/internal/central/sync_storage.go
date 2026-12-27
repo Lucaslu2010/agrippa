@@ -63,10 +63,15 @@ func saveManifest(tx *sql.Tx, owner, domain, id string, value manifestInput) err
 		owner, domain, id, value.Revision, string(manifest), string(blocks))
 }
 
-func readManifest(tx *sql.Tx, owner, domain, id, rev string) (any, error) {
+func readManifest(tx *sql.Tx, owner, domain, id, rev, device string) (any, error) {
 	var manifest, blocks string
-	err := tx.QueryRow("SELECT manifest,blocks FROM sync_manifests WHERE account_id=?1 AND domain=?2 AND entity_id=?3 AND revision=?4", owner, domain, id, rev).
-		Scan(&manifest, &blocks)
+	var grant *string
+	err := tx.QueryRow(`SELECT m.manifest,m.blocks,g.envelope FROM sync_manifests m
+		LEFT JOIN sync_session_grants g ON m.domain='session' AND m.account_id=g.account_id
+		AND m.entity_id=g.session_id AND g.recipient=?5 AND g.pending_epoch IS NULL
+		AND g.key_id=json_extract(m.manifest,'$.key_id')
+		WHERE m.account_id=?1 AND m.domain=?2 AND m.entity_id=?3 AND m.revision=?4`, owner, domain, id, rev, device).
+		Scan(&manifest, &blocks, &grant)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, absent()
 	}
@@ -76,7 +81,11 @@ func readManifest(tx *sql.Tx, owner, domain, id, rev string) (any, error) {
 	if !json.Valid([]byte(manifest)) || !json.Valid([]byte(blocks)) {
 		return nil, errors.New("invalid stored manifest")
 	}
-	return fields{"revision": rev, "manifest": json.RawMessage(manifest), "blocks": json.RawMessage(blocks)}, nil
+	result := fields{"revision": rev, "manifest": json.RawMessage(manifest), "blocks": json.RawMessage(blocks)}
+	if grant != nil {
+		result["grant"] = json.RawMessage(*grant)
+	}
+	return result, nil
 }
 
 func putBlob(tx *sql.Tx, owner string, input json.RawMessage) (any, error) {
@@ -138,7 +147,7 @@ func getBlob(tx *sql.Tx, owner string, input json.RawMessage) (any, error) {
 	return fields{"id": value.ID, "data": standard64.EncodeToString(ciphertext)}, err
 }
 
-func events(tx *sql.Tx, owner string, input json.RawMessage) (any, error) {
+func events(tx *sql.Tx, owner, device string, input json.RawMessage) (any, error) {
 	value, err := payload[eventsInput](input, "cursor")
 	if err != nil {
 		return nil, err
@@ -150,7 +159,12 @@ func events(tx *sql.Tx, owner string, input json.RawMessage) (any, error) {
 	if limit < 1 || limit > 100 || value.Cursor > math.MaxInt64 {
 		return nil, bad("Invalid event cursor or limit")
 	}
-	rows, err := tx.Query("SELECT cursor,kind,entity_id,revision FROM sync_events WHERE account_id=?1 AND cursor>?2 ORDER BY cursor LIMIT ?3", owner, value.Cursor, limit)
+	// Advance through hidden events too. Otherwise an inaccessible page would
+	// hide all subsequent visible events from this device.
+	rows, err := tx.Query(`SELECT e.cursor,e.kind,e.entity_id,e.revision,`+visibleSession+`
+		FROM sync_events e LEFT JOIN sync_sessions s ON e.kind LIKE 'session.%'
+		AND e.account_id=s.account_id AND e.entity_id=s.session_id
+		WHERE e.account_id=?1 AND e.cursor>?3 ORDER BY e.cursor LIMIT ?4`, owner, device, value.Cursor, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -160,8 +174,12 @@ func events(tx *sql.Tx, owner string, input json.RawMessage) (any, error) {
 	for rows.Next() {
 		var kind, id string
 		var revision *string
-		if err := rows.Scan(&cursor, &kind, &id, &revision); err != nil {
+		var visible bool
+		if err := rows.Scan(&cursor, &kind, &id, &revision, &visible); err != nil {
 			return nil, err
+		}
+		if !visible {
+			continue
 		}
 		result = append(result, fields{"cursor": cursor, "kind": kind, "entity_id": id, "revision": revision})
 	}
@@ -225,5 +243,5 @@ func getExtension(tx *sql.Tx, owner string, input json.RawMessage) (any, error) 
 	if value.Revision == nil {
 		return fields{"revision": nil, "manifest": nil, "blocks": []string{}}, nil
 	}
-	return readManifest(tx, owner, "extension", "", *value.Revision)
+	return readManifest(tx, owner, "extension", "", *value.Revision, "")
 }

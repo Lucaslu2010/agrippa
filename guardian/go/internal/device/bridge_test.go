@@ -3,11 +3,18 @@ package device
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
 	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"io"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
+
+	"agrippa/internal/companion"
 )
 
 func TestBridgeShutdownWithOpenInput(t *testing.T) {
@@ -95,5 +102,91 @@ func TestPeerEnvelopeMatchesRequestAndDirection(t *testing.T) {
 	sealed.MessageID = "changed"
 	if _, err := receive.open(sealed); err == nil {
 		t.Fatal("changed request ID was accepted")
+	}
+}
+
+type noticeTransport func(*http.Request) (*http.Response, error)
+
+func (f noticeTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestBridgeNoticePublicationAndOpaqueRemoteActions(t *testing.T) {
+	out := make(chan []byte, 8)
+	b := bridge{online: true, ctx: t.Context(), output: out, wire: make(chan []byte, 1),
+		credentials: &credentials{Token: "fixture", DeviceID: "source", Seed: b64.EncodeToString(make([]byte, 32))}}
+	var sent int
+	b.api = &api{origin: "https://central.test", http: &http.Client{Transport: noticeTransport(func(r *http.Request) (*http.Response, error) {
+		sent++
+		var v struct {
+			Device  string          `json:"device_id"`
+			Op      string          `json:"operation"`
+			Nonce   string          `json:"nonce"`
+			Time    int64           `json:"timestamp_ms"`
+			Payload json.RawMessage `json:"payload"`
+			Proof   string          `json:"proof"`
+		}
+		if r.URL.Path != "/v1/sync" || r.Header.Get("Authorization") != "Bearer fixture" || json.NewDecoder(r.Body).Decode(&v) != nil ||
+			v.Device != "source" || v.Op != "notice.publish" || v.Time <= 0 || v.Nonce == "" {
+			t.Fatal("Unexpected publish request")
+		}
+		key, err := b.credentials.identity()
+		if err != nil || sign(key, wireTuple("agrippa-sync-v1", v.Device, v.Nonce, v.Time, v.Op, v.Payload)) != v.Proof {
+			t.Fatal("Invalid signature")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"notice_id":"receipt","seq":1}`))}, nil
+	})}}
+	cmd, err := parseCommand([]byte(`{"id":7,"command":"sync","operation":"notice.publish","payload":{"issue_id":"new","seq":1,"status":"open"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.command(cmd)
+	var reply struct {
+		OK     bool
+		Result struct {
+			ID  string `json:"notice_id"`
+			Seq int
+		}
+	}
+	if json.Unmarshal(<-out, &reply) != nil || !reply.OK || reply.Result.ID != "receipt" || reply.Result.Seq != 1 {
+		t.Fatal("Lost or wrapped receipt")
+	}
+
+	private, err := ecdh.P256().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := companion.ParseDesktopKey(base64.RawURLEncoding.EncodeToString(private.PublicKey().Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"settings.read", "settings.patch", "settings.result", "notice.open"} {
+		reqID := uuid()
+		sealed, replyKey, err := key.Seal("source", reqID, []byte(`{"action":"`+action+`"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		replyKey.Clear()
+		event := netEvent{frame: frame{Type: "companion_request", RequestID: reqID, Payload: sealed}}
+		b.network(event)
+		var forwarded struct {
+			RequestID string `json:"request_id"`
+			Payload   string
+		}
+		if json.Unmarshal(<-out, &forwarded) != nil || forwarded.RequestID != reqID || forwarded.Payload != sealed {
+			t.Fatal("Envelope changed in transit")
+		}
+		if _, err := parseCommand([]byte(`{"id":8,"command":"` + action + `"}`)); err == nil {
+			t.Fatal("Accepted plaintext remote command")
+		}
+		b.online = false
+		b.network(event)
+		if len(out) > 0 {
+			t.Fatal("Delivered a request after disconnect")
+		}
+		b.online = true
+	}
+	b.online = false
+	b.command(cmd)
+	if json.Unmarshal(<-out, &reply) != nil || reply.OK || sent != 1 {
+		t.Fatal("Publish while offline")
 	}
 }

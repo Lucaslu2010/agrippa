@@ -20,6 +20,11 @@ struct CompanionRequest: Codable {
     var messageID: String?
     var requestID: String?
     var answers: [String:String]?
+    var operationID: String?
+    var expectedRevision: String?
+    var changes: [String:String]?
+    var noticeID: String?
+    var issueID: String?
 }
 
 struct CompanionThread: Codable, Equatable, Identifiable {
@@ -30,6 +35,7 @@ struct CompanionThread: Codable, Equatable, Identifiable {
     let revision: String
     var waiting: Bool?
     var turnID: String?
+    var noticeID: String?
 }
 
 struct CompanionQuestion: Codable, Equatable {
@@ -57,6 +63,14 @@ struct CompanionLine: Codable, Identifiable, Equatable {
     var timestampMs: Int64? = nil
 }
 
+struct CompanionSettings: Codable, Equatable {
+    let revision: String
+    let values: [String:String]
+    let models: [String:String]
+    let editable: [String]
+    var efforts: [String]?
+}
+
 struct CompanionReply: Codable {
     var error: String?
     var threads: [CompanionThread]?
@@ -66,6 +80,8 @@ struct CompanionReply: Codable {
     var interaction: CompanionInteraction?
     var messages: [CompanionLine]?
     var before: String?
+    var settings: CompanionSettings?
+    var capabilities: [String]?
 }
 
 private enum CompanionWire {

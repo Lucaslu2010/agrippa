@@ -15,12 +15,19 @@ class SeedMessage(Params):
     content: str = Field(max_length=1048576)
 
 
+class SyncedConversation(Params):
+    logical_session_id: str = Field(min_length=1, max_length=128)
+    workspace_id: str | None = Field(default=None, max_length=128)
+
+
 class OpenParams(ConversationParams):
+    watch_id: str | None = Field(default=None, min_length=36, max_length=36)
     title: str = Field(default='', max_length=200)
     display_title: str | None = Field(default=None, min_length=1, max_length=1000)
     cwd: str | None = None
     require_existing: bool = False
     messages: list[SeedMessage] = Field(default_factory=list, max_length=10000)
+    sync: SyncedConversation | None = None
 
 
 class OpenResult(Result):
@@ -146,6 +153,7 @@ class SummaryAttachParams(OperationParams):
 class SyncParams(ConversationParams):
     workspace_id: str | None = Field(default=None, max_length=128)
     display_title: str | None = Field(default=None, min_length=1, max_length=1000)
+    devices: list[Annotated[str, Field(min_length=1, max_length=128)]] | None = Field(default=None, max_length=31)
 
 
 class RenameParams(ConversationParams):
@@ -179,3 +187,38 @@ class TextReply(Result):
 method('agrippa.conversation.chat', params=TextTurn, result=TextReply)
 
 method('agrippa.conversation.route', params=RouteParams, result=RouteResult)
+
+
+class WatchCheck(Params):
+    watch: dict[str, str]
+    previous: dict[str, JsonValue] | None = None
+    route: ConversationRoute | None = None
+
+
+class WatchResult(Result):
+    state: dict[str, JsonValue]
+
+
+method('agrippa.watch.check', params=WatchCheck, result=WatchResult)
+
+
+class WatchRepair(Params):
+    watch: dict[str, str]
+    rule: dict[str, str]
+    previous: dict[str, JsonValue]
+
+
+class WatchPrepare(WatchRepair):
+    route: ConversationRoute
+
+
+class WatchTicket(Result):
+    ticket: str
+
+
+class WatchApply(WatchRepair):
+    ticket: str
+
+
+method('agrippa.watch.prepare', params=WatchPrepare, result=WatchTicket)
+method('agrippa.watch.apply', params=WatchApply, result=WatchResult)

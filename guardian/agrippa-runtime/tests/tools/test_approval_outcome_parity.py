@@ -75,5 +75,22 @@ class TestSudoWaitExcludedFromDeadlines:
         assert approval_human_wait.human_wait_seconds(session) >= before
 
 
+@pytest.mark.parametrize("gateway", [False, True])
+def test_auto_denial_has_no_override_or_pending_state(monkeypatch, gateway):
+    from tools import approval_smart
+    monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "smart")
+    monkeypatch.setattr(approval_smart, "_smart_approve", lambda *_: "deny")
+    monkeypatch.setattr(approval_mod, "_tirith_scan", lambda _: {"action": "allow"})
+    if gateway:
+        monkeypatch.setenv("AGRIPPA_GATEWAY_SESSION", "1")
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("Auto dispatched an interactive override")
+    result = approval_mod.check_all_command_guards("python -I -S -c 'print(1)'", "local",
+                                                     approval_callback=unexpected)
+    assert result["decision"] == "deny" and result["reason_code"] == "reviewer_denied"
+    assert not result["approved"] and result["operation_id"] and result["scope"]
+    assert not result.get("approval_pending") and result.get("status") != "pending_approval"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

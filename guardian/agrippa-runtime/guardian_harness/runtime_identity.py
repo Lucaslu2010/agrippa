@@ -39,6 +39,7 @@ def source_digest(root: Path) -> str:
 
 
 _COMPATIBLE_DESKTOP_SOURCES = (
+    '10d9bc29cae0d599d0cd5130285c27917d811889b2c8dd978e258816791562bc',
     '9e87edbb4080ef0df052aeb8d35a6cfffdf5db4b254289261db198526e961352',
     'feff3a9c659c48284ae826726bbfdfd03fb61098ae634a56c247e1fe1582d8a9',
     '54cf0025178d956206fb070b7be7e61009275252035ba9af1c6dc4af4892a28a',
@@ -56,8 +57,13 @@ def fingerprint_for_source(source: str) -> str:
 
 
 @lru_cache(maxsize=1)
+def executable_source() -> str:
+    return source_digest(Path(__file__).resolve().parent.parent)
+
+
+@lru_cache(maxsize=1)
 def runtime_fingerprint() -> str:
-    return fingerprint_for_source(source_digest(Path(__file__).resolve().parent.parent))
+    return fingerprint_for_source(executable_source())
 
 
 @lru_cache(maxsize=1)
@@ -69,3 +75,10 @@ def can_resume(saved: str | None, current: str) -> bool:
     """One-way compatibility with known desktop releases on an identical dependency stack."""
     return isinstance(saved, str) and bool(saved) and (saved == current or (
         current == runtime_fingerprint() and saved in _previous_desktop_fingerprints()))
+
+
+def compatible_snapshot(body: dict, current: str, *, scoped: bool) -> bool:
+    # The portable schema imports validated data into a new local session. The
+    # same shipped code can run with different platform wheels on Mac and Linux.
+    return can_resume(body.get('runtime_fingerprint'), current) or (
+        scoped and body.get('runtime_source') == executable_source())

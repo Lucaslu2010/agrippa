@@ -12,6 +12,8 @@ case "$MACHINE" in
 esac
 
 ARCHIVE=${2:-"$ROOT/build/Agrippa-macos-$ARCH.zip"}
+case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
+case "$ARCHIVE" in /*) ;; *) ARCHIVE="$PWD/$ARCHIVE" ;; esac
 # Release trust must use an explicitly supplied, persistent certificate. Never
 # enumerate identities or manufacture a certificate as a build side effect.
 SIGNING_IDENTITY=${AGRIPPA_SIGNING_IDENTITY:-${GUARDIAN_SIGNING_IDENTITY:-}}
@@ -36,7 +38,7 @@ export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-14.0}
 python3 -B "$ROOT/scripts/build-agrippa-go.py" device --target "darwin/$GO_ARCH" --out "$OUT/Contents/MacOS/agrippa-device"
 codesign --force --sign - --timestamp=none "$OUT/Contents/MacOS/agrippa-device"
 
-swiftc -O -D AGRIPPA_BUNDLED -file-prefix-map "$ROOT=/src" -framework AppKit -framework Security -framework WebKit -framework UserNotifications "$ROOT/native/macos/GuardianMode.swift" "$ROOT/native/macos/ConversationStore.swift" "$ROOT/native/macos/DesktopStore.swift" "$ROOT/native/macos/ManagedConversation.swift" "$ROOT/native/macos/CredentialVault.swift" "$ROOT/native/macos/PastedFiles.swift" "$ROOT/native/macos/ProjectTerminal.swift" "$ROOT/native/macos/ProjectBrowser.swift" "$ROOT/native/macos/GuardianApp.swift" "$ROOT/native/macos/AgrippaHarness.swift" "$ROOT/native/macos/AgrippaGateway.swift" "$ROOT/native/macos/AgrippaConnection.swift" "$ROOT/native/macos/CompanionProtocol.swift" "$ROOT/native/macos/CompanionHost.swift" "$ROOT/native/macos/main.swift" \
+swiftc -O -module-cache-path "$(dirname "$OUT")/swift-module-cache" -D AGRIPPA_BUNDLED -file-prefix-map "$ROOT=/src" -framework AppKit -framework Security -framework WebKit -framework UserNotifications "$ROOT/native/macos/GuardianMode.swift" "$ROOT/native/macos/ConversationStore.swift" "$ROOT/native/macos/DesktopStore.swift" "$ROOT/native/macos/ManagedConversation.swift" "$ROOT/native/macos/CredentialVault.swift" "$ROOT/native/macos/PastedFiles.swift" "$ROOT/native/macos/ProjectTerminal.swift" "$ROOT/native/macos/ProjectBrowser.swift" "$ROOT/native/macos/GuardianApp.swift" "$ROOT/native/macos/AgrippaHarness.swift" "$ROOT/native/macos/AgrippaGateway.swift" "$ROOT/native/macos/AgrippaConnection.swift" "$ROOT/native/macos/CompanionProtocol.swift" "$ROOT/native/macos/CompanionHost.swift" "$ROOT/native/macos/main.swift" \
   -o "$OUT/Contents/MacOS/Agrippa"
 
 python3 -I "$ROOT/scripts/agrippa_go.py" "$OUT/Contents/MacOS/agrippa-device" "$OUT/Contents/Resources/ThirdPartyNotices.txt"
@@ -73,7 +75,8 @@ cp "$ROOT/native/macos/guardian-harness" "$HARNESS/agrippa-harness"
 chmod 755 "$HARNESS/agrippa-harness"
 cp "$ROOT/native/desktop/project-terminal.py" "$HARNESS/"
 
-cat > "$OUT/Contents/Info.plist" <<'PLIST'
+VERSION=$(node -p 'require(process.argv[1]).version' "$ROOT/native/desktop/package.json")
+cat > "$OUT/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -83,8 +86,8 @@ cat > "$OUT/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>Agrippa</string>
 <key>CFBundleIconFile</key><string>roman-icon.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.1</string>
-<key>CFBundleVersion</key><string>4</string>
+<key>CFBundleShortVersionString</key><string>$VERSION</string>
+<key>CFBundleVersion</key><string>$VERSION</string>
 <key>NSMicrophoneUsageDescription</key><string>Agrippa uses the microphone for voice-first requests.</string>
 <key>NSSpeechRecognitionUsageDescription</key><string>Agrippa transcribes voice-first requests on this Mac.</string>
 </dict></plist>

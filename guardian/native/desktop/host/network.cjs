@@ -56,6 +56,8 @@ class Network {
       const own = items.find(d=>d.id === device_id);
       app.ui.companionActive = !!(this.companionHost && own?.online && own.chat_available &&
         own.chat_public_key === this.companionHost.publicKey);
+      if (status === 'online' && (!app.engine || previous.status !== 'online' || previous.upgrade_required))
+        this.workspaces.start();
       void this.startCompanion();
     } else {
       this.clearCompanion();
@@ -79,6 +81,7 @@ class Network {
     app.publish();
   }
   stop() {
+    this.workspaces.stop();
     this.models.clear();
     this.clearCompanion();
     if (this.device) this.stopping = this.device.stop();
@@ -199,7 +202,11 @@ class Network {
     const app = this.app;
     demand(this.account,'signin');
     demand(typeof enabled === 'boolean');
-    if (!enabled) app.history.agentSharing = app.ui.agentSharing = false;
+    if (!enabled) {
+      app.history.agentSharing = app.ui.agentSharing = false;
+      app.history.remoteApproval = app.history.remoteManagement = app.history.watchSharing = false;
+      app.history.settingsReceipts = [];
+    }
     app.history.companionEnabled = app.ui.companionEnabled = enabled;
     if (!enabled) this.clearCompanion();
     try { app.commit(); }
@@ -213,6 +220,19 @@ class Network {
     demand(app.data.mode === 'connected','offline');
     if (['agrippa.login','agrippa.logout','agrippa.restore'].includes(action))
       return this.transition(action,p);
+    const access = {'companion.setManagement':'remoteManagement','companion.setApproval':'remoteApproval',
+      'companion.setWatchSharing':'watchSharing'}[action];
+    if (access) {
+      demand(this.account && app.ui.companionEnabled && typeof p.enabled==='boolean','signin');
+      demand(access!=='remoteApproval' || app.history.remoteManagement===true);
+      app.history[access]=p.enabled;
+      if (!p.enabled && access==='remoteManagement') {
+        app.history.remoteApproval=false;
+        app.history.settingsReceipts=[];
+      }
+      app.history.settingsNonce=require('node:crypto').randomUUID();
+      return app.commit();
+    }
     if (action === 'companion.setAgent') {
       demand(this.account && app.ui.companionEnabled && typeof p.enabled==='boolean','signin');
       app.history.agentSharing = app.ui.agentSharing = p.enabled;

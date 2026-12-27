@@ -62,6 +62,8 @@ def _poll_event(event: threading.Event, session_key: str, *, interrupt_log: str)
             # The poll loop below is verifiably blocked on a human answer (the user tapping approve/deny on
             # the gateway surface), bounded by the approval timeout. Record it as human-wait time so the
             # concurrent batch deadline excludes it (#79719).
+            if _ctx._get_approval_mode() == "smart":
+                return "mode_changed"
             if is_interrupted():
                 logger.info(interrupt_log, session_key)
                 return "interrupted"
@@ -79,6 +81,8 @@ def _cancel_cause(state: str, entry) -> str | None:
     withdrawn with a stamped cause (leader interrupted, session torn down), or the turn ended
     under the prompt (notifier unregistered, result never set). ``None`` for a real answer
     or a plain timeout."""
+    if state == "mode_changed":
+        return "Auto enabled while awaiting approval"
     if state == "interrupted":
         return get_interrupt_reason() or "turn interrupted"
     if state == "set" and entry.result is None:

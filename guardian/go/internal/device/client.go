@@ -243,6 +243,7 @@ func (a *api) login(ctx context.Context, username, password, name string) (crede
 }
 
 var syncOps = map[string]bool{
+	"notice.publish": true, "notice.bindings": true, "session.grant": true, "session.heartbeat": true,
 	"session.create": true, "session.list": true, "session.get": true, "session.claim": true, "session.renew": true, "session.release": true, "session.publish": true, "snapshot.get": true, "blob.put": true, "blob.get": true, "events.poll": true, "extension.publish": true, "extension.get": true, "key.register": true, "key.list": true, "key.share": true, "key.envelopes": true,
 }
 

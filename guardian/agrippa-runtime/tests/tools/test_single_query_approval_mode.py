@@ -22,7 +22,9 @@ from tools.approval_context import _get_single_query_approval_mode
 
 
 @pytest.fixture(autouse=True)
-def _clear_approval_state():
+def _clear_approval_state(monkeypatch):
+    # Exercise this policy without an additional Auto reviewer.
+    monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "manual")
     approval_module._permanent_approved.clear()
     approval_module.clear_session("default")
     approval_module.clear_session("test-session")

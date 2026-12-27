@@ -94,6 +94,15 @@ def _callback_tool(module: str, func: str, callback_attr: str, *arg_specs: _ArgS
 
 
 def _session_search(agent, args: dict, ctx: InlineToolContext) -> Any:
+    from tools.file_state import edit_recorder
+    if edit_recorder.get() is not None:
+        # The generic profile search must respect the current project's scope.
+        from tools.session_inspect_tool import _call
+        if args.get('profile'):
+            return json.dumps({'error':'Cross-profile recall is unavailable in a project turn.'})
+        view='messages' if args.get('session_id') else 'sessions'
+        fields={k:args[k] for k in ('session_id','around_message_id','query') if args.get(k)}
+        return _call({'view':view,**fields},task_id=ctx.effective_task_id)
     session_db = agent._get_session_db_for_recall()
     if not session_db:
         from agrippa_state import format_session_db_unavailable

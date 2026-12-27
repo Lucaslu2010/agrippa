@@ -39,6 +39,7 @@ _CONFIG_FIELDS = frozenset({"model", "provider", "base_url", "api_mode", "reason
 _CONTROL_FIELDS = {
     "goal": frozenset({"goal", "status", "turns_used", "max_turns", "created_at", "last_turn_at", "last_verdict", "last_reason", "paused_reason", "consecutive_parse_failures", "consecutive_transport_failures", "subgoals", "waiting_on_pid", "waiting_on_session", "waiting_until", "waiting_on_delegations", "waiting_reason", "waiting_since", "contract", "gates"}),
     "loop": frozenset({"prompt", "status", "mode", "interval_seconds", "current_delay", "times", "until", "max_ticks", "ticks_fired", "created_at", "last_fired_at", "next_due_at", "awaiting_response", "last_response_digest", "paused_reason", "last_stop_reason", "route"}),
+    "work_note": frozenset({"version", "entries"}),
     "heartbeat": frozenset({"prompt", "interval_seconds", "status", "created_at", "last_fired_at", "fire_count"}),
 }
 
@@ -200,7 +201,7 @@ def export_session(db_path: Path, session_id: str) -> dict:
                     item["display_identity"] = base64.b64encode(item["display_identity"]).decode("ascii")
                 messages.append(item)
             segments.append({"session": session, "messages": messages})
-            for kind in ("goal", "loop", "heartbeat"):
+            for kind in ("goal", "loop", "heartbeat", "work_note"):
                 value = conn.execute("SELECT value FROM state_meta WHERE key = ?", (f"{kind}:{sid}",)).fetchone()
                 if value:
                     controls.append({"kind": kind, "session_id": sid, "value": value[0]})
@@ -275,7 +276,7 @@ def _validate(payload):
     for entry in controls:
         if not isinstance(entry, dict) or set(entry) != {"kind", "session_id", "value"}:
             raise ValueError("invalid control fields")
-        if entry["kind"] not in ("goal", "loop", "heartbeat") or entry["session_id"] not in ids:
+        if entry["kind"] not in ("goal", "loop", "heartbeat", "work_note") or entry["session_id"] not in ids:
             raise ValueError("invalid control")
         key = (entry["kind"], entry["session_id"])
         if key in seen or not isinstance(entry["value"], str):
@@ -284,6 +285,14 @@ def _validate(payload):
         state = json.loads(entry["value"])
         if not isinstance(state, dict) or set(state) - _CONTROL_FIELDS[entry["kind"]]:
             raise ValueError("invalid control state")
+        if entry["kind"] == "work_note":
+            entries = state.get("entries")
+            if (type(state.get("version")) is not int or not isinstance(entries, list) or len(entries) > 24
+                    or any(not isinstance(item, dict) or set(item) != {"text","stage","time_ms","operation_id","call_id"}
+                           or type(item["time_ms"]) is not int
+                           or not all(isinstance(item[k], str) and len(item[k]) <= 2048
+                                      for k in ("text","stage","operation_id","call_id")) for item in entries)):
+                raise ValueError("invalid work notes")
         if entry["kind"] == "loop" and state.get("route"):
             route = state["route"]
             if not isinstance(route, dict) or set(route) - {"platform", "chat_id", "chat_type", "thread_id"} or any(not isinstance(v, str) for v in route.values()):

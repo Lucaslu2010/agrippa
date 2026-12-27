@@ -1,11 +1,14 @@
 'use strict';
 
+const {policyFor,selectionFor} = require('./sync-policy.cjs');
+
 const {randomUUID} = require('node:crypto');
 const {homedir} = require('node:os');
 const {Store,Vault,demand,fault,emptyHistory} = require('./storage.cjs');
 const {Runtime} = require('./transport.cjs');
 const {Providers,editRoutes,executionEffort,launchConfig,routes,composerRoute} = require('./providers.cjs');
 const {Conversations,pending} = require('./conversations.cjs');
+const {Heartbeat} = require('./heartbeat.cjs');
 const {Companion} = require('./companion.cjs');
 const {message} = require('./errors.cjs');
 const {select,sessionAction,chooseWorkspace,libraryAction,preference} = require('./library.cjs');
@@ -42,7 +45,7 @@ class Desktop {
     demand(['localOnly','connected'].includes(mode));
     const previous = this.active;
     if (previous.ui.mode === mode) return;
-    demand(!previous.ui.transition.pending && !previous.project.writes.size,'busy');
+    demand(!previous.ui.transition.pending && !previous.project.writes.size && !previous.heartbeat.applying.size,'busy');
     const next = this.profile(mode);
     this.store.save({...this.data,mode});
     this.data.mode = mode;
@@ -111,6 +114,8 @@ class Profile {
     this.ui = {homeFolder:homedir(),transition:{pending:false},mode,companionEnabled:true,companionActive:false,
       agrippa:{status:'signed_out',devices:[]},guardian:{},...desktop.sharedUI};
     this.companion = new Companion(this);
+    this.heartbeat = new Heartbeat(this);
+    this.heartbeat.start();
     this.network = new Network(this,server);
     this.setOwner(mode === 'localOnly' ? 'local' : null);
   }
@@ -155,6 +160,7 @@ class Profile {
     demand(this.ui.runtimeOwner && (this.ui.mode === 'localOnly' || this.account),'offline');
   }
   get busyReason() {
+    if (this.heartbeat?.applying.size) return this.t('Waiting for repair verification.','正在等待修复验证。');
     if (this.history.conversationIntents.some(pending)) return 'Reconcile saved conversation operations before changing profiles.';
     if (this.approvals.size) return 'Resolve the pending command approvals first.';
     if (this.project.writes.size || Object.values(this.statuses).some(s=>s.active))
@@ -183,11 +189,24 @@ class Profile {
     this.ui.transition.modeBusyReason = this.project.writes.size ? 'Finish workspace selection before changing profiles.' : null;
     const {preferences,capabilities,modelHierarchy} = this.data;
     this.ui.transition.busyReason = this.busyReason;
+    this.ui.remoteManagement=this.history.remoteManagement===true;
+    this.ui.remoteApproval=this.history.remoteApproval===true;
+    this.ui.watchSharing=this.history.watchSharing===true;
+    this.ui.heartbeat={watches:this.history.watches || [],states:this.history.watchStates || {},
+      repairs:this.history.repairs || {},issues:this.history.issues || {}};
     this.ui.missingCredential = this.providers.missingCredential()?.id;
     const {sessions,selectedSessionID,openSessionIDs,sideTasks,selectedSideTaskID,memories,
       skills,activities,conversationIntents,hatchReceipts} = this.history;
     const owned = item => ({...item,owner:this.ui.runtimeOwner});
-    this.host.publish({sessions,selectedSessionID,openSessionIDs,selectedSideTaskID,
+    if (this.account) this.ui.guardian.policy = policyFor(this.history);
+    const rows = this.account ? sessions.map(row=>{
+      if (row.syncIncoming) {
+        const shared = this.ui.guardian.sessions?.find(s=>s.logical_session_id === row.logicalSessionID);
+        return {...row,syncDevices:shared?.peers || [],syncOverride:false,syncFolder:false};
+      }
+      return {...row,...selectionFor(this.history,row)};
+    }) : sessions;
+    this.host.publish({sessions:rows,selectedSessionID,openSessionIDs,selectedSideTaskID,
       memories:memories.map(owned),skills:skills.map(owned),activities,conversationIntents,
       hatchReceipts,preferences,capabilities,modelHierarchy,
       sideTasks:sideTasks.map(({messages,seed,...task})=>({...task,transcript:messages})),
@@ -250,6 +269,7 @@ class Profile {
     this.turns?.runtimeIDs.clear();
     this.interactions = new Interactions(this);
     this.ui.guardian = {};
+    this.network.workspaces.start();
     return this.retiring;
   }
   async runtime() {
@@ -321,7 +341,7 @@ class Profile {
   }
   approvePrompt(p) {
     const owner = this.turns.runtimeIDs.get(p.session_id);
-    if (!owner || !this.statuses[owner]?.active || typeof p.command !== 'string') {
+    if (this.data.preferences.autoMode || !owner || !this.statuses[owner]?.active || typeof p.command !== 'string') {
       this.engine.reply(p.rpcID,{choice:'deny'});
       return;
     }
@@ -342,6 +362,7 @@ class Profile {
     return this.resolveApprovals([id],allow);
   }
   resolveApprovals(ids,allow,sessionID) {
+    demand(!allow || !this.data.preferences.autoMode,'changed');
     demand(Array.isArray(ids) && ids.length && new Set(ids).size === ids.length,'changed');
     const prompts = ids.map(id => this.approvals.get(id));
     demand(this.engine && prompts.every(prompt => prompt &&
@@ -368,6 +389,7 @@ class Profile {
     demand(!this.ui.transition.pending,'busy');
     if (action === 'connection.setMode') return this.desktop.switchMode(p.mode);
     if (/^(agrippa|guardian|companion)\./.test(action)) return this.network.action(action,p);
+    if (action.startsWith('heartbeat.')) return this.heartbeat.action(action,p);
     if (action === 'preference.update') return preference(this,p);
     if (/^(provider\.|models\.refresh$|codex\.version\.refresh$)/.test(action)) return this.providers.action(action,p);
     if (/^(model|approvalReviewer)\./.test(action)) {
@@ -447,6 +469,7 @@ class Profile {
   async close() {
     if (this.closed) return this.closing;
     this.closed = true;
+    this.heartbeat.stop();
     clearTimeout(this.paint);
     this.closing = Promise.all([this.network.stop(),this.restart()]);
     return this.closing;

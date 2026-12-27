@@ -275,6 +275,9 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
     except Exception:
         return blocked.format(why=_APPROVAL_UNAVAILABLE)
 
+    if _approval.approval_context._get_approval_mode() == "smart":
+        return blocked.format(why="requires human consent and is denied in Auto mode.")
+
     # Gateway surface: block on the button round-trip when a notify callback
     # is registered for this session. One-operation only — no scope buttons.
     session_key = get_current_session_key()
@@ -315,6 +318,8 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
             return blocked.format(why="approval prompt could not be delivered or was not answered "
                                       f"({getattr(choice, 'cause', 'no answer')}).")
         timed = choice == "timeout"
+    if _approval.approval_context._get_approval_mode() == "smart":
+        return blocked.format(why="was cancelled when Auto mode was enabled.")
     # Any tapped scope is a one-operation grant; nothing is persisted.
     if not timed and choice in {"once", "session", "always"}:
         return None

@@ -229,9 +229,16 @@ jobs:
           pattern: agrippa-client-*
           path: build/archives
           merge-multiple: true
-      - name: Validate desktop and standalone terminal clients and generate the website manifest
+      - name: Install NSIS
         run: |
-          python3 -B scripts/package-agrippa-release.py --out build/downloads --archives build/archives
+          sudo apt-get update
+          sudo apt-get install --yes nsis
+      - name: Build desktop installers and generate the website manifest
+        run: |
+          version=$(node -p 'require("./native/desktop/package.json").version')
+          python3 -B scripts/package-desktop-installer.py linux "build/archives/Agrippa-$version-linux-x64.tar.gz" "build/installers/Agrippa-$version-linux-x64-setup.sh"
+          python3 -B scripts/package-desktop-installer.py windows "build/archives/Agrippa-$version-windows-x64.zip" "build/installers/Agrippa-$version-windows-x64-setup.exe"
+          python3 -B scripts/package-agrippa-release.py --out build/downloads --archives build/archives --installers build/installers
           cd build/downloads
           sha256sum --strict --check SHA256SUMS
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then

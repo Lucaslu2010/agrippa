@@ -17,6 +17,7 @@ import importlib
 import logging
 import os
 import threading
+import uuid
 from typing import Optional
 
 from utils import env_var_enabled, is_truthy_value
@@ -107,7 +108,7 @@ def _denial_breaker_addendum(session_key: str) -> str:
     return (
         f" CIRCUIT BREAKER: {count} consecutive commands were blocked by "
         "the security reviewer. STOP attempting variations of this "
-        "operation. Report the blocked operation to the user and either ask them to run it manually or use /approve."
+        "operation. Report the blocked operation and continue independent work."
     )
 
 # --- Gateway approval queue (the blocking wait loop lives in approval_gateway_wait) ---------------------------------
@@ -146,6 +147,7 @@ def resolve_gateway_approval(session_key: str, choice: str,
     (FIFO) or the one matching *request_id*. *reason* is the ``/deny <reason>`` free text,
     relayed to the agent in the BLOCKED message. Returns the number resolved.
     """
+    auto = approval_context._get_approval_mode() == "smart"
     with _lock:
         queue = _gateway_queues.get(session_key)
         if not queue:
@@ -164,11 +166,15 @@ def resolve_gateway_approval(session_key: str, choice: str,
             _gateway_queues.pop(session_key, None)
 
     for entry in targets:
+        if auto:
+            entry.cancelled = "Auto enabled while awaiting approval"
+            entry.event.set()
+            continue
         entry.result = choice
         if reason:
             entry.reason = reason
         entry.event.set()
-    return len(targets)
+    return 0 if auto else len(targets)
 
 
 def list_gateway_approvals(session_key: str) -> list[dict]:
@@ -462,7 +468,8 @@ def is_approval_bypass_active_for_session(session_key: str) -> bool:
     """Canonical three-source bypass check: process ``--yolo`` (frozen at import), the
     session-scoped gateway ``/yolo`` toggle, ``approvals.mode: off``. Pure bypass
     sub-expression only — hardline blocklist / permanent allowlist are the caller's job."""
-    return (_YOLO_MODE_FROZEN or is_session_yolo_enabled(session_key) or approval_context._get_approval_mode() == "off")
+    mode = approval_context._get_approval_mode()
+    return mode != "smart" and (_YOLO_MODE_FROZEN or is_session_yolo_enabled(session_key) or mode == "off")
 
 
 def is_approval_bypass_active() -> bool:
@@ -509,8 +516,7 @@ def _blocked(message: str, *, pattern_key: str, description: str) -> dict:
 
 
 def _user_approved(session_key: str, description: str) -> dict:
-    """A human approval (incl. ESCALATE-then-approve or a smart-DENY owner
-    override) resets the consecutive-denial tally."""
+    """An explicit Manual approval resets the consecutive-denial tally."""
     _reset_denials(session_key)
     return {"approved": True, "message": None, "user_approved": True, "description": description}
 
@@ -521,8 +527,7 @@ def _gateway_notify_cb(session_key: str):
 
 
 def _pending_result(spec, session_key: str, *, command: str, description: str,
-                    pattern_key: str, pattern_keys: list[str], body: str | None,
-                    smart_denied: bool) -> dict:
+                    pattern_key: str, pattern_keys: list[str], body: str | None) -> dict:
     """Queue an approval nobody can answer right now (no gateway notifier, no CLI panel) for
     ``/approve`` / ``/deny`` review. Command/code gates return the backward-compatible
     ``pending_approval`` shape (``pattern_keys`` + STOP text); the action gate ``approval_required``."""
@@ -530,8 +535,6 @@ def _pending_result(spec, session_key: str, *, command: str, description: str,
     if spec.pending_keys:
         pending["pattern_keys"] = pattern_keys
     pending["description"] = description
-    if smart_denied:
-        pending.update(smart_denied=True, allow_permanent=False)
     submit_pending(session_key, pending)
     if not spec.pending_keys:
         return {
@@ -551,8 +554,6 @@ def _pending_result(spec, session_key: str, *, command: str, description: str,
             "user's decision; if this turn must end, report that approval is pending."
         ),
     }
-    if smart_denied:
-        result.update(smart_denied=True, allow_permanent=False)
     return result
 
 
@@ -650,8 +651,7 @@ def _unattended_deny(command: str, ctx: _Unattended) -> dict | None:
 
 # --- Human-decision engine shared by the three gates ----------------------------------------------------------------
 # Every flagged action reaches a human the same way — selected plugin transport → gateway round-trip → pending
-# fallback → CLI prompt → persist — so the consent contract (silence is not consent, deny is a hard halt, a smart-DENY
-# override is one operation) cannot drift between gates. Only wording and a few policy knobs differ per flavor; they
+# fallback → CLI prompt → persist. This is for Manual only. Only wording and a few policy knobs differ per flavor; they
 # live in _GateSpec.
 
 @dataclass(frozen=True)
@@ -669,7 +669,6 @@ class _GateSpec:
     transport_denied: str     # {breaker}
     cli_timeout: str          # {breaker}
     cli_denied: str           # {description}{breaker}
-    smart_log: str            # {command}{description}{session_key}
 
 
 _STOP_COMMAND = (
@@ -696,7 +695,6 @@ _COMMAND_GATE = _GateSpec(
     cli_timeout="BLOCKED: Command timed out without user response." + _STOP_COMMAND
                 + " Silence is not consent.{breaker}",
     cli_denied="BLOCKED: User denied this command." + _STOP_COMMAND + "{breaker}",
-    smart_log="Smart approval: auto-approved '{command}' ({description})",
 )
 _EXECUTE_CODE_GATE = _GateSpec(
     noun="code", transport=True, user_approved=True, redact_cli=True, pending_keys=True,
@@ -715,7 +713,6 @@ _EXECUTE_CODE_GATE = _GateSpec(
         "BLOCKED: User denied execute_code script execution (matched "
         "'{description}'). Do NOT retry — the user has explicitly rejected it.{breaker}"
     ),
-    smart_log="Smart approval: auto-approved execute_code for session {session_key}",
 )
 # Plugin-escalated tool calls / protected writes: no transport, no breaker,
 # no user_approved marker (parity with the historical gate).
@@ -731,42 +728,62 @@ _ACTION_GATE = _GateSpec(
         "BLOCKED: User denied this potentially dangerous action (matched "
         "'{description}'). Do NOT retry — the user has explicitly rejected it."
     ),
-    smart_log="",
 )
 
 
-def _smart_gate(spec: _GateSpec, command: str, description: str, pattern_key: str,
-                pattern_keys: list[str], session_key: str, *,
-                human_present: bool) -> tuple[dict | None, bool]:
-    """Guardian-LLM step -> ``(result, smart_denied_for_owner)``: a result ends the gate;
-    ``smart_denied_for_owner`` means an interactive owner may still override the DENY for this
-    one operation (once/deny only, nothing persists).
+_DENIAL_REASON = {
+    "deny": "reviewer_denied",
+    "outside_auto_scope": "outside_auto_scope",
+    "reviewer_unavailable": "reviewer_unavailable",
+    "unattended_policy": "unattended_policy",
+    "mode_changed": "mode_changed",
+}
 
-    APPROVE approves this command only — pattern-level persistence would let one benign
-    command suppress review of later commands in the same broad detector category. A DENY
-    counts toward the denial breaker even when an owner may override it. ESCALATE follows the
-    normal, potentially persistent manual behavior.
-    """
-    verdict = _smart_verdict(command, description, pattern_key, pattern_keys, session_key)
-    if verdict == "approve" and not _smart_approval_eligible(command, pattern_key):
-        verdict = "escalate"
-    if verdict == "approve":
+
+def _auto_result(verdict: str, pattern_key: str, description: str, session_key: str) -> dict:
+    allowed = verdict == "approve"
+    reason = "reviewer_approved" if allowed else _DENIAL_REASON.get(verdict, "invalid_response")
+    call_id = approval_context._approval_tool_call_id.get()
+    if call_id:
+        from tools.file_state import edit_recorder
+        if recorder := edit_recorder.get():
+            try:
+                from guardian_harness.work_journal import record_approval
+                record_approval(recorder, call_id, 'approve' if allowed else 'deny', reason)
+            except Exception:
+                allowed, reason = False, 'journal_unavailable'
+    result = {
+        "approved": allowed, "decision": "approve" if allowed else "deny",
+        "scope": pattern_key, "description": description, "reason_code": reason,
+        "operation_id": approval_context._approval_tool_call_id.get() or uuid.uuid4().hex,
+        "message": None,
+    }
+    if allowed:
         _reset_denials(session_key)
-        logger.debug(spec.smart_log.format(command=command[:60], description=description, session_key=session_key))
-        return {"approved": True, "message": None, "smart_approved": True, "description": description}, False
-    if verdict != "deny":
-        return None, False
-    _record_denial(session_key)
-    if human_present:
-        return None, True
-    return {
-        # Unattended programmatic platforms (webhook/msgraph_webhook/ api_server): respect unattended_mode
-        # config. Resolves instantly — never a pending approval nobody can answer (#37284, #87509).
-        "approved": False,
-        "message": (f"BLOCKED by smart approval: {description}. The command was assessed as genuinely "
-                    f"dangerous. Do NOT retry.{_denial_breaker_addendum(session_key)}"),
-        "smart_denied": True,
-    }, True
+        result["smart_approved"] = True
+    else:
+        _record_denial(session_key)
+        result.update(smart_denied=True, pattern_key=pattern_key, retryable=False, outcome="blocked",
+                      user_summary=f"Auto blocked this operation ({reason}).",
+                      message=f"BLOCKED by Auto ({reason}). Do not retry this action through another route. "
+                              f"Continue independent work.{_denial_breaker_addendum(session_key)}")
+    return result
+
+
+def _smart_gate(spec: _GateSpec, command: str, description: str, pattern_key: str,
+                pattern_keys: list[str], session_key: str) -> dict:
+    """Review the original operation once. A synthetic tool label never grants authority."""
+    if any(context.mode() == "deny" for context in _unattended_contexts()):
+        verdict = "unattended_policy"
+    elif spec is _ACTION_GATE:
+        verdict = "outside_auto_scope"
+    else:
+        verdict = _smart_verdict(command, description, pattern_key, pattern_keys, session_key)
+        if verdict == "approve" and not _smart_approval_eligible(command, pattern_key):
+            verdict = "outside_auto_scope"
+        elif verdict == "approve" and approval_context._get_approval_mode() != "smart":
+            verdict = "mode_changed"
+    return _auto_result(verdict, pattern_key, description, session_key)
 
 
 def _human_decision(spec: _GateSpec, *, command: str, description: str,
@@ -774,24 +791,14 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
                     session_key: str, approval_callback, is_cli: bool, is_gateway: bool,
                     is_ask: bool, smart: bool = False,
                     permanent_capable: bool = True, pending_body=None) -> dict:
-    """Ask a human (after the optional guardian-LLM step) and turn the answer into the gate result.
+    """Resolve Auto before building or dispatching any human approval request."""
+    if smart:
+        return _smart_gate(spec, command, description, pattern_key, pattern_keys, session_key)
 
-    ``warnings`` are the ``(key, _, is_tirith)`` tuples :func:`_persist_choice` stores on
-    session/always. ``permanent_capable`` hides [a]lways when no key could be permanently
-    allowlisted (pure-tirith prompts); a smart-DENY owner override reduces every surface to
-    once/deny and persists nothing. ``pending_body`` is a thunk, built only once a human is
-    actually asked, so a smart APPROVE never pays for redacting a large script.
-    """
     from agent.redact import redact_sensitive_text
 
-    smart_denied = False
-    if smart:
-        result, smart_denied = _smart_gate(spec, command, description, pattern_key, pattern_keys,
-                                           session_key, human_present=is_cli or is_gateway or is_ask)
-        if result is not None:
-            return result
     pending_body = pending_body() if pending_body else None
-    allow_permanent = permanent_capable and not smart_denied
+    allow_permanent = permanent_capable
 
     def deny(template: str, outcome: str, **fmt) -> dict:
         breaker = ""
@@ -804,9 +811,9 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
                        outcome=outcome, noun=spec.noun, **extra)
 
     def grant(choice: str) -> dict:
-        # A smart-DENY owner override is always one operation, even if an older client returns "session" or "always".
-        if not smart_denied:
-            _persist_choice(session_key, choice, warnings)
+        if approval_context._get_approval_mode() == "smart":
+            return _auto_result("mode_changed", pattern_key, description, session_key)
+        _persist_choice(session_key, choice, warnings)
         if spec.user_approved:
             return _user_approved(session_key, description)
         return _approved()
@@ -815,7 +822,7 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
         attempt = _present_with_selected_transport(
             command=command, description=description, pattern_key=pattern_key, pattern_keys=pattern_keys,
             session_key=session_key, surface="gateway" if (is_gateway or is_ask) else "cli",
-            allow_session=not smart_denied, allow_permanent=allow_permanent,
+            allow_session=True, allow_permanent=allow_permanent,
         )
         choice, denied = _transport_choice(attempt, pattern_key=pattern_key, description=description)
         if denied is not None:
@@ -835,17 +842,11 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
         display_description = redact_sensitive_text(description)
         notify_cb = _gateway_notify_cb(session_key)
         if notify_cb is not None:
-            # Smart DENY overrides are one-operation decisions, so the UI must not offer a
-            # permanent scope. Session approval is safe for every non-Smart-DENY prompt —
-            # including pure-tirith ones, where persistence already caps scope at session.
             data = {
                 "command": display_command, "pattern_key": pattern_key,
                 "pattern_keys": pattern_keys, "description": display_description,
-                "allow_permanent": permanent_capable and not smart_denied,
-                "allow_session": not smart_denied,
+                "allow_permanent": permanent_capable, "allow_session": True,
             }
-            if smart_denied:
-                data["smart_denied"] = True
             decision = _await_gateway_decision(session_key, notify_cb, data, surface="gateway")
             if decision.get("notify_failed"):
                 return _denied(spec.notify_failed, pattern_key=pattern_key,
@@ -880,7 +881,7 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
                 display_command, display_description = command, description
             return _pending_result(
                 spec, session_key, command=display_command, description=display_description, pattern_key=pattern_key,
-                pattern_keys=pattern_keys, body=pending_body, smart_denied=smart_denied,
+                pattern_keys=pattern_keys, body=pending_body,
             )
 
     # CLI interactive: single combined prompt, wrapped in the pre/post plugin hooks.
@@ -892,7 +893,7 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
                        pattern_keys=list(pattern_keys), session_key=session_key, surface="cli")
     approval_context._fire_approval_hook("pre_approval_request", **hook_kwargs)
     choice = prompt_dangerous_approval(prompt_command, prompt_description, allow_permanent=allow_permanent,
-                                       smart_denied=smart_denied, approval_callback=approval_callback)
+                                       approval_callback=approval_callback)
     approval_context._fire_approval_hook("post_approval_response", **hook_kwargs, choice=choice)
     if choice == "timeout":
         return deny(spec.cli_timeout, "timeout")
@@ -948,9 +949,12 @@ def _run_approval_gate(
     # ``approvals.mode: off`` is the third bypass source (the Desktop "Approvals: off" toggle writes it); the shell
     # guards honour it, so every action routed through this gate (computer_use, plugin rules, SSH-config writes,
     # dangerous-pattern prompts) must too, or "off" still prompts on those surfaces.
-    if _yolo_active() or approval_context._get_approval_mode() == "off":
-        return _approved()
+    mode = approval_context._get_approval_mode()
     session_key = get_current_session_key()
+    if mode == "smart":
+        return _smart_gate(_ACTION_GATE, display_target, description, pattern_key, [pattern_key], session_key)
+    if _yolo_active() or mode == "off":
+        return _approved()
     if is_approved(session_key, pattern_key):
         return _approved()
 
@@ -1007,6 +1011,13 @@ def _should_skip_container_guards(env_type: str, has_host_access: bool = False) 
     return env_type in ("singularity", "modal", "daytona", "vercel_sandbox")
 
 
+def _floor_decision(result: dict, reason: str) -> dict:
+    if approval_context._get_approval_mode() == "smart":
+        result.update(decision="deny", reason_code=reason, scope="command", retryable=False,
+                      operation_id=approval_context._approval_tool_call_id.get() or uuid.uuid4().hex)
+    return result
+
+
 def _user_deny_block(command: str) -> dict | None:
     """The operator's ``approvals.deny`` rules are documented as never bypassable — not by yolo,
     not by mode=off, and not by an isolated container either: they express intent about what the
@@ -1014,8 +1025,8 @@ def _user_deny_block(command: str) -> dict | None:
     deny_pattern = _match_user_deny_rule(command)
     if deny_pattern is None:
         return None
-    logger.warning("User deny rule %r blocked command: %s", deny_pattern, command[:200])
-    return _user_deny_block_result(deny_pattern)
+    logger.warning("Command blocked by user deny rule")
+    return _floor_decision(_user_deny_block_result(deny_pattern), "user_deny")
 
 
 def _floor_block(command: str, *, sudo_guard: bool = False) -> dict | None:
@@ -1025,13 +1036,13 @@ def _floor_block(command: str, *, sudo_guard: bool = False) -> dict | None:
     only), and the user's own approvals.deny rules ("never, even under yolo")."""
     is_hardline, hardline_desc = detect_hardline_command(command)
     if is_hardline:
-        logger.warning("Hardline block: %s (command: %s)", hardline_desc, command[:200])
-        return _hardline_block_result(hardline_desc, command)
+        logger.warning("Command blocked by hardline guard")
+        return _floor_decision(_hardline_block_result(hardline_desc, command), "hardline")
     if sudo_guard:
         is_sudo_guess, sudo_guess_desc = _check_sudo_stdin_guard(command)
         if is_sudo_guess:
-            logger.warning("Sudo stdin guard block: %s (command: %s)", sudo_guess_desc, command[:200])
-            return _sudo_stdin_block_result(sudo_guess_desc)
+            logger.warning("Command blocked by sudo stdin guard")
+            return _floor_decision(_sudo_stdin_block_result(sudo_guess_desc), "sudo_stdin")
     return _user_deny_block(command)
 
 
@@ -1046,13 +1057,14 @@ def check_dangerous_command(command: str, env_type: str,
     blocked = _floor_block(command)
     if blocked is not None:
         return blocked
-    if _yolo_active():
-        return _approved()
-    if _command_matches_permanent_allowlist(command):
+    smart = approval_context._get_approval_mode() == "smart"
+    if not smart and (_yolo_active() or _command_matches_permanent_allowlist(command)):
         return _approved()
     is_dangerous, pattern_key, description = detect_dangerous_command(command)
     if not is_dangerous:
         return _approved()
+    if smart:
+        return _smart_gate(_COMMAND_GATE, command, description, pattern_key, [pattern_key], get_current_session_key())
     return _run_approval_gate(
         pattern_key=pattern_key, description=description, display_target=command, approval_callback=approval_callback,
         subject=f"Command flagged as dangerous ({description})", noun="dangerous commands",
@@ -1142,19 +1154,17 @@ def check_all_command_guards(command: str, env_type: str,
 
     from agent.terminal_approval_batch import consume_prepared_guard
     prepared = consume_prepared_guard(command, env_type, has_host_access)
-    if prepared is not None:
-        return prepared
-
     approval_mode = approval_context._get_approval_mode()
-    if _yolo_active() or approval_mode == "off":
-        return _approved()
-    if _command_matches_permanent_allowlist(command):
+    smart = approval_mode == "smart"
+    if prepared is not None and (not smart or prepared.get("decision") or not prepared["approved"]):
+        return prepared
+    if not smart and (_yolo_active() or approval_mode == "off" or _command_matches_permanent_allowlist(command)):
         return _approved()
 
     approval_callback, is_cli, is_gateway, is_ask = _presence(approval_callback)
     # Outside CLI/gateway/ask flows we never block on approvals: each
     # unattended context applies its configured deny/approve mode, else allow.
-    if not is_cli and not is_gateway and not is_ask:
+    if not smart and not is_cli and not is_gateway and not is_ask:
         for ctx in _unattended_contexts():
             result = _unattended_deny(command, ctx)
             if result is not None:
@@ -1171,11 +1181,11 @@ def check_all_command_guards(command: str, env_type: str,
         findings = tirith_result.get("findings") or []
         rule_id = findings[0].get("rule_id", "unknown") if findings else "unknown"
         tirith_key = f"tirith:{rule_id}"
-        if not is_approved(session_key, tirith_key):
+        if smart or not is_approved(session_key, tirith_key):
             warnings.append((tirith_key, _format_tirith_description(tirith_result), True))
-    if is_dangerous and not is_approved(session_key, pattern_key):
+    if is_dangerous and (smart or not is_approved(session_key, pattern_key)):
         warnings.append((pattern_key, description, False))
-    if (readonly_python and approval_mode == "smart" and tirith_result["action"] == "allow"
+    if (readonly_python and smart and not _unattended_contexts() and tirith_result["action"] == "allow"
             and pattern_key in {"script execution via heredoc", "script execution via -e/-c flag"}):
         return {**_approved(), "readonly_python": True}
     if not warnings:
@@ -1227,6 +1237,9 @@ def check_execute_code_guard(code: str, env_type: str, has_host_access: bool = F
     if _should_skip_container_guards(env_type, has_host_access=has_host_access):
         return _approved()
     approval_mode = approval_context._get_approval_mode()
+    if approval_mode == "smart":
+        return _smart_gate(_EXECUTE_CODE_GATE, f"execute_code <<'PY'\n{code}\nPY", description,
+                           pattern_key, [pattern_key], get_current_session_key())
     if _yolo_active() or approval_mode == "off":
         return _approved()
 
@@ -1260,15 +1273,11 @@ def check_execute_code_guard(code: str, env_type: str, has_host_access: bool = F
     if is_approved(session_key, pattern_key):
         return _approved()
 
-    # Smart mode: an APPROVE only suppresses the redundant whole-script prompt; the per-call terminal() guards still
-    # run independently. The gateway renders the pending payload to Discord/Slack, so the script body is redacted for
-    # display; the raw code is what gets assessed and run.
     from agent.redact import redact_sensitive_text
     return _human_decision(
         _EXECUTE_CODE_GATE, command=command, description=description, pattern_key=pattern_key,
         pattern_keys=[pattern_key], warnings=[(pattern_key, None, False)], session_key=session_key,
         approval_callback=approval_callback, is_cli=is_cli, is_gateway=is_gateway, is_ask=is_ask,
-        smart=approval_mode == "smart",
         pending_body=lambda: f"**Code:**\n```python\n{redact_sensitive_text(code)}\n```",
     )
 
@@ -1291,7 +1300,6 @@ import sys  # noqa: F401,E402
 import tempfile  # noqa: F401,E402
 import time  # noqa: F401,E402
 import unicodedata  # noqa: F401,E402
-import uuid  # noqa: F401,E402
 
 
 _PLUGIN_COMPAT_LAZY = {

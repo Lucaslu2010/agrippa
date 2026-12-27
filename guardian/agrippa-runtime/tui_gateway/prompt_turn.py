@@ -623,10 +623,10 @@ def _invoke_agent(
 
             agent._turn_route_callback = lambda: apply_pending(session, agent)
         scope = contextlib.nullcontext()
-        if session.get('_agrippa_project') and session.get('_agrippa_operation'):
+        if (session.get('_agrippa_project') or session.get('_agrippa_watch')) and session.get('_agrippa_operation'):
             from guardian_harness.project_history import record_turn
             scope = record_turn(session)
-        with desktop_plan(session, agent), scope:
+        with scope, desktop_plan(session, agent):
             st.result = agent.run_conversation(run_message, **st.run_kwargs)
     finally:
         if managed:

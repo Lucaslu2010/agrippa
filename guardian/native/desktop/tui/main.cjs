@@ -12,6 +12,7 @@ const {routes,executionEffort}=require('../host/providers.cjs');
 const {Screen,cancelled}=require('./screen.cjs');
 const {claim,runtime,Keyring}=require('./runtime.cjs');
 const {settings}=require('./settings.cjs');
+const {pendingIssues}=require('./heartbeat.cjs');
 const {work}=require('./work.cjs');
 const {project}=require('./project.cjs');
 
@@ -116,7 +117,7 @@ async function main() {
       await paths.install();ui.status('Agent runtime ready');
     }],
     help:['Commands and keyboard shortcuts',()=>ui.view('Agrippa · shortcuts',
-      'Enter send or queue   Ctrl+J new line   ↑ ↓ history   PgUp PgDn scroll\nCtrl+O settings   Ctrl+P project search   Ctrl+F attach a file\nEsc dismiss or interrupt   Ctrl+C clear or quit   // send a literal slash\n\n'+
+      'Enter send or queue   Ctrl+J new line   ↑ ↓ history   PgUp PgDn scroll\nCtrl+O settings   Ctrl+P project search   Ctrl+F attach a file\nCtrl+G open latest Heartbeat notice   Esc dismiss or interrupt\nCtrl+C clear or quit   // send a literal slash\n\n'+
       ui.commands.map(c=>c.label.padEnd(16)+c.detail).join('\n'))],
     quit:['Close Agrippa',()=>ui.quit()],
   };
@@ -151,7 +152,9 @@ async function main() {
     const model=row?.composerModel?.split('/').slice(1).join('/')||route?.model;
     const effort=row?.composerModel?row.composerEffort:executionEffort(app.data,route);
     const count=s.pendingApprovals.length+s.pendingQuestions.length;
-    const progress=[s.providers.find(p=>p.authCode)?.authCode,status?.active&&[status.phase,status.detail,status.subject].filter(Boolean).join(' · '),
+    const alerts=pendingIssues(connection.heartbeat||{});
+    const alert=alerts.length&&app.t('Ctrl+G open Heartbeat ('+alerts.length+') · ','Ctrl+G 打开巡检提醒（'+alerts.length+'） · ')+alerts[0].name;
+    const progress=[alert,s.providers.find(p=>p.authCode)?.authCode,status?.active&&[status.phase,status.detail,status.subject].filter(Boolean).join(' · '),
       !task&&job&&!status?.active&&(['unknown','not_found'].includes(job.status)?'Check saved turn · /recover':'Saving turn…'),
       plan?.todos.find(t=>t.status==='in_progress')?.content,count&&count+' pending · /requests',
       row?.followUps.items.length&&row.followUps.items.length+' queued',ctx.draft.files.map(f=>f.name).join(', ')].filter(Boolean).join('  ·  ');

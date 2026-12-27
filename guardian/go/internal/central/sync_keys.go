@@ -140,11 +140,7 @@ func hybridArchiveKey(tx *sql.Tx, owner, device string) (string, error) {
 	return "", conflict("Device needs a hybrid encryption key")
 }
 
-func shareKey(tx *sql.Tx, owner, sender string, input json.RawMessage) (any, error) {
-	share, err := payload[keyShareInput](input, "to", "key_id", "envelope")
-	if err != nil {
-		return nil, err
-	}
+func verifiedEnvelope(tx *sql.Tx, owner, sender string, share keyShareInput) (*keyEnvelope, error) {
 	envelope, err := payload[keyEnvelope](share.Envelope, "version", "suite", "from", "to", "key_id", "legacy", "ciphertext", "signature")
 	if err != nil {
 		return nil, err
@@ -181,8 +177,28 @@ func shareKey(tx *sql.Tx, owner, sender string, input json.RawMessage) (any, err
 	if !agrippasignature.Verify(senderKey, unsigned, envelope.Signature) {
 		return nil, invalidProof()
 	}
-	signed["signature"] = envelope.Signature
-	serialized, err := agrippajson.Marshal(signed)
+	return &envelope, nil
+}
+
+func shareKey(tx *sql.Tx, owner, sender string, input json.RawMessage) (any, error) {
+	share, err := payload[keyShareInput](input, "to", "key_id", "envelope")
+	if err != nil {
+		return nil, err
+	}
+	envelope, err := verifiedEnvelope(tx, owner, sender, share)
+	if err != nil {
+		return nil, err
+	}
+	var scoped bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sync_sessions WHERE account_id=?1 AND scope_key=?2)
+		OR EXISTS(SELECT 1 FROM sync_session_grants WHERE account_id=?1 AND key_id=?2 AND pending_epoch IS NULL)`,
+		owner, share.KeyID).Scan(&scoped); err != nil {
+		return nil, err
+	}
+	if scoped {
+		return nil, conflict("Session keys cannot be shared as account archive keys")
+	}
+	serialized, err := agrippajson.Marshal(envelope)
 	if err != nil {
 		return nil, err
 	}

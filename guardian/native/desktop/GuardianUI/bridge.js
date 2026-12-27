@@ -63,7 +63,7 @@ function connectionStatus() {
   if (status === 'online' && centralUpgradeReason()) return { label: tr("Server update needed"), detail: centralUpgradeReason(), tone: 'warning' };
   if (status === 'signed_out') return { label: tr("Signed out"), detail: tr("Connected mode is selected. Sign in to use your device network."), tone: 'neutral' };
   if (status === 'connecting') return { label: tr("Connecting"), detail: tr("Waiting for Agrippa. Your runtime profile has not been changed by a network retry."), tone: 'pending' };
-  if (status === 'online' && connection.agrippa?.account?.id) return { label: tr("Online"), detail: tr("Connected to your account. File recovery requires separate authorization."), tone: 'success' };
+  if (status === 'online' && connection.agrippa?.account?.id) return { label: tr("Online"), detail: localText('Connected to your account.', '已连接到你的账户。'), tone: 'success' };
   if (status === 'offline' || status === 'error' || status === 'disconnected') return { label: tr("Offline"), detail: tr("The account connection is unavailable. Your account runtime remains separate from local history."), tone: 'warning' };
   return { label: tr("Connection unknown"), detail: tr("Waiting for confirmed account and transport status. No connection success has been reported."), tone: 'neutral' };
 }
@@ -92,7 +92,13 @@ function extensionRevision() {
   const revision = metadata.pending_revision || metadata.revision;
   return typeof revision === 'string' && /^[a-f0-9]{64}$/.test(revision) ? revision : null;
 }
+function canContinueSync(metadata) {
+  return metadata?.automatic && metadata.logical_session_id && metadata.lease_active === false &&
+    metadata.active_turn === false && metadata.status === 'standby';
+}
 function takeoverReason(metadata) {
+  if (metadata?.automatic) return transportReason() || centralUpgradeReason() ||
+    (canContinueSync(metadata) ? '' : localText('Agrippa handles this conversation automatically.', 'Agrippa 会自动接管此对话。'));
   const unavailable = transportReason() || workBusyReason();
   if (unavailable) return unavailable;
   if (!metadata?.logical_session_id) return tr("Refresh sync to load this session identifier.");
@@ -104,14 +110,14 @@ function repairReason(issue) {
   return transportReason() || workBusyReason() || (!issue?.ticket_id ? tr("Refresh sync to load this issue.") : '') ||
     (['resolved', 'closed'].includes(issue.status) ? tr("This issue is already closed.") : '');
 }
-function enableSyncReason() {
+function syncTargetReason(payload) {
   const session = active();
-  if (session?.textOnly) return tr("No tools or workspace in this chat.");
-  return transportReason() || centralUpgradeReason() || workBusyReason() || (!session ? tr("Select a conversation first.") : '') ||
-    (session?.canonicalBinding && !session.workspacePath ? tr("This conversation began without a selected project workspace. Choose a workspace before the first turn of a new conversation; home-directory sync is blocked.") : '') ||
-    (session?.fork && !session?.canonicalBinding ? tr("Legacy display-only hatch cannot be synchronized.") : '') ||
-    (session?.repairTicketID ? tr("Isolated repair sessions cannot be synchronized.") : '') ||
-    (session?.logicalSessionID || session?.syncAccountID ? tr("This conversation is already enrolled.") : '');
+  if (!session || session.id !== payload.sessionID) return tr("Select a conversation first.");
+  if (session.textOnly) return tr("No tools or workspace in this chat.");
+  if (session.fork && !session.canonicalBinding) return tr("Legacy display-only hatch cannot be synchronized.");
+  if (session.repairTicketID) return tr("Isolated repair sessions cannot be synchronized.");
+  if (payload.scope === 'folder' && !session.workspacePath) return tr("Choose project folder");
+  return connection.guardian?.policy?.mode === 'selective' ? '' : localText('Choose Selective sync in settings first.', '请先在设置中选择「选择性同步」。');
 }
 function validModelComparisonVersion(version) {
   return typeof version === 'string' && version === version.trim() && /^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$/.test(version) && version.split('.').some(part => Number(part) !== 0);
@@ -159,7 +165,7 @@ function actionBlockReason(action, payload) {
   if (action.startsWith('guardian.')) {
     const reason = transportReason() || centralUpgradeReason();
     if (reason) return reason;
-    if (action === 'guardian.enableSync') return enableSyncReason();
+    if (action === 'guardian.targets') return syncTargetReason(payload);
     if (action === 'guardian.takeover') return takeoverReason(list(connection.guardian?.sessions).find(item => item.logical_session_id === payload.logical_session_id));
     if (action === 'guardian.repair') return repairReason(list(connection.guardian?.issues).find(item => item.ticket_id === payload.ticket_id));
     if (action === 'guardian.extensions.rescan' && !extensionRevision()) return tr("Refresh sync to load a valid extension revision first.");
@@ -181,7 +187,9 @@ function actionBlockReason(action, payload) {
 function operationObservation(action) {
   if (action.startsWith('provider.')) return JSON.stringify(state.providers.map(provider => ({ id: provider.id, title: provider.title, paused: provider.paused, models: provider.models, lastRefresh: provider.lastRefresh, authCode: !!provider.authCode })));
   if (action === 'agrippa.syncModels') return JSON.stringify(connection.modelSync || {});
-  if (action === 'guardian.takeover' || action === 'guardian.repair' || action === 'guardian.enableSync') return JSON.stringify([connection.recoveryPhase, state.selectedSessionID, state.sessions.map(session => [session.id, session.logicalSessionID, session.repairTicketID, session.workspaceID, session.workspacePath])]);
+  if (action === 'guardian.policy') return JSON.stringify(connection.guardian?.policy);
+  if (action === 'guardian.targets') return JSON.stringify(state.sessions.map(row => [row.id,row.syncDevices,row.syncOverride,row.syncFolder,row.syncIncoming]));
+  if (action === 'guardian.takeover' || action === 'guardian.repair') return JSON.stringify([connection.recoveryPhase, state.selectedSessionID, state.sessions.map(session => [session.id, session.logicalSessionID, session.repairTicketID, session.workspaceID, session.workspacePath])]);
   if (action.startsWith('guardian.')) return JSON.stringify(connection.guardian || {});
   if (action.startsWith('agrippa.')) {
     const account = connection.agrippa || {};
@@ -289,6 +297,7 @@ function receive(next, incoming) {
   }
   if (priorOwner !== undefined && priorOwner !== connection.runtimeOwner) switchPrivateSurface(previous);
   if (priorSession !== state.selectedSessionID) {
+    if (pendingOperation?.action === 'guardian.takeover' && active()?.logicalSessionID) view = 'chat';
     quick=null;
     sideTaskDraftOpen = false;
     hierarchyPopoverOpen = false;

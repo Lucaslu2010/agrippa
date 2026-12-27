@@ -1,12 +1,18 @@
 'use strict';
 
+function deviceCode(device,devices) {
+  const id = device.id;
+  const size = [4,8,id.length].find(length => !devices.some(d=>d.id !== id && d.id.startsWith(id.slice(0,length))));
+  return id.slice(0,size).toUpperCase();
+}
+
 class AgrippaChat {
   constructor(options) {
     Object.assign(this, options);
     this.agentEnabled = false;
     this.threads = [];
-    this.drafts = new Map();
-    this.unsure = new Map();
+    this.desktops = new Map();
+    this.activateDrafts();
     this.epoch = 0;
     this.onReconnect = () => this.connected ? this.refresh() : this.node('find')?.click();
   }
@@ -19,23 +25,41 @@ class AgrippaChat {
     this.abort?.abort();
     this.sending = this.loading = false;
     clearTimeout(this.timer);
+    clearTimeout(this.alertTimer);
     window.removeEventListener('online', this.onReconnect);
   }
   destroy() {
     this.leave();
+    this.desktops.clear();
     this.clearDesktop();
   }
+  activateDrafts(id) {
+    let drafts = this.desktops.get(id);
+    if (!drafts) {
+      drafts = {drafts:new Map(), unsure:new Map(), noticeThreads:new Set()};
+      if (id) this.desktops.set(id,drafts);
+    }
+    Object.assign(this,drafts);
+  }
+  forget(id) {
+    this.desktops.delete(id);
+    if (this.deviceID === id) {
+      this.leave();
+      this.clearDesktop();
+    }
+  }
+  get noticeThread() { return !!this.current?.noticeID || this.noticeThreads.has(this.key); }
   clearDesktop() {
     this.client = this.current = this.before = null;
     this.agentEnabled = false;
     this.threads = [];
     this.lines = [];
-    this.drafts.clear();
-    this.unsure.clear();
+    this.receipt = null;
+    this.activateDrafts();
   }
-  mount(preferred, autoOpen = preferred ? true : this.autoOpen ?? true) {
+  mount(preferred, autoOpen = preferred ? true : this.autoOpen ?? true, noticeID) {
     window.addEventListener('online', this.onReconnect);
-    this.chooseDesktop(preferred ?? this.deviceID, autoOpen);
+    this.chooseDesktop(preferred ?? this.deviceID, autoOpen, noticeID);
   }
   failure(error) {
     const {t} = this;
@@ -45,6 +69,8 @@ class AgrippaChat {
       clock: t('设备时间不同步，请检查日期和时间。','Check the date and time on both devices.'),
       offline: t('电脑没有响应，请确认它仍在线。','Your computer did not respond. Check that it is online.'),
       busy: t('对话正在处理其他请求，请稍后重试。','This conversation is busy. Try again shortly.'),
+      unsupported: t('电脑尚未开启这项功能，请检查共享权限和软件版本。','Check sharing permissions and the software version on the computer.'),
+      forbidden: t('此电脑没有授权当前操作。','This action is not permitted by the computer.'),
       unavailable: t('电脑已断开、停止共享，或对话已不可用。','Your computer disconnected, stopped sharing or the conversation is unavailable.'),
       changed: t('对话已更新。请查看最新内容后再发送。','The conversation changed. Check the latest messages before sending.'),
       read_only: t('这个工作会话只能查看。请另开纯文本对话。','This is a work thread. Continue in a new text chat.'),
@@ -54,25 +80,38 @@ class AgrippaChat {
       browser: t('请使用新版浏览器通过 HTTPS 打开对话。','Open chat over HTTPS in a current browser.')
     })[error.message] || this.errorMessage(error);
   }
-  async chooseDesktop(preferred, autoOpen = true) {
+  async chooseDesktop(preferred, autoOpen = true, noticeID) {
     const {t,esc} = this;
     const epoch = ++this.epoch;
     this.abort?.abort();
     this.abort = new AbortController();
     this.autoOpen = autoOpen;
+    this.receipt = null;
+    this.sending = this.loading = false;
+    clearTimeout(this.timer);
+    clearTimeout(this.alertTimer);
     this.page.innerHTML = `<section class="auth content computers">
       <h1>${t('选择电脑','Choose a computer')}</h1>
       <p>${t('打开在线电脑上的对话。此浏览器与电脑之间的对话内容会加密传输。','Open chats on an online computer. Messages are encrypted between this browser and your computer.')}</p>
       <div id="computers" aria-live="polite">${t('正在查找电脑…','Looking for computers…')}</div>
       <div class="connection-progress"><p id="connection-status" role="status"></p>
         <button hidden id="cancel-connect" class="link">${t('取消','Cancel')}</button></div>
-      <div class="row"><button id="find" class="link">${t('刷新列表','Refresh devices')}</button><a href="#devices">${t('管理设备','Manage devices')}</a></div></section>`;
-    this.node('find').onclick = () => this.chooseDesktop(preferred, autoOpen);
+      <div class="row"><button id="find" class="link">${t('刷新列表','Refresh devices')}</button><a href="#devices">${t('管理设备','Manage devices')}</a><a href="#inbox">${t('巡检提醒','Heartbeat alerts')}</a></div></section>`;
+    this.node('find').onclick = () => this.chooseDesktop(preferred, autoOpen, noticeID);
     const box = this.node('computers');
     const status = this.node('connection-status');
     try {
+      const getNotice = () => this.api('/v1/notices/'+encodeURIComponent(noticeID),'GET',undefined,this.abort.signal);
+      const incident = noticeID ? await getNotice() : null;
+      if (epoch !== this.epoch) return;
+      if (noticeID) {
+        if (!incident || incident.notice_id !== noticeID || !incident.executor_device_id || !incident.online) throw new Error('offline');
+        preferred = incident.executor_device_id;
+      }
       const {devices} = await this.api('/v1/devices','GET',undefined,this.abort.signal);
       if (epoch !== this.epoch) return;
+      for (const id of this.desktops.keys()) if (!devices.some(d => d.id === id)) this.desktops.delete(id);
+      if (incident && !devices.some(d=>d.id === incident.origin_device_id)) throw new Error('unavailable');
       const available = devices.filter(AgrippaCompanion.available);
       if (this.client && !available.some(d => d.id === this.deviceID && d.chat_public_key === this.client.device.chat_public_key)) this.clearDesktop();
       if (!available.length) {
@@ -83,7 +122,7 @@ class AgrippaChat {
         return;
       }
       box.innerHTML = available.map((device,i) => `<button type="button" class="computer" data-computer="${i}">
-        <span><strong>${esc(device.name)}</strong><small>${esc(device.platform)}</small></span>
+        <span><strong>${esc(device.name)}</strong><small>${esc(device.platform)} · ${esc(deviceCode(device,devices))}</small></span>
         <span aria-hidden="true">→</span></button>`).join('');
       const buttons = Array.from(box.querySelectorAll('[data-computer]'));
       buttons.forEach((button,i) => { button.onclick = () => this.chooseDesktop(available[i].id); });
@@ -100,13 +139,33 @@ class AgrippaChat {
         if (epoch !== this.epoch) return;
         const result = await client.call({action:'list'},this.abort.signal);
         if (epoch !== this.epoch) return;
+        let opened;
+        if (incident) {
+          if (!result.capabilities?.includes('notice.open')) throw new Error('unsupported');
+          const reply = await client.call({action:'notice.open', noticeID, issueID:incident.issue_id,
+            session:incident.logical_session_id || undefined},this.abort.signal);
+          if (epoch !== this.epoch) return;
+          opened = reply.thread;
+          if (!opened?.id || opened.chat !== false || (opened.noticeID && opened.noticeID !== noticeID)) throw new Error('unavailable');
+          const latest = await getNotice();
+          if (epoch !== this.epoch) return;
+          if (!latest.online || latest.notice_id !== noticeID || latest.executor_device_id !== device.id ||
+              latest.epoch !== incident.epoch || latest.issue_id !== incident.issue_id) throw new Error('changed');
+        }
         if (this.deviceID !== device.id) this.clearDesktop();
+        this.activateDrafts(device.id);
+        this.deviceCode = deviceCode(device,devices);
         this.client = client;
         this.agentEnabled = result.agentEnabled === true;
         this.threads = result.threads;
         this.more = result.more;
-        this.current = this.threads.find(thread => thread.id === this.key) ?? null;
-        this.workspace();
+        if (opened) {
+          this.noticeThreads.add(opened.id);
+          this.receipt = {noticeID, thread:opened.id, seq:incident.seq};
+          this.threads = [opened,...this.threads.filter(row=>row.id !== opened.id)];
+          this.current = opened;
+        } else this.current = this.threads.find(thread => thread.id === this.key) ?? null;
+        this.workspace(result);
       } finally {
         button.disabled = false;
         cancel.hidden = true;
@@ -118,20 +177,29 @@ class AgrippaChat {
       status.textContent = this.failure(error);
     }
   }
-  workspace() {
+  workspace(initialList) {
     const {t,esc} = this;
     this.page.innerHTML = `<section class="chat-layout" id="chat-layout">
       <aside class="threads">
-        <div class="host"><span class="dot"></span><b>${esc(this.client.device.name)}</b><button class="link" id="disconnect">${t('切换电脑','Switch computer')}</button></div>
+        <div class="host"><span class="dot"></span><b>${esc(this.client.device.name)} · ${esc(this.deviceCode)}</b><button class="link" id="disconnect">${t('切换电脑','Switch computer')}</button></div>
         <button class="button secondary full" id="new-chat">＋ ${t('新对话','New chat')}</button>
+        <a href="#inbox" class="link">${t('巡检提醒','Heartbeat alerts')}</a>
         <div class="row"><h2>${t('对话','Conversations')}</h2><button class="link" id="reload">${t('刷新','Refresh')}</button></div>
         <div id="thread-list"></div><p class="error" role="status" id="rail-status"></p>
       </aside>
       <div class="reader">
+        <header>
         <div class="chat-heading"><button id="back" class="link">‹ ${t('列表','Chats')}</button><h1 id="chat-title"></h1>
           <button id="reload-thread" class="link">${t('刷新','Refresh')}</button></div>
+        <div class="chat-heartbeat" id="chat-heartbeat" hidden>
+          <span id="chat-heartbeat-source" role="status"></span>
+          <button class="button secondary small" id="chat-heartbeat-open">${t('打开提醒','Open alert')}</button>
+          <a href="#inbox">${t('全部提醒','All alerts')}</a>
+        </div>
+        </header>
         <div id="transcript" class="transcript" tabindex="0" aria-label="${t('对话内容','Messages')}"></div>
         <div class="chat-bottom">
+          <small id="send-target">${t('发送到','Send to')} <bdi>${esc(this.client.device.name)}</bdi> · ${esc(this.deviceCode)}</small>
           <section id="agent-request" aria-live="polite" hidden></section>
           <div class="row"><label id="agent-mode" hidden><input type="checkbox" id="agent-toggle"> ${t('使用电脑上的智能体和工具','Use desktop agent and tools')}</label>
           <button class="link" id="stop-turn" hidden>${t('停止本轮','Stop turn')}</button></div><p class="error" id="chat-error" role="alert"></p><p id="chat-note" role="status"></p>
@@ -141,11 +209,12 @@ class AgrippaChat {
       </div></section>`;
     this.node('agent-toggle').onchange = () => this.composerState();
     this.node('stop-turn').onclick = () => this.respond('stop',this.current?.turnID);
-    this.node('disconnect').onclick = () => { this.destroy(); this.mount(undefined,false); };
+    this.node('disconnect').onclick = () => { this.leave(); this.clearDesktop(); this.mount(undefined,false); };
     this.node('back').onclick = () => { this.node('chat-layout').classList.remove('reading'); this.refresh(); };
     this.node('new-chat').onclick = () => this.select(null);
     this.node('reload').onclick = () => this.refresh();
     this.node('reload-thread').onclick = () => this.refresh();
+    this.refreshAlert();
     const draft = this.node('draft');
     draft.oninput = () => {
       this.drafts.set(this.key, draft.value);
@@ -160,7 +229,29 @@ class AgrippaChat {
       }
     };
     this.node('composer').onsubmit = event => { event.preventDefault(); this.send(); };
-    this.select(this.current ?? null,false);
+    this.select(this.current ?? null,false,initialList);
+  }
+  async refreshAlert() {
+    const row = this.node('chat-heartbeat');
+    if (!row) return;
+    const {signal} = this.abort;
+    try {
+      const {notices} = await this.api('/v1/notices?latest=1','GET',undefined,signal);
+      if (!row.isConnected || signal.aborted) return;
+      const alert = notices.find(item => item.notice_id !== this.receipt?.noticeID
+        && item.notice_id !== this.current?.noticeID);
+      row.hidden = !alert;
+      if (!alert) return;
+      this.node('chat-heartbeat-source').textContent = this.t('巡检提醒','Heartbeat alert') +
+        ' · ' + [alert.origin_name,alert.device_code].filter(Boolean).join(' · ');
+      const open = this.node('chat-heartbeat-open');
+      open.disabled = !alert.online;
+      open.onclick = () => this.chooseDesktop(undefined,true,alert.notice_id);
+    } catch {
+      if (row.isConnected && !signal.aborted) row.hidden = true;
+    } finally {
+      if (row.isConnected && !signal.aborted) this.alertTimer = setTimeout(() => this.refreshAlert(),30000);
+    }
   }
   list() {
     const {t,esc} = this;
@@ -181,7 +272,7 @@ class AgrippaChat {
       items.append(more);
     }
   }
-  select(thread,show = true) {
+  select(thread,show = true,initialList) {
     if (this.sending) return;
     this.epoch++;
     this.loading = false;
@@ -198,7 +289,7 @@ class AgrippaChat {
     this.list();
     this.display();
     this.composerState();
-    if (show || thread) this.refresh();
+    if (show || thread) this.refresh(false,initialList);
     else this.schedule();
     if (show && !thread) this.node('draft').focus();
   }
@@ -318,20 +409,22 @@ class AgrippaChat {
     const {t} = this;
     const draft = this.node('draft');
     const busy = this.current?.busy;
-    const fork = this.current && !this.current.chat && !this.agentMode;
+    const readOnly = this.noticeThread && !this.agentMode;
+    const fork = this.current && !this.current.chat && !this.agentMode && !readOnly;
     this.node('agent-mode').hidden = !this.agentEnabled || !!this.current?.chat || !!busy;
-    this.node('agent-toggle').disabled = this.sending || this.unsure.has(this.key);
+    this.node('agent-toggle').disabled = this.sending || this.unsure.has(this.key) || (this.noticeThread && this.agentMode);
     this.node('stop-turn').hidden = !this.agentEnabled || !this.current?.turnID;
     this.node('stop-turn').disabled = this.sending;
     this.node('agent-request').inert = this.sending;
     const retry = this.unsure.has(this.key);
-    const disabled = this.sending || busy || !draft.value.trim();
+    const disabled = readOnly || this.sending || busy || !draft.value.trim();
     draft.readOnly = this.sending;
     this.node('send').disabled = disabled;
     this.node('new-chat').disabled = this.sending;
     this.node('send').textContent = this.sending ? t('发送中…','Sending…')
       : retry ? t('重试','Retry') : fork ? t('另开对话','Continue in chat') : t('发送','Send');
-    this.node('chat-note').textContent = busy ? t('正在等待电脑完成回复…','Waiting for your computer to finish…')
+    this.node('chat-note').textContent = readOnly ? t('此提醒只能在原工作会话处理。请在电脑开启远程智能体。','Enable remote agent access on this computer to continue in the original work thread.')
+      : busy ? t('正在等待电脑完成回复…','Waiting for your computer to finish…')
       : this.agentMode ? t('使用电脑的工具和权限，在原对话中执行任务。','Uses the computer’s tools and permissions in this conversation.')
       : fork ? t('发送将新建纯文本对话，使用最近 20 轮以内的对话，过长内容会节选。不会执行工具或修改原会话。',
         'Continue in a new text chat with up to 20 recent turns. Long replies may be excerpted. No tools or changes to the original thread.')
@@ -432,13 +525,13 @@ class AgrippaChat {
       this.notice(message);
     }
   }
-  async refresh(more = false) {
+  async refresh(more = false,initialList) {
     if (!this.connected || this.loading || this.sending || document.hidden) return;
     const epoch = this.epoch;
     this.loading = true;
     clearTimeout(this.timer);
     try {
-      const result = await this.client.call({action:'list',offset:more ? this.threads.length : 0},this.abort.signal);
+      const result = initialList ?? await this.client.call({action:'list',offset:more ? this.threads.length : 0},this.abort.signal);
       if (epoch !== this.epoch) return;
       this.agentEnabled = result.agentEnabled === true;
       if (!this.agentEnabled) {
@@ -480,6 +573,14 @@ class AgrippaChat {
       this.node('chat-title').textContent = this.current.title;
       this.before = response.before;
       this.lines = response.messages || [];
+      if (this.receipt?.thread === this.key && this.lines.length) {
+        const {noticeID,seq} = this.receipt;
+        this.receipt = null;
+        this.api('/v1/notices/'+encodeURIComponent(noticeID)+'/read','POST',{seq},this.abort.signal)
+          .catch(error => {
+            if (error.name !== 'AbortError' && this.epoch === epoch) this.notice(this.t('提醒尚未标为已读。','Could not mark this alert as read.'));
+          });
+      }
       this.display();
       this.composerState();
     } catch (error) {
@@ -495,6 +596,7 @@ class AgrippaChat {
     const draft = this.node('draft');
     const text = draft.value.trim();
     if (!this.connected || this.sending || this.current?.busy || !text) return;
+    if (this.noticeThread && (!this.agentMode || (this.unsure.has(this.key) && this.unsure.get(this.key).action !== 'agent.send'))) return;
     const epoch = ++this.epoch;
     const key = this.key;
     clearTimeout(this.timer);
