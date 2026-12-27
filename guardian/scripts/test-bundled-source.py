@@ -84,7 +84,7 @@ class BundledSourceTests(unittest.TestCase):
             'website/docs/index.md', 'web/src/index.tsx', 'web/dist/index.html',
             'ui-tui/src/index.tsx', 'ui-tui/dist/entry.js', 'evals/probe.py',
             '.github/workflows/test.yml', 'contributors/emails/synthetic.invalid',
-            '.pytest_cache/cache/nodeids', 'test_durations.json',
+            '.pytest_cache/cache/nodeids', '.pytest-cache/gw-adapter-guard-fixture', 'test_durations.json',
             '.env', '.env.local', '.env.development.local', '.npmrc', '.DS_Store',
             'auth.json', 'state.sqlite3', 'profile.db', 'server.log', 'private.key',
             'skills/example/.env', 'plugins/example/.env', '.agrippa/preferences.json',

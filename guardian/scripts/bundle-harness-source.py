@@ -29,7 +29,7 @@ EXCLUDES = (
     '/web', '/ui-tui',  # Dashboard SPA and Ink frontend; NOT tui_gateway Python.
     '/evals',  # Offline probes/benchmarks, not execution modules.
     '/.github', '/contributors',  # CI and release-only attribution mappings.
-    '/.pytest_cache', '/test_durations.json',  # Test-run artifacts.
+    '/.pytest_cache', '/.pytest-cache', '/test_durations.json',  # Test-run artifacts.
 )
 
 
